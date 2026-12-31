@@ -40,6 +40,9 @@ fn build_x265(nasm: Option<&str>) {
         .define("CMAKE_POLICY_VERSION_MINIMUM", "3.5");
     if let Some(nasm) = nasm.and_then(full_path) {
         config.define("NASM_EXECUTABLE", nasm);
+        if let Some(flags) = visual_studio_nasm_flags(src) {
+            config.define("NASM_FLAGS", flags);
+        }
     }
     let dst = config.build();
     println!("cargo:rustc-link-search=native={}", dst.join("lib").display());
@@ -58,6 +61,26 @@ fn build_x265(nasm: Option<&str>) {
         .opt_level(2)
         .warnings(false)
         .compile("x265_shim");
+}
+
+/// The NASM flags x265's Visual Studio build rules use. x265 sets them from its
+/// NASM language module, which CMake 4.5 and later no longer load into the
+/// scope those rules read, so they would run NASM bare. As a cache entry this
+/// only fills in when the module's own value is missing.
+fn visual_studio_nasm_flags(src: &Path) -> Option<String> {
+    if std::env::var("CARGO_CFG_TARGET_ENV").ok()? != "msvc" {
+        return None;
+    }
+    let x86 = std::env::current_dir().ok()?.join(src).join("common/x86/");
+    let x86 = x86.to_str()?.replace('\\', "/");
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").ok()?.as_str() {
+        "x86_64" => "-f;win64;-DARCH_X86_64=1",
+        "x86" => "-f;win32;-DPREFIX;-DARCH_X86_64=0",
+        _ => return None,
+    };
+    Some(format!(
+        "{arch};-DENABLE_CET=0;-I;{x86};-DHAVE_ALIGNED_STACK=0;-DHIGH_BIT_DEPTH=0;-DBIT_DEPTH=8;-DX265_NS=x265"
+    ))
 }
 
 /// Whether Rust links the C runtime statically (`+crt-static`).
