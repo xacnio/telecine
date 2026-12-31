@@ -1,6 +1,6 @@
 [package]
 name = "telecine-cli"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "The telecine command: probe, convert, join, repair, record and play media files"
@@ -17,7 +17,7 @@ doc = false
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-telecine = { version = "0.1.0", path = "../..", default-features = false }
+telecine = { version = "0.1.1", path = "../..", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
