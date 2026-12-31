@@ -582,6 +582,9 @@ pub fn misc<T: Copy>(kind: u32, value: &T) -> Vec<u8> {
 
 pub type VaInitialize = unsafe extern "C" fn(VADisplay, *mut c_int, *mut c_int) -> VAStatus;
 pub type VaTerminate = unsafe extern "C" fn(VADisplay) -> VAStatus;
+pub type VaMessageCallback = unsafe extern "C" fn(*mut c_void, *const c_char);
+pub type VaSetInfoCallback =
+    unsafe extern "C" fn(VADisplay, Option<VaMessageCallback>, *mut c_void) -> Option<VaMessageCallback>;
 pub type VaErrorStr = unsafe extern "C" fn(VAStatus) -> *const c_char;
 pub type VaQueryVendorString = unsafe extern "C" fn(VADisplay) -> *const c_char;
 pub type VaMaxNumEntrypoints = unsafe extern "C" fn(VADisplay) -> c_int;

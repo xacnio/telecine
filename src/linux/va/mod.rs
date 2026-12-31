@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 pub(super) struct Api {
     pub initialize: VaInitialize,
     pub terminate: VaTerminate,
+    pub set_info_callback: VaSetInfoCallback,
     pub error_str: VaErrorStr,
     pub vendor: VaQueryVendorString,
     pub max_entrypoints: VaMaxNumEntrypoints,
@@ -72,6 +73,7 @@ impl Api {
         Ok(Self {
             initialize: get!(va, "vaInitialize"),
             terminate: get!(va, "vaTerminate"),
+            set_info_callback: get!(va, "vaSetInfoCallback"),
             error_str: get!(va, "vaErrorStr"),
             vendor: get!(va, "vaQueryVendorString"),
             max_entrypoints: get!(va, "vaMaxNumEntrypoints"),
@@ -134,6 +136,10 @@ impl Display {
         if raw.is_null() {
             return Err(Error::Unsupported("libva has no display for the render node".into()));
         }
+        // libva prints which drivers it tries to stderr; a library keeps quiet.
+        unsafe extern "C" fn quiet(_: *mut std::ffi::c_void, _: *const std::ffi::c_char) {}
+        // SAFETY: A display just made and a callback that does nothing.
+        unsafe { (api.set_info_callback)(raw, Some(quiet), std::ptr::null_mut()) };
         let (mut major, mut minor) = (0, 0);
         // SAFETY: A display just made.
         if unsafe { (api.initialize)(raw, &mut major, &mut minor) } != VA_STATUS_SUCCESS {
