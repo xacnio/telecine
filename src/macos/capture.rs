@@ -115,13 +115,28 @@ unsafe fn interleave(sample: CFTypeRef) -> Option<Vec<f32>> {
         }
         let format = ffi::CMAudioFormatDescriptionGetStreamBasicDescription(description).as_ref().copied()?;
         let frames = ffi::CMSampleBufferGetNumSamples(sample).max(0) as usize;
+        // Newer systems refuse a list larger than the one they ask for.
+        let mut size = 0usize;
+        let status = ffi::CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sample,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            ffi::kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            std::ptr::null_mut(),
+        );
+        if status != 0 || size == 0 || size > size_of::<ffi::AudioBufferList<8>>() {
+            return None;
+        }
         let mut list = std::mem::MaybeUninit::<ffi::AudioBufferList<8>>::zeroed();
         let mut block: CFTypeRef = std::ptr::null();
         let status = ffi::CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sample,
             std::ptr::null_mut(),
             list.as_mut_ptr().cast(),
-            size_of::<ffi::AudioBufferList<8>>(),
+            size,
             std::ptr::null(),
             std::ptr::null(),
             ffi::kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
