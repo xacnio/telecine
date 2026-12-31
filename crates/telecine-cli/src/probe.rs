@@ -65,7 +65,7 @@ impl Totals {
 
     fn kbps(&self) -> Option<f64> {
         let span = self.span();
-        (span > 0).then(|| self.bytes as f64 * 8.0 / (span as f64 / HNS as f64) / 1000.0)
+        (span > 0).then_some(self.bytes as f64 * 8.0 / (span as f64 / HNS as f64) / 1000.0)
     }
 }
 
