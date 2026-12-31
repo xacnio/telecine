@@ -83,6 +83,11 @@ fn mpeg(h: &[u8]) -> Option<Frame> {
     Some(Frame { length, header: 0, samples, rate, channels: if h[3] >> 6 == 3 { 1 } else { 2 }, config: Vec::new() })
 }
 
+/// Bytes of the MPEG audio frame `h` starts, if it starts one.
+pub(crate) fn mpeg_length(h: &[u8]) -> Option<usize> {
+    mpeg(h).map(|frame| frame.length)
+}
+
 /// What a Xing, Info or VBRI frame gives, if this is one: such a frame holds
 /// no sound.
 struct VbrInfo {

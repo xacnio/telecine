@@ -10,6 +10,7 @@ mod elementary;
 mod lossless;
 mod webm;
 
+pub(crate) use elementary::mpeg_length;
 pub(crate) use lossless::pcm_format;
 
 use std::collections::{HashMap, VecDeque};
@@ -1477,6 +1478,14 @@ impl Mp4 {
             self.table.extend(sample_table(&trak[8..], info.id));
             // Audio the edit list leaves out is the encoder's priming and padding.
             let audio_start = (audio && info.delay > 0).then_some(0);
+            // The edit counts Layer III's 529 decoder samples, which the
+            // decoder leaves out itself.
+            let delay = match kind {
+                TrackKind::Audio { codec: AudioCodec::Mp3, sample_rate, .. } if sample_rate > 0 => {
+                    info.delay.saturating_sub(529 * info.timescale as u64 / sample_rate as u64)
+                }
+                _ => info.delay,
+            };
             let audio_end = info
                 .edit
                 .zip(movie_timescale(body))
@@ -1484,7 +1493,7 @@ impl Mp4 {
                 .map(|(edit, scale)| to_hns(edit as i64, scale));
             self.tracks.insert(info.id, Mp4Track {
                 timescale: info.timescale,
-                delay: info.delay as i64,
+                delay: delay as i64,
                 defaults: defaults.get(&info.id).copied().unwrap_or_default(),
                 next: 0,
                 video,

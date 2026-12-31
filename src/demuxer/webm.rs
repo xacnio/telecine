@@ -28,6 +28,7 @@ const CODEC_ID: u32 = 0x86;
 const CODEC_PRIVATE: u32 = 0x63A2;
 const LANGUAGE: u32 = 0x22_B59C;
 const DEFAULT_DURATION: u32 = 0x23_E383;
+const CODEC_DELAY: u32 = 0x56AA;
 const VIDEO: u32 = 0xE0;
 const PIXEL_WIDTH: u32 = 0xB0;
 const PIXEL_HEIGHT: u32 = 0xBA;
@@ -207,12 +208,14 @@ impl Mkv {
             }
             let (mut number, mut codec, mut config, mut language) = (0u32, "", Vec::new(), None);
             let (mut width, mut height, mut rate, mut channels, mut default_duration) = (0u32, 0u32, 0f64, 1u16, 0u64);
+            let mut codec_delay = 0u64;
             children(entry, |id, b| match id {
                 TRACK_NUMBER => number = uint(b) as u32,
                 CODEC_ID => codec = std::str::from_utf8(b).unwrap_or("").trim_end_matches('\0'),
                 CODEC_PRIVATE => config = b.to_vec(),
                 LANGUAGE => language = std::str::from_utf8(b).ok().map(|s| s.trim_end_matches('\0').to_string()),
                 DEFAULT_DURATION => default_duration = uint(b),
+                CODEC_DELAY => codec_delay = uint(b),
                 VIDEO => children(b, |id, b| match id {
                     PIXEL_WIDTH => width = uint(b) as u32,
                     PIXEL_HEIGHT => height = uint(b) as u32,
@@ -260,7 +263,12 @@ impl Mkv {
             let vp9_size = video == Some(VideoCodec::Vp9) && width == 0;
             self.tracks.insert(number, MkvTrack { default_duration, vp9_size, sample_rate: rate.round() as u32 });
             let language = language.filter(|l| l != "und");
-            tracks.push(Track { id: number, kind, config, language, audio_start: None, audio_end: None });
+            // The codec delay of MP3 counts Layer III's 529 decoder samples,
+            // which the decoder leaves out itself.
+            let audio_start = (audio == Some(AudioCodec::Mp3) && codec_delay > 0 && rate > 0.0)
+                .then(|| (codec_delay / 100) as i64 - (529.0 * 1e7 / rate).round() as i64)
+                .filter(|&start| start >= 0);
+            tracks.push(Track { id: number, kind, config, language, audio_start, audio_end: None });
         });
         self.seen_tracks = true;
         self.changed = true;

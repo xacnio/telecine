@@ -74,15 +74,28 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
                     AudioCodec::Aac => Some(adts_header(&info.config).ok_or(Error::Unsupported("an AAC track without its config".into()))?),
                     _ => None,
                 };
-                let mut frames = 0u64;
+                let (mut frames, mut mp3, mut first) = (0u64, None, 0);
                 while let Some(packet) = demuxer.read()? {
                     if packet.track == info.id {
                         if let Some(header) = &header {
                             out.write_all(&adts(header, packet.data.len())).map_err(Error::Io)?;
+                        } else if frames == 0 {
+                            (mp3, first) = (Mp3Header::write(&mut out, &packet.data)?, packet.pts);
+                        }
+                        if let Some(mp3) = &mut mp3 {
+                            mp3.add(&packet.data);
                         }
                         out.write_all(&packet.data).map_err(Error::Io)?;
                         frames += 1;
                     }
+                }
+                if let Some(mp3) = mp3 {
+                    // Where the track says the sound starts and ends, in
+                    // samples from the first frame.
+                    let at = |time: i64| (((time - first) as i128 * sample_rate as i128 + HNS_PER_SEC as i128 / 2) / HNS_PER_SEC as i128).max(0) as u64;
+                    let total = mp3.total();
+                    let gaps = info.audio_start.map(|start| (at(start), info.audio_end.map_or(0, |end| total.saturating_sub(at(end)))));
+                    mp3.finish(&mut out, gaps)?;
                 }
                 // MPEG-2 layer III frames below 32 kHz hold half as many.
                 let per_frame = match codec {
@@ -118,10 +131,18 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
                 };
                 (stats.sample_rate, stats.channels) = (rate, count);
                 let (mut packets, mut pcm, mut fed) = (Vec::new(), Vec::new(), 0u64);
-                let write = |packets: &mut Vec<Packet>, out: &mut BufWriter<File>| -> Result<()> {
+                let mut mp3: Option<Option<Mp3Header>> = None;
+                let mut write = |packets: &mut Vec<Packet>, out: &mut BufWriter<File>| -> Result<()> {
                     for packet in packets.drain(..) {
                         if let Some(header) = &header {
                             out.write_all(&adts(header, packet.data.len())).map_err(Error::Io)?;
+                        } else {
+                            if mp3.is_none() {
+                                mp3 = Some(Mp3Header::write(out, &packet.data)?);
+                            }
+                            if let Some(Some(mp3)) = &mut mp3 {
+                                mp3.add(&packet.data);
+                            }
                         }
                         out.write_all(&packet.data).map_err(Error::Io)?;
                     }
@@ -148,6 +169,12 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
                 encoder.drain(&mut packets)?;
                 write(&mut packets, &mut out)?;
                 stats.samples = fed;
+                if let Some(Some(mp3)) = mp3 {
+                    // The tag's delay leaves out the decoder's own 529 samples.
+                    let delay = (encoder.delay as u64).saturating_sub(529);
+                    let padding = mp3.total().saturating_sub(delay + fed);
+                    mp3.finish(&mut out, Some((delay, padding)))?;
+                }
             }
             _ => {
                 let mut decoder = AudioDecoder::for_track(&info, None)?;
@@ -314,6 +341,123 @@ impl WavHeader {
     }
 }
 
+/// An Info frame ahead of Layer III frames, as players read it: the frame
+/// and byte counts, a seek table and, in a LAME tag, the encoder delay and
+/// padding that gapless playback leaves out. Filled in at the end.
+struct Mp3Header {
+    frame: Vec<u8>,
+    /// Where the Xing fields start in `frame`.
+    at: usize,
+    samples: u64,
+    /// Bytes before each frame after this one, counted from this one.
+    offsets: Vec<u64>,
+    bytes: u64,
+    /// CRC of the frames after this one.
+    crc: u16,
+    /// Bitrate index of the first frame, while all frames share it.
+    bitrate: Option<u8>,
+}
+
+impl Mp3Header {
+    /// Xing fields (tag, flags, frames, bytes, seek table, quality), then
+    /// the LAME tag.
+    const FIELDS: usize = 120 + 36;
+
+    /// Writes a frame shaped like `first`, if that is Layer III.
+    fn write(out: &mut BufWriter<File>, first: &[u8]) -> Result<Option<Self>> {
+        if first.len() < 4 || first[0] != 0xff || (first[1] >> 1) & 3 != 1 {
+            return Ok(None);
+        }
+        let (version, rate_index) = ((first[1] >> 3) & 3, ((first[2] >> 2) & 3) as usize);
+        if version == 1 || rate_index == 3 {
+            return Ok(None);
+        }
+        let (v1, mono) = (version == 3, first[3] >> 6 == 3);
+        let side = match (v1, mono) {
+            (true, false) => 32,
+            (true, true) | (false, false) => 17,
+            (false, true) => 9,
+        };
+        let rate = [44_100, 48_000, 32_000][rate_index] >> [2, 0, 1, 0][version as usize];
+        const V1: [usize; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+        const V2: [usize; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+        let length = |index: usize| (if v1 { 144 * V1[index] } else { 72 * V2[index] }) * 1000 / rate;
+        let at = 4 + side;
+        // The stream's own bitrate when the fields fit, so the frame reads
+        // like the rest.
+        let own = (first[2] >> 4) as usize;
+        let index = if (1..15).contains(&own) && length(own) >= at + Self::FIELDS {
+            own
+        } else {
+            (1..15).find(|&i| length(i) >= at + Self::FIELDS).ok_or(Error::Unsupported("MP3 frames too small for an Info frame".into()))?
+        };
+        let mut frame = vec![0; length(index)];
+        frame[..4].copy_from_slice(&[0xff, first[1] | 1, (index as u8) << 4 | (rate_index as u8) << 2, first[3] & 0xcf]);
+        out.write_all(&frame).map_err(Error::Io)?;
+        let samples = if v1 { 1152 } else { 576 };
+        Ok(Some(Self { frame, at, samples, offsets: Vec::new(), bytes: 0, crc: 0, bitrate: Some(first[2] >> 4) }))
+    }
+
+    /// Counts the frames of a packet written after this one.
+    fn add(&mut self, data: &[u8]) {
+        let mut rest = data;
+        while !rest.is_empty() {
+            self.offsets.push(self.frame.len() as u64 + self.bytes + (data.len() - rest.len()) as u64);
+            if rest.get(2).map(|b| b >> 4) != self.bitrate {
+                self.bitrate = None;
+            }
+            let length = crate::demuxer::mpeg_length(rest).unwrap_or(rest.len()).clamp(1, rest.len());
+            rest = &rest[length..];
+        }
+        self.bytes += data.len() as u64;
+        self.crc = crc16_arc(self.crc, data);
+    }
+
+    /// Samples in the frames after this one.
+    fn total(&self) -> u64 {
+        self.offsets.len() as u64 * self.samples
+    }
+
+    /// Fills the frame in; `gaps` is the encoder delay and padding in
+    /// samples, left out of the LAME tag when unknown or out of its range.
+    fn finish(mut self, out: &mut BufWriter<File>, gaps: Option<(u64, u64)>) -> Result<()> {
+        let all = self.frame.len() as u64 + self.bytes;
+        let frames = self.offsets.len() as u64;
+        let f = &mut self.frame[self.at..];
+        f[..4].copy_from_slice(if self.bitrate.is_some() { b"Info" } else { b"Xing" });
+        // Frames, bytes, seek table and quality are present.
+        f[4..8].copy_from_slice(&15u32.to_be_bytes());
+        f[8..12].copy_from_slice(&(frames.min(u32::MAX as u64) as u32).to_be_bytes());
+        f[12..16].copy_from_slice(&(all.min(u32::MAX as u64) as u32).to_be_bytes());
+        for (i, entry) in f[16..116].iter_mut().enumerate() {
+            let offset = self.offsets.get((i as u64 * frames / 100) as usize).copied().unwrap_or(0);
+            *entry = (offset * 256 / all.max(1)).min(255) as u8;
+        }
+        if let Some((delay, padding)) = gaps.filter(|&(d, p)| d < 4096 && p < 4096) {
+            let tag = &mut f[120..];
+            tag[..4].copy_from_slice(b"LAME");
+            tag[21..24].copy_from_slice(&((delay << 12 | padding) as u32).to_be_bytes()[1..]);
+            tag[28..32].copy_from_slice(&(all.min(u32::MAX as u64) as u32).to_be_bytes());
+            tag[32..34].copy_from_slice(&self.crc.to_be_bytes());
+            let end = self.at + 120 + 34;
+            let crc = crc16_arc(0, &self.frame[..end]);
+            self.frame[end..end + 2].copy_from_slice(&crc.to_be_bytes());
+        }
+        patch(out, 0, &self.frame)
+    }
+}
+
+/// CRC-16 with the reflected 0x8005 polynomial, as the LAME tag uses.
+fn crc16_arc(crc: u16, data: &[u8]) -> u16 {
+    data.iter().fold(crc, |mut crc, &b| {
+        crc ^= b as u16;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { crc >> 1 ^ 0xa001 } else { crc >> 1 };
+        }
+        crc
+    })
+}
+
 /// `fLaC` and a STREAMINFO block, whose sample count is filled in at the end.
 struct FlacHeader {
     info: StreamInfo,
@@ -339,5 +483,50 @@ impl FlacHeader {
         packed = packed & !((1 << 36) - 1) | samples.min((1 << 36) - 1);
         self.body[10..18].copy_from_slice(&packed.to_be_bytes());
         patch(out, 8, &self.body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_signals::{lag, stereo};
+
+    fn read_wav(path: &Path) -> Vec<f32> {
+        let bytes = std::fs::read(path).unwrap();
+        bytes[WavHeader::LENGTH as usize..].as_chunks::<2>().0.iter().map(|&s| i16::from_le_bytes(s) as f32 / 32768.0).collect()
+    }
+
+    /// MP3 saved here, and copied, decodes to as many samples as went in and
+    /// on time: the Info frame's LAME tag carries the delay and padding.
+    #[test]
+    fn mp3_keeps_its_gaps() {
+        let dir = std::env::temp_dir().join(format!("telecine-gaps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rate = 44_100;
+        let pcm = stereo("sweep", rate, 1.3);
+        let source = dir.join("source.wav");
+        {
+            let mut out = BufWriter::new(File::create(&source).unwrap());
+            let header = WavHeader::write(&mut out, rate, 2, 16, false).unwrap();
+            let bytes: Vec<u8> = pcm.iter().flat_map(|&s| ((s * 32768.0).round() as i16).to_le_bytes()).collect();
+            out.write_all(&bytes).unwrap();
+            header.finish(&mut out, bytes.len() as u64).unwrap();
+            out.flush().unwrap();
+        }
+        let (encoded, copied, back) = (dir.join("encoded.mp3"), dir.join("copied.mp3"), dir.join("back.wav"));
+        save_audio(&source, 0, &encoded).unwrap();
+        let stats = save_audio(&encoded, 0, &copied).unwrap();
+        assert!(stats.copied);
+        for mp3 in [&encoded, &copied] {
+            let file = std::fs::read(mp3).unwrap();
+            let tag = file.windows(4).position(|w| w == b"Info" || w == b"Xing").unwrap();
+            assert!(tag < 40, "the Info frame comes first");
+            save_audio(mp3, 0, &back).unwrap();
+            let decoded = read_wav(&back);
+            assert_eq!(decoded.len(), pcm.len(), "{}", mp3.display());
+            assert_eq!(lag(&pcm, &decoded, 2, 2000), 0, "{}", mp3.display());
+            assert_eq!(lag(&decoded, &pcm, 2, 2000), 0);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
