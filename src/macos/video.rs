@@ -129,11 +129,15 @@ impl VideoEncoder {
             )?;
             let fps = Cf::i32(s.fps as i32);
             let _ = self.set(ffi::kVTCompressionPropertyKey_ExpectedFrameRate, fps.0);
+            // Some encoders, such as the software one on Macs without a media engine,
+            // take the interval only in frames.
             let interval = Cf::f64(s.keyframe_secs.max(1) as f64);
-            check(
-                self.set(ffi::kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, interval.0),
-                "Setting the keyframe interval",
-            )?;
+            let frames = Cf::i32((s.keyframe_secs.max(1) * s.fps.max(1)).min(i32::MAX as u32) as i32);
+            let by_time = self.set(ffi::kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, interval.0);
+            let by_count = self.set(ffi::kVTCompressionPropertyKey_MaxKeyFrameInterval, frames.0);
+            if by_time != 0 {
+                check(by_count, "Setting the keyframe interval")?;
+            }
 
             let average = |kbps: u32| {
                 let bits = Cf::i32((kbps as u64 * 1000).min(i32::MAX as u64) as i32);

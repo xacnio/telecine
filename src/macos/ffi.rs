@@ -288,6 +288,7 @@ unsafe extern "C" {
     pub static kVTCompressionPropertyKey_DataRateLimits: CFTypeRef;
     pub static kVTCompressionPropertyKey_Quality: CFTypeRef;
     pub static kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: CFTypeRef;
+    pub static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFTypeRef;
     pub static kVTCompressionPropertyKey_AllowFrameReordering: CFTypeRef;
     pub static kVTCompressionPropertyKey_ExpectedFrameRate: CFTypeRef;
     pub static kVTCompressionPropertyKey_ColorPrimaries: CFTypeRef;
