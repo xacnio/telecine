@@ -3,6 +3,7 @@
 //! accelerator (DXVA on Windows, VA-API on Linux) turns each picture into
 //! its own parameter buffers and decodes it on the GPU.
 
+pub(crate) mod av1;
 pub(crate) mod h264;
 pub(crate) mod hevc;
 pub(crate) mod vp9;
@@ -69,6 +70,10 @@ pub(crate) trait Accel {
     fn hevc(&mut self, picture: &hevc::Picture) -> Result<()>;
 
     fn vp9(&mut self, picture: &vp9::Picture) -> Result<()>;
+
+    fn av1(&mut self, _picture: &av1::Picture) -> Result<()> {
+        Err(Error::Unsupported("no GPU decoding for AV1 here".into()))
+    }
 }
 
 /// A codec's state, with how its access units are framed.
@@ -82,6 +87,7 @@ enum Codec {
     H264(Box<h264::State>),
     Hevc(Box<hevc::State>),
     Vp9(Box<vp9::State>),
+    Av1(Box<av1::State>),
 }
 
 impl Decoder {
@@ -90,19 +96,21 @@ impl Decoder {
             VideoCodec::H264 => Codec::H264(Default::default()),
             VideoCodec::Hevc => Codec::Hevc(Default::default()),
             VideoCodec::Vp9 => Codec::Vp9(Default::default()),
-            VideoCodec::Av1 => return Err(Error::Unsupported("no GPU decoding for AV1 here".into())),
+            VideoCodec::Av1 => Codec::Av1(Default::default()),
         };
         Ok(Self { codec, length_size: 0 })
     }
 
     /// Takes an `avcC` or `hvcC` record: its parameter sets, and from then
-    /// on length prefixes instead of start codes. VP9's record is ignored.
+    /// on length prefixes instead of start codes; or an `av1C` record's
+    /// sequence header. VP9's record is ignored.
     pub fn configure<A: Accel>(&mut self, accel: &mut A, record: &[u8]) -> Result<()> {
         let bad = || Error::Unsupported("bad decoder configuration record".into());
         let mut units = Vec::new();
         let length_size;
-        match self.codec {
+        match &mut self.codec {
             Codec::Vp9(_) => return Ok(()),
+            Codec::Av1(s) => return s.configure(record),
             Codec::H264(_) => {
                 let header = record.get(..6).ok_or_else(bad)?;
                 length_size = (header[4] & 3) as usize + 1;
@@ -142,10 +150,13 @@ impl Decoder {
         Ok(())
     }
 
-    /// Decodes one access unit, or one VP9 frame as WebM holds it.
+    /// Decodes one access unit, one VP9 frame as WebM holds it, or one AV1
+    /// temporal unit.
     pub fn decode<A: Accel>(&mut self, accel: &mut A, data: &[u8], time: i64) -> Result<()> {
-        if let Codec::Vp9(s) = &mut self.codec {
-            return s.decode(accel, data, time);
+        match &mut self.codec {
+            Codec::Vp9(s) => return s.decode(accel, data, time),
+            Codec::Av1(s) => return s.decode(accel, data, time),
+            _ => {}
         }
         if self.length_size == 0 {
             for nal in nal_units(data) {
@@ -165,7 +176,7 @@ impl Decoder {
         match &mut self.codec {
             Codec::H264(s) => s.finish(accel),
             Codec::Hevc(s) => s.finish(accel),
-            Codec::Vp9(_) => Ok(()),
+            Codec::Vp9(_) | Codec::Av1(_) => Ok(()),
         }
     }
 
@@ -174,7 +185,7 @@ impl Decoder {
         match &mut self.codec {
             Codec::H264(s) => s.flush(accel),
             Codec::Hevc(s) => s.flush(accel),
-            Codec::Vp9(_) => Ok(()),
+            Codec::Vp9(_) | Codec::Av1(_) => Ok(()),
         }
     }
 
@@ -184,6 +195,7 @@ impl Decoder {
             Codec::H264(s) => s.reset(),
             Codec::Hevc(s) => s.reset(),
             Codec::Vp9(s) => s.reset(),
+            Codec::Av1(s) => s.reset(),
         }
     }
 
@@ -194,7 +206,7 @@ impl Decoder {
         match &mut self.codec {
             Codec::H264(s) => s.nal(accel, nal, time),
             Codec::Hevc(s) => s.nal(accel, nal, time),
-            Codec::Vp9(_) => Ok(()),
+            Codec::Vp9(_) | Codec::Av1(_) => Ok(()),
         }
     }
 }

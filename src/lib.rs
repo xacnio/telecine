@@ -23,6 +23,9 @@
 // has for them serve the other systems, and tests there.
 mod aac;
 mod animation;
+// AV1 headers for the D3D11 decoder.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod av1;
 mod bit_writer;
 mod bitstream;
 #[cfg_attr(windows, allow(dead_code))]

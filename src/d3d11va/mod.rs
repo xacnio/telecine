@@ -1,7 +1,8 @@
 //! Video decoding with D3D11 (DXVA) on any GPU whose driver decodes H.264,
-//! HEVC or VP9. The codecs in `hwdec` parse headers, keep the reference
+//! HEVC, VP9 or AV1. The codecs in `hwdec` parse headers, keep the reference
 //! pictures and order the output; this side fills DXVA's buffers.
 
+mod av1;
 mod h264;
 mod hevc;
 mod vp9;
@@ -14,8 +15,8 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_L
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
     ID3D11VideoDecoder, ID3D11VideoDecoderOutputView, ID3D11VideoDevice, D3D11_BIND_DECODER, D3D11_BOX,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
-    D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
+    D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEX2D_VDOV,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VDOV_DIMENSION_TEXTURE2D,
     D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, D3D11_VIDEO_DECODER_BUFFER_DESC,
@@ -72,7 +73,7 @@ impl Layout {
             VideoCodec::Hevc => (D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, 1, 128),
             VideoCodec::Vp9 if !ten_bit => (D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, 1, 128),
             VideoCodec::Vp9 => return Err(Error::Unsupported("D3D11 decoding takes only VP9 profile 0 (8-bit 4:2:0)".into())),
-            VideoCodec::Av1 => return Err(Error::Unsupported("AV1 has no D3D11 decoder here".into())),
+            VideoCodec::Av1 => (D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, 1, 128),
         };
         let format = if ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
         Ok(Self { profile, raw, width: layout.width, height: layout.height, align, count: layout.count, format })
@@ -189,12 +190,20 @@ impl Engine {
 
     /// Decodes one picture into `slot` from `data`, which `slices` divide.
     fn submit(&self, slot: usize, params: &[u8], qmatrix: Option<&[u8]>, data: &[u8], slices: &mut [SliceShort]) -> Result<()> {
-        let surfaces = self.surfaces.as_ref().ok_or(Error::Unsupported("no decoder".into()))?;
         // Bitstream buffers end on 128 bytes; the last slice takes the padding.
         let padding = data.len().next_multiple_of(128) - data.len();
         if let Some(last) = slices.last_mut() {
             last.bytes += padding as u32;
         }
+        let slices: Vec<u8> = slices.iter().flat_map(|s| as_bytes(s).to_vec()).collect();
+        self.submit_buffers(slot, params, qmatrix, &slices, data)
+    }
+
+    /// Decodes one picture into `slot` from `data`, with the slice control
+    /// buffer `control` as the codec lays it out.
+    fn submit_buffers(&self, slot: usize, params: &[u8], qmatrix: Option<&[u8]>, control: &[u8], data: &[u8]) -> Result<()> {
+        let surfaces = self.surfaces.as_ref().ok_or(Error::Unsupported("no decoder".into()))?;
+        let padding = data.len().next_multiple_of(128) - data.len();
         let decoder = &surfaces.decoder;
         let video = &self.video_context;
         // SAFETY: Each buffer is filled within the size the driver reports, then released.
@@ -233,8 +242,7 @@ impl Engine {
                 if let Some(qmatrix) = qmatrix {
                     descs.push(fill(D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX, qmatrix, 0)?);
                 }
-                let slices: Vec<u8> = slices.iter().flat_map(|s| as_bytes(s).to_vec()).collect();
-                descs.push(fill(D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, &slices, 0)?);
+                descs.push(fill(D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, control, 0)?);
                 descs.push(fill(D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, data, padding)?);
                 video.SubmitDecoderBuffers(decoder, &descs).context("Submitting decoder buffers")
             })();
@@ -313,13 +321,18 @@ impl Accel for Dxva {
     fn vp9(&mut self, picture: &hwdec::vp9::Picture) -> Result<()> {
         vp9::submit(&mut self.engine, picture)
     }
+
+    fn av1(&mut self, picture: &hwdec::av1::Picture) -> Result<()> {
+        av1::submit(&mut self.engine, picture)
+    }
 }
 
 /// Video decoding on the GPU through D3D11, for H.264 (up to High, 8-bit
-/// 4:2:0, progressive), HEVC (Main and Main 10) and VP9 (profile 0) on any
-/// GPU whose driver decodes them.
+/// 4:2:0, progressive), HEVC (Main and Main 10), VP9 (profile 0) and AV1
+/// (Main, 8 and 10-bit 4:2:0) on any GPU whose driver decodes them.
 ///
-/// Feed it access units, or VP9 frames as WebM holds them, with [`decode`](Self::decode), then take the
+/// Feed it access units, VP9 frames as WebM holds them or AV1 temporal
+/// units, with [`decode`](Self::decode), then take the
 /// pictures that are ready, in display order, with
 /// [`receive`](Self::receive) until it returns `None`. Pictures stay on the
 /// GPU: each is a slice of an NV12 texture array, P010 for 10-bit video, on
@@ -398,15 +411,15 @@ impl VideoDecoder {
             VideoCodec::H264 => Engine::new(device, &D3D11_DECODER_PROFILE_H264_VLD_NOFGT, "H.264")?,
             VideoCodec::Hevc => Engine::new(device, &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, "HEVC")?,
             VideoCodec::Vp9 => Engine::new(device, &D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, "VP9")?,
-            VideoCodec::Av1 => return Err(Error::Unsupported("AV1 has no D3D11 decoder here".into())),
+            VideoCodec::Av1 => Engine::new(device, &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, "AV1")?,
         };
         Ok(Self { accel: Dxva { engine, output: Output::default() }, codec: hwdec::Decoder::new(codec)? })
     }
 
     /// Takes the decoder configuration record from the container (`avcC`
     /// or `hvcC`): its parameter sets, and from then on access units come
-    /// with length prefixes instead of start codes. VP9 needs none; its
-    /// record is ignored.
+    /// with length prefixes instead of start codes. From an `av1C` the
+    /// sequence header is taken. VP9 needs none; its record is ignored.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
         self.codec.configure(&mut self.accel, record)
     }
@@ -718,6 +731,85 @@ pub(crate) mod tests {
             assert_eq!(differing, 0);
             assert!(times.windows(2).all(|w| w[1] > w[0]));
         }
+    }
+
+    /// Decodes every MKV in TC_AV1_DIR through the demuxer and compares the
+    /// frames with `name.yuv` there, from a reference decoder: NV12, or
+    /// P010 for 10-bit streams, whose top 8 bits come back. Frames may
+    /// change size.
+    #[test]
+    #[ignore = "needs a GPU and TC_AV1_DIR"]
+    fn av1_matches_reference() {
+        let dir = std::path::PathBuf::from(std::env::var("TC_AV1_DIR").unwrap());
+        let device = video_device().unwrap();
+        let mut failed = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "mkv") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let reference = std::fs::read(path.with_extension("yuv")).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let mut demuxer = crate::Demuxer::new(std::io::BufReader::new(file)).unwrap();
+            let track = demuxer.tracks().iter().find(|t| matches!(t.kind, crate::TrackKind::Video { .. })).unwrap().clone();
+            let mut decoder = VideoDecoder::new(&device, VideoCodec::Av1).unwrap();
+            decoder.configure(&track.config).unwrap();
+            let mut reader = FrameReader::new();
+            let (mut frames, mut differing, mut worst, mut at) = (0usize, 0usize, 0u8, 0usize);
+            let mut sizes = Vec::new();
+            let mut check = |decoder: &mut VideoDecoder| {
+                while let Some(frame) = decoder.receive() {
+                    let (w, h) = (frame.width as usize, frame.height as usize);
+                    let data = reader.nv12(&frame).unwrap();
+                    let wide = frame.bit_depth > 8;
+                    let size = w * h * 3 / 2 * if wide { 2 } else { 1 };
+                    let Some(expected) = reference.get(at..at + size) else {
+                        at = usize::MAX / 2;
+                        frames += 1;
+                        continue;
+                    };
+                    let expected: Vec<u8> =
+                        if wide { expected.chunks(2).map(|b| (u16::from_le_bytes([b[0], b[1]]) >> 8) as u8).collect() } else { expected.to_vec() };
+                    let diff = data.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                    differing += (diff > 0) as usize;
+                    worst = worst.max(diff);
+                    if sizes.last() != Some(&(w, h)) {
+                        sizes.push((w, h));
+                    }
+                    at += size;
+                    frames += 1;
+                }
+            };
+            let mut error = None;
+            while let Some(packet) = demuxer.read().unwrap() {
+                if packet.track != track.id {
+                    continue;
+                }
+                if let Err(e) = decoder.decode(&packet.data, packet.pts) {
+                    error = Some(e.to_string());
+                    break;
+                }
+                check(&mut decoder);
+            }
+            decoder.flush().unwrap();
+            check(&mut decoder);
+            // GPUs have a smallest size they decode.
+            if frames == 0 && error.as_deref().is_some_and(|e| e.contains("can't decode")) {
+                eprintln!("{name}: skipped, {}", error.unwrap_or_default());
+                continue;
+            }
+            eprintln!(
+                "{name}: sizes {sizes:?}, {frames} frames, {} of {} reference bytes, {differing} differ (worst by {worst}){}",
+                at.min(reference.len()),
+                reference.len(),
+                error.as_deref().map(|e| format!(", error: {e}")).unwrap_or_default()
+            );
+            if error.is_some() || differing > 0 || at != reference.len() {
+                failed.push(name);
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     /// Reads the first picture of TC_VP9_DIR's `a.webm` as BGRA and

@@ -18,8 +18,8 @@ lists every gap.
 - **Replay buffer**: keep the last N seconds and save them at any time.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
 - **Editing and export**: cut, crop, scale, watermark, join, repair, thumbnails, GIFs.
-- **Video decoding**: H.264, HEVC, VP9 and AV1 on the GPU (D3D11, NVDEC, VA-API, VideoToolbox;
-  no AV1 through D3D11 yet), and H.264 on the CPU with a decoder of its own.
+- **Video decoding**: H.264, HEVC, VP9 and AV1 on the GPU (D3D11, NVDEC, VA-API, VideoToolbox),
+  and H.264 on the CPU with a decoder of its own.
 - **Pictures**: open and save JPEG, PNG, WebP, JPEG XL, HEIC, AVIF, TIFF and more, with codecs of its own
   for most; animated GIF, WebP, APNG and JPEG XL, and converting between them.
 - **Playback**: read, decode and play files and live streams (HLS, DASH).
@@ -39,7 +39,7 @@ lists every gap.
 | Audio codecs | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC |
 | Files, replay buffer, streaming | Yes | Yes | Yes |
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
-| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, FLAC, PCM) | Yes: D3D11 (no AV1 yet), Media Foundation and NVDEC in export | Yes: VideoToolbox, H.264 also on the CPU | Yes: NVDEC, VA-API, the CPU |
+| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, FLAC, PCM) | Yes: D3D11, Media Foundation and NVDEC in export | Yes: VideoToolbox, H.264 also on the CPU | Yes: NVDEC, VA-API, the CPU |
 | Export | Yes | Yes: VideoToolbox, SVT-AV1 on Intel Macs | Yes: VA-API H.264, x264, x265, SVT-AV1 |
 | Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL; no JPEG XR | Yes, codecs of its own; no HEIC, opening AVIF, camera raw or JPEG XR |
 | Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
@@ -82,10 +82,10 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 **On Windows**
 
-- `VideoDecoder` has no AV1 and no CPU path yet: a stream the GPU doesn't
-  decode fails there (export still uses Media Foundation and NVDEC). D3D11
-  takes VP9 only as 8-bit 4:2:0. Opening AVIF without the Store extension
-  needs an NVIDIA GPU.
+- `VideoDecoder` has no CPU path yet: a stream the GPU doesn't decode fails
+  there (export still uses Media Foundation and NVDEC). D3D11 takes VP9 only
+  as 8-bit 4:2:0 and AV1 only as Main (8 and 10-bit 4:2:0). Opening AVIF
+  without the Store extension needs a GPU that decodes AV1.
 
 **On every system**
 
@@ -177,7 +177,7 @@ display order with their colour information (BT.601, BT.709, BT.2020, PQ, HLG):
 
 | System | Tried in turn | Pictures come as |
 |---|---|---|
-| Windows | D3D11 video decoding on your own device: H.264, HEVC (10-bit included), VP9 | NV12 or P010 textures, nothing copied |
+| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP9 | NV12 or P010 textures, nothing copied |
 | Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP9), the CPU | NV12 or P010 in memory |
 | macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it), the CPU | NV12 or P010 in memory |
 
@@ -194,7 +194,7 @@ into scaled BGRA, HDR tone mapped to SDR.
 | Type | What it does |
 |---|---|
 | `Demuxer` | Reads packets as they arrive (HLS, DASH, live), from any `Read`, or from a file or ranged reader with seeking |
-| `VideoDecoder` | Decodes H.264, HEVC (10-bit and HDR10/HLG included), VP9 and AV1 (not yet on Windows); see [Video decoding](#video-decoding) |
+| `VideoDecoder` | Decodes H.264, HEVC (10-bit and HDR10/HLG included), VP9 and AV1; see [Video decoding](#video-decoding) |
 | `FrameReader` | Turns decoded frames into scaled BGRA for previews, tone mapping HDR to SDR |
 | `AudioDecoder` | Turns AAC (LC, HE-AAC and HE-AAC v2 with parametric stereo), MP3 and MP2, Opus, FLAC and PCM into f32 PCM at the rate and channel count you ask for, with decoders of its own on every system. HE-AAC and parametric stereo match the ISO conformance references to the limit of their 24-bit samples |
 | `save_audio` | Saves a track as WAV, FLAC, AAC or MP3; a track already in the target codec is copied |
@@ -234,7 +234,7 @@ camera raw are not yet.
 | PNG | Yes, APNG animations included | Yes, with transparency; animations as APNG |
 | WebP | Yes, with a decoder of its own: lossy, lossless, transparency, animation | Yes, with an encoder of its own: lossy (VP8) with transparency, lossless (VP8L) at quality 100, still or animated |
 | HEIC, HEIF | Yes, on the GPU without the Store extensions (HEVC 8-bit 4:2:0, grids and transparency included); through the extensions otherwise | Yes, through the GPU's HEVC encoder, with transparency, up to 8192 pixels a side |
-| AVIF | Yes, on NVIDIA GPUs without the Store extensions; through the extensions otherwise | Yes, through the GPU's AV1 encoder or SVT-AV1 (`svt-av1` feature), with transparency, up to 8192 pixels a side |
+| AVIF | Yes, on GPUs that decode AV1, without the Store extensions; through the extensions otherwise | Yes, through the GPU's AV1 encoder or SVT-AV1 (`svt-av1` feature), with transparency, up to 8192 pixels a side |
 | GIF | Yes, with a decoder of its own, animation included | Yes, one frame or an animation in up to 255 colours, exact when it has no more (videos become animated GIFs or WebPs through `telecine gif`) |
 | BMP | Yes | Yes; transparency laid over white |
 | TIFF | Yes | Yes, with transparency |

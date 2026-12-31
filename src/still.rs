@@ -136,8 +136,8 @@ struct Planes {
     signal: Signal,
 }
 
-/// A HEIF file's picture, AVIF or HEIC, decoded on the GPU: HEVC through
-/// D3D11 video decoding or NVDEC, AV1 through NVDEC. 8-bit 4:2:0 only.
+/// A HEIF file's picture, AVIF or HEIC, decoded on the GPU through D3D11
+/// video decoding or NVDEC. 8-bit 4:2:0 only.
 pub(crate) fn open_heif(file: &[u8]) -> Result<Picture> {
     let primary = crate::heif::read(file).ok_or(Error::Unsupported("not a HEIF picture this reader takes".into()))?;
     let color = decode(primary.codec, &primary.color)?;
@@ -184,12 +184,8 @@ pub(crate) fn open_heif(file: &[u8]) -> Result<Picture> {
 
 /// Every tile through the first GPU decoder that takes them all.
 fn decode(codec: VideoCodec, coded: &Coded) -> Result<Planes> {
-    let kinds: &[Decoder] = match codec {
-        VideoCodec::Av1 => &[Decoder::Nvdec],
-        _ => &[Decoder::D3d11va, Decoder::Nvdec],
-    };
     let mut failures = Vec::new();
-    for &kind in kinds {
+    for kind in [Decoder::D3d11va, Decoder::Nvdec] {
         match decode_with(kind, codec, coded) {
             Ok(planes) => return Ok(planes),
             Err(err) => failures.push(err.to_string()),
