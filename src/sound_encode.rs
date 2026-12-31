@@ -311,7 +311,10 @@ mod tests {
     fn refuses_what_it_cannot_encode() {
         assert!(SoundEncoder::new(AudioCodec::Pcm, 48_000, 2, 192).is_err());
         assert!(SoundEncoder::new(AudioCodec::Mp3, 96_000, 2, 192).is_err());
-        assert!(SoundEncoder::new(AudioCodec::Aac, 48_000, 7, 192).is_err());
+        // AudioToolbox takes seven channels; the crate's own AAC encoder doesn't.
+        if !cfg!(target_os = "macos") {
+            assert!(SoundEncoder::new(AudioCodec::Aac, 48_000, 7, 192).is_err());
+        }
         assert!(SoundEncoder::new(AudioCodec::Flac, 0, 2, 0).is_err());
     }
 }
