@@ -1,0 +1,343 @@
+//! One audio track of a file, saved as WAV, FLAC, AAC or MP3.
+
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use crate::clock::HNS_PER_SEC;
+use crate::codec::AudioCodec;
+use crate::decode_audio::AudioDecoder;
+use crate::demuxer::{pcm_format, Demuxer, TrackKind};
+#[cfg(windows)]
+use crate::encode::sound::SoundEncoder;
+use crate::error::{Error, Result};
+use crate::flac::StreamInfo;
+use crate::mux::Packet;
+#[cfg(not(windows))]
+use crate::sound_encode::SoundEncoder;
+use crate::ts::{adts, adts_header};
+
+/// What [`save_audio`] wrote.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AudioStats {
+    /// Samples per channel.
+    pub samples: u64,
+    /// Samples per second.
+    pub sample_rate: u32,
+    /// Channels.
+    pub channels: u16,
+    /// Whether the track was copied as it was rather than decoded.
+    pub copied: bool,
+}
+
+/// Bitrate of the AAC and MP3 that [`save_audio`] encodes.
+const LOSSY_KBPS: u32 = 192;
+
+/// Saves audio track `track` (0 for the first) of `source` as WAV, FLAC, AAC
+/// (ADTS) or MP3, by `target`'s extension. A track already in that format is
+/// copied; other tracks are decoded, to 16-bit WAV (24-bit from 24-bit FLAC),
+/// or encoded again: as 16-bit FLAC, or as AAC or MP3 at 192 kbit/s, 44.1 or
+/// 48 kHz and at most two channels.
+pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Path>) -> Result<AudioStats> {
+    let target = target.as_ref();
+    let (format, flac) = match target.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+        Some("wav") => (AudioCodec::Pcm, false),
+        Some("flac") => (AudioCodec::Flac, true),
+        Some("aac") => (AudioCodec::Aac, false),
+        Some("mp3") => (AudioCodec::Mp3, false),
+        _ => return Err(Error::Unsupported(format!("no audio format for {}; use .wav, .flac, .aac or .mp3", target.display()))),
+    };
+    let mut demuxer = Demuxer::open(BufReader::new(File::open(source.as_ref()).map_err(Error::Io)?))?;
+    let audio: Vec<_> = demuxer.tracks().iter().filter(|t| matches!(t.kind, TrackKind::Audio { .. })).cloned().collect();
+    let info = audio.get(track).ok_or_else(|| Error::Unsupported(format!("no audio track {}: the file has {}", track + 1, audio.len())))?.clone();
+    let TrackKind::Audio { codec, sample_rate, channels } = info.kind else { unreachable!() };
+    let result = (|| {
+        let mut out = BufWriter::new(File::create(target).map_err(Error::Io)?);
+        let mut stats = AudioStats { sample_rate, channels, ..Default::default() };
+        match (codec, flac) {
+            (AudioCodec::Flac, true) => {
+                let header = FlacHeader::write(&mut out, &info.config)?;
+                let block = header.info.min_block;
+                while let Some(packet) = demuxer.read()? {
+                    if packet.track == info.id {
+                        if let Some(h) = crate::flac::header(&packet.data) {
+                            stats.samples = stats.samples.max(h.first_sample(block) + h.block as u64);
+                        }
+                        out.write_all(&packet.data).map_err(Error::Io)?;
+                    }
+                }
+                header.finish(&mut out, stats.samples)?;
+                stats.copied = true;
+            }
+            (AudioCodec::Aac, _) | (AudioCodec::Mp3, _) if codec == format => {
+                let header = match codec {
+                    AudioCodec::Aac => Some(adts_header(&info.config).ok_or(Error::Unsupported("an AAC track without its config".into()))?),
+                    _ => None,
+                };
+                let mut frames = 0u64;
+                while let Some(packet) = demuxer.read()? {
+                    if packet.track == info.id {
+                        if let Some(header) = &header {
+                            out.write_all(&adts(header, packet.data.len())).map_err(Error::Io)?;
+                        }
+                        out.write_all(&packet.data).map_err(Error::Io)?;
+                        frames += 1;
+                    }
+                }
+                // MPEG-2 layer III frames below 32 kHz hold half as many.
+                let per_frame = match codec {
+                    AudioCodec::Aac => 1024,
+                    _ if sample_rate < 32_000 => 576,
+                    _ => 1152,
+                };
+                stats.samples = frames * per_frame;
+                stats.copied = true;
+            }
+            (AudioCodec::Pcm, false) if format == AudioCodec::Pcm => {
+                let (bits, float) = pcm_format(&info.config).ok_or(Error::Unsupported("PCM of an unknown format".into()))?;
+                let wav = WavHeader::write(&mut out, sample_rate, channels, bits, float)?;
+                let mut bytes = 0u64;
+                while let Some(packet) = demuxer.read()? {
+                    if packet.track == info.id {
+                        out.write_all(&packet.data).map_err(Error::Io)?;
+                        bytes += packet.data.len() as u64;
+                    }
+                }
+                wav.finish(&mut out, bytes)?;
+                stats.samples = bytes / (channels as u64 * bits as u64 / 8).max(1);
+                stats.copied = true;
+            }
+            _ if matches!(format, AudioCodec::Aac | AudioCodec::Mp3) => {
+                let rate = if matches!(sample_rate, 44_100 | 48_000) { sample_rate } else { 48_000 };
+                let count = channels.clamp(1, 2);
+                let mut decoder = AudioDecoder::for_track(&info, Some((rate, count)))?;
+                let mut encoder = SoundEncoder::new(format, rate, count as u32, LOSSY_KBPS)?;
+                let header = match format {
+                    AudioCodec::Aac => Some(adts_header(&encoder.config()).ok_or(Error::Unsupported("AAC without its config".into()))?),
+                    _ => None,
+                };
+                (stats.sample_rate, stats.channels) = (rate, count);
+                let (mut packets, mut pcm, mut fed) = (Vec::new(), Vec::new(), 0u64);
+                let write = |packets: &mut Vec<Packet>, out: &mut BufWriter<File>| -> Result<()> {
+                    for packet in packets.drain(..) {
+                        if let Some(header) = &header {
+                            out.write_all(&adts(header, packet.data.len())).map_err(Error::Io)?;
+                        }
+                        out.write_all(&packet.data).map_err(Error::Io)?;
+                    }
+                    Ok(())
+                };
+                let mut feed = |decoder: &mut AudioDecoder, encoder: &mut SoundEncoder, out: &mut BufWriter<File>| -> Result<()> {
+                    while let Some(frame) = decoder.receive() {
+                        pcm.clear();
+                        pcm.extend(frame.samples.iter().map(|&s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16));
+                        encoder.encode(&pcm, (fed as i128 * HNS_PER_SEC as i128 / rate as i128) as i64, &mut packets)?;
+                        fed += frame.len() as u64;
+                        write(&mut packets, out)?;
+                    }
+                    Ok(())
+                };
+                while let Some(packet) = demuxer.read()? {
+                    if packet.track == info.id {
+                        decoder.decode(&packet.data, packet.pts)?;
+                        feed(&mut decoder, &mut encoder, &mut out)?;
+                    }
+                }
+                decoder.flush()?;
+                feed(&mut decoder, &mut encoder, &mut out)?;
+                encoder.drain(&mut packets)?;
+                write(&mut packets, &mut out)?;
+                stats.samples = fed;
+            }
+            _ => {
+                let mut decoder = AudioDecoder::for_track(&info, None)?;
+                let (rate, count) = decoder.output_format();
+                (stats.sample_rate, stats.channels) = (rate, count);
+                let deep = codec == AudioCodec::Flac && StreamInfo::parse(&info.config).is_some_and(|i| i.bits > 16) && !flac;
+                let bits = if deep { 24 } else { 16 };
+                let mut sink = if flac {
+                    let encoder = SoundEncoder::new(AudioCodec::Flac, rate, count as u32, 0)?;
+                    let header = FlacHeader::write(&mut out, &encoder.config())?;
+                    Sink::Flac { encoder: Box::new(encoder), header, packets: Vec::new(), pcm: Vec::new(), fed: 0, written: 0 }
+                } else {
+                    Sink::Wav { header: WavHeader::write(&mut out, rate, count, bits, false)?, bytes: 0, buffer: Vec::new() }
+                };
+                let mut written = 0u64;
+                let mut feed = |decoder: &mut AudioDecoder, out: &mut BufWriter<File>| -> Result<()> {
+                    while let Some(frame) = decoder.receive() {
+                        written += frame.len() as u64;
+                        sink.add(out, &frame.samples, bits, (rate, count))?;
+                    }
+                    Ok(())
+                };
+                while let Some(packet) = demuxer.read()? {
+                    if packet.track == info.id {
+                        decoder.decode(&packet.data, packet.pts)?;
+                        feed(&mut decoder, &mut out)?;
+                    }
+                }
+                decoder.flush()?;
+                feed(&mut decoder, &mut out)?;
+                sink.finish(&mut out, written)?;
+                stats.samples = written;
+            }
+        }
+        out.flush().map_err(Error::Io)?;
+        Ok(stats)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(target);
+    }
+    result
+}
+
+enum Sink {
+    Wav { header: WavHeader, bytes: u64, buffer: Vec<u8> },
+    /// The encoder gets whole blocks only; the rest waits in `pcm` and the
+    /// end goes in a frame of its own, so no silence is added.
+    Flac { encoder: Box<SoundEncoder>, header: FlacHeader, packets: Vec<Packet>, pcm: Vec<i16>, fed: u64, written: u64 },
+}
+
+impl Sink {
+    fn add(&mut self, out: &mut BufWriter<File>, samples: &[f32], bits: u32, (rate, channels): (u32, u16)) -> Result<()> {
+        let to_int = |s: f32, scale: f32| (s * scale).round().clamp(-scale, scale - 1.0) as i32;
+        match self {
+            Self::Wav { bytes, buffer, .. } => {
+                buffer.clear();
+                for &s in samples {
+                    if bits == 24 {
+                        buffer.extend_from_slice(&to_int(s, 8_388_608.0).to_le_bytes()[..3]);
+                    } else {
+                        buffer.extend_from_slice(&(to_int(s, 32768.0) as i16).to_le_bytes());
+                    }
+                }
+                out.write_all(buffer).map_err(Error::Io)?;
+                *bytes += buffer.len() as u64;
+            }
+            Self::Flac { encoder, header, packets, pcm, fed, written } => {
+                pcm.extend(samples.iter().map(|&s| to_int(s, 32768.0) as i16));
+                let block = header.info.min_block.max(1) as usize * channels.max(1) as usize;
+                let whole = pcm.len() - pcm.len() % block;
+                if whole > 0 {
+                    encoder.encode(&pcm[..whole], (*fed as i128 * HNS_PER_SEC as i128 / rate as i128) as i64, packets)?;
+                    *fed += (whole / channels.max(1) as usize) as u64;
+                    pcm.drain(..whole);
+                }
+                Self::write_frames(out, packets, written, *fed / header.info.min_block.max(1) as u64)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, out: &mut BufWriter<File>, samples: u64) -> Result<()> {
+        match self {
+            Self::Wav { header, bytes, .. } => header.finish(out, bytes),
+            Self::Flac { mut encoder, header, mut packets, pcm, fed, mut written, .. } => {
+                encoder.drain(&mut packets)?;
+                let blocks = fed / header.info.min_block.max(1) as u64;
+                Self::write_frames(out, &mut packets, &mut written, blocks)?;
+                if !pcm.is_empty() {
+                    let channels = header.info.channels;
+                    out.write_all(&crate::flac::verbatim_frame(written, &pcm, channels, header.info.rate)).map_err(Error::Io)?;
+                }
+                header.finish(out, samples)
+            }
+        }
+    }
+
+    /// Writes the encoder's frames, up to `blocks` in all: it may give one
+    /// more after the end.
+    fn write_frames(out: &mut BufWriter<File>, packets: &mut Vec<Packet>, written: &mut u64, blocks: u64) -> Result<()> {
+        for packet in packets.drain(..) {
+            if *written < blocks {
+                out.write_all(&packet.data).map_err(Error::Io)?;
+                *written += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes `data` at `at` of the file under `out`, then goes back to its end.
+fn patch(out: &mut BufWriter<File>, at: u64, data: &[u8]) -> Result<()> {
+    out.flush().map_err(Error::Io)?;
+    let file = out.get_mut();
+    file.seek(SeekFrom::Start(at)).map_err(Error::Io)?;
+    file.write_all(data).map_err(Error::Io)?;
+    file.seek(SeekFrom::End(0)).map_err(Error::Io)?;
+    Ok(())
+}
+
+/// A WAV header whose sizes are filled in at the end.
+struct WavHeader;
+
+impl WavHeader {
+    /// Bytes before the samples.
+    const LENGTH: u64 = 80;
+
+    fn write(out: &mut BufWriter<File>, rate: u32, channels: u16, bits: u32, float: bool) -> Result<Self> {
+        let align = channels as u32 * bits / 8;
+        let mut h = Vec::with_capacity(Self::LENGTH as usize);
+        h.extend_from_slice(b"RIFF\0\0\0\0WAVE");
+        // Room for RF64's size chunk, should the file pass 4 GB.
+        h.extend_from_slice(b"JUNK");
+        h.extend_from_slice(&28u32.to_le_bytes());
+        h.extend_from_slice(&[0; 28]);
+        h.extend_from_slice(b"fmt ");
+        h.extend_from_slice(&16u32.to_le_bytes());
+        h.extend_from_slice(&(if float { 3u16 } else { 1 }).to_le_bytes());
+        h.extend_from_slice(&channels.to_le_bytes());
+        h.extend_from_slice(&rate.to_le_bytes());
+        h.extend_from_slice(&(rate * align).to_le_bytes());
+        h.extend_from_slice(&(align as u16).to_le_bytes());
+        h.extend_from_slice(&(bits as u16).to_le_bytes());
+        h.extend_from_slice(b"data\0\0\0\0");
+        out.write_all(&h).map_err(Error::Io)?;
+        Ok(Self)
+    }
+
+    fn finish(self, out: &mut BufWriter<File>, bytes: u64) -> Result<()> {
+        let total = Self::LENGTH + bytes;
+        if total > u32::MAX as u64 {
+            patch(out, 0, b"RF64\xff\xff\xff\xff")?;
+            let mut ds64 = b"ds64".to_vec();
+            ds64.extend_from_slice(&28u32.to_le_bytes());
+            ds64.extend_from_slice(&(total - 8).to_le_bytes());
+            ds64.extend_from_slice(&bytes.to_le_bytes());
+            ds64.extend_from_slice(&[0; 12]);
+            patch(out, 12, &ds64)?;
+            patch(out, Self::LENGTH - 4, &u32::MAX.to_le_bytes())
+        } else {
+            patch(out, 4, &((total - 8) as u32).to_le_bytes())?;
+            patch(out, Self::LENGTH - 4, &(bytes as u32).to_le_bytes())
+        }
+    }
+}
+
+/// `fLaC` and a STREAMINFO block, whose sample count is filled in at the end.
+struct FlacHeader {
+    info: StreamInfo,
+    body: Vec<u8>,
+}
+
+impl FlacHeader {
+    fn write(out: &mut BufWriter<File>, config: &[u8]) -> Result<Self> {
+        let info = StreamInfo::parse(config).ok_or(Error::Unsupported("FLAC without its STREAMINFO".into()))?;
+        let body = match config.strip_prefix(b"fLaC") {
+            Some(blocks) => blocks[4..38].to_vec(),
+            None => config[..34].to_vec(),
+        };
+        out.write_all(b"fLaC").map_err(Error::Io)?;
+        // The last metadata block, and the only one.
+        out.write_all(&(0x8000_0000u32 | 34).to_be_bytes()).map_err(Error::Io)?;
+        out.write_all(&body).map_err(Error::Io)?;
+        Ok(Self { info, body })
+    }
+
+    fn finish(mut self, out: &mut BufWriter<File>, samples: u64) -> Result<()> {
+        let mut packed = u64::from_be_bytes(self.body[10..18].try_into().unwrap());
+        packed = packed & !((1 << 36) - 1) | samples.min((1 << 36) - 1);
+        self.body[10..18].copy_from_slice(&packed.to_be_bytes());
+        patch(out, 8, &self.body)
+    }
+}

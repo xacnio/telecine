@@ -1,0 +1,449 @@
+# telecine
+
+> [!WARNING]
+> telecine is still in development. Its API can change between versions, and
+> parts of it, macOS above all, have not run on real hardware yet. See
+> [What's missing](#whats-missing).
+
+Screen, window and audio recording with GPU encoding, muxing, replay buffers,
+RTMP streaming and export, in one Rust crate. Windows has all of it. macOS and
+Linux have most of it, with fewer recording controls; [What's missing](#whats-missing)
+lists every gap.
+
+- **Recording**: a monitor, a window or part of either, kept on the GPU from capture to encoder.
+- **Encoding**: H.264, HEVC and AV1 on NVIDIA, AMD and Intel GPUs or on the CPU.
+- **Audio**: system sound, one app, microphones, each as its own track or mixed;
+  AAC (HE-AAC v2 included), MP3, Opus and FLAC decoded, and AAC, MP3 and FLAC encoded, by code of its own on every system.
+- **Files**: MP4, MOV, Matroska, WebM and MPEG-TS that stay playable after a crash.
+- **Replay buffer**: keep the last N seconds and save them at any time.
+- **Live streaming**: RTMP and RTMPS, with reconnects.
+- **Editing and export**: cut, crop, scale, watermark, join, repair, thumbnails, GIFs.
+- **Video decoding**: H.264, HEVC, VP9 and AV1 on the GPU (D3D11, NVDEC, VA-API, VideoToolbox;
+  no AV1 through D3D11 yet), and H.264 on the CPU with a decoder of its own.
+- **Pictures**: open and save JPEG, PNG, WebP, JPEG XL, HEIC, AVIF, TIFF and more, with codecs of its own
+  for most; animated GIF, WebP, APNG and JPEG XL, and converting between them.
+- **Playback**: read, decode and play files and live streams (HLS, DASH).
+- **Command line**: a `telecine` program to probe, convert, record and play files.
+
+## Platform support
+
+| | Windows | macOS | Linux |
+|---|---|---|---|
+| Status | Complete, tested on real hardware | Most features ([gaps](#whats-missing)); built and checked, not run on a Mac yet | Most features ([gaps](#whats-missing)); tested in containers, recording not run on a real desktop yet |
+| System | Windows 10 1903 or later | macOS 12.3 or later | X11, or Wayland through the desktop portal |
+| Capture | Monitor, window (client area or whole), fixed area of either | Display, part of one, window | Monitor, part of one, window; under Wayland the one picked in the screen sharing dialog |
+| Video encoding | NVENC, Media Foundation (AMD, Intel), x264, x265, SVT-AV1 | VideoToolbox: H.264, HEVC | VA-API: H.264; CPU: x264, x265, SVT-AV1 |
+| Audio capture | System, one process, all but one process, any playback device, microphones | System sound (macOS 13), microphone (macOS 15) | System sound and microphone from PulseAudio or PipeWire |
+| Audio tracks while recording | One per source, mixed or both; volume, mute, noise suppression, delay; volume and mute change live | System sound and microphone as two tracks; nothing changes live | System sound and microphone as two tracks; nothing changes live |
+| Live capture controls | Pause, move the area, cover picture, freeze, restart capture, snapshots | Pause | Pause |
+| Audio codecs | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC |
+| Files, replay buffer, streaming | Yes | Yes | Yes |
+| Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
+| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, FLAC, PCM) | Yes: D3D11 (no AV1 yet), Media Foundation and NVDEC in export | Yes: VideoToolbox, H.264 also on the CPU | Yes: NVDEC, VA-API, the CPU |
+| Export | Yes | Yes: VideoToolbox, SVT-AV1 on Intel Macs | Yes: VA-API H.264, x264, x265, SVT-AV1 |
+| Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL; no JPEG XR | Yes, codecs of its own; no HEIC, opening AVIF, camera raw or JPEG XR |
+| Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
+| Player (`telecine play`) | Yes: D3D11, WASAPI | Yes: AppKit, AudioUnit (not run on a Mac yet) | Yes: X11 (XWayland under Wayland), PulseAudio |
+
+On Linux, H.264 is encoded on the GPU through VA-API (Intel, AMD and others
+with a VA-API driver). HEVC and AV1, and machines without VA-API, need one of
+the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
+(on by default); AAC, MP3 and FLAC need none.
+
+## What's missing
+
+**On macOS and Linux, compared with Windows**
+
+- Recording takes only system sound and the default microphone, as two
+  tracks. One process's sound, everything but one process, a chosen playback
+  device or microphone, mixing tracks, per-track volume, mute, delay and noise
+  suppression are Windows only.
+- While recording, only pause works. Moving the area, a cover picture,
+  freezing the picture, restarting the capture and snapshots are Windows only,
+  and so are capturing a window's client area alone, secondary windows and the
+  GPU priority setting.
+- macOS encodes only H.264 and HEVC on the GPU; AV1 needs the `svt-av1`
+  feature, which builds only for Intel Macs. Linux encodes only H.264 on the
+  GPU (VA-API); HEVC and AV1 need the `x265` or `svt-av1` feature.
+- With no GPU decoder for a stream, macOS can decode only H.264 on the CPU, so
+  AV1 does not play on Macs without AV1 hardware. Linux needs libde265,
+  libvpx or libdav1d installed for HEVC, VP9 or AV1 on the CPU.
+- JPEG XR is not opened or saved. Linux does not open HEIC, AVIF or camera raw.
+- The player runs on Wayland only through XWayland. On macOS subtitles get a
+  soft shadow, not an outline.
+
+**Not tested yet**
+
+- macOS: nothing has run on a Mac yet. The code is built and linted for
+  macOS, and the parts shared with the other systems are tested there.
+- Linux: tested in containers, VA-API through a translated driver and NVDEC
+  through a passed-through GPU. Recording, the player's full screen and drag
+  and drop, and PipeWire's own latency have not run on a real desktop yet.
+
+**On Windows**
+
+- `VideoDecoder` has no AV1 and no CPU path yet: a stream the GPU doesn't
+  decode fails there (export still uses Media Foundation and NVDEC). D3D11
+  takes VP9 only as 8-bit 4:2:0. Opening AVIF without the Store extension
+  needs an NVIDIA GPU.
+
+**On every system**
+
+- The crate's own H.264 decoder takes progressive 8-bit 4:2:0 only: no
+  interlaced video, High 10, 4:2:2 or 4:4:4. GPU decoders may take them.
+- Video codecs other than H.264, HEVC, VP9 and AV1 (MPEG-2, VC-1, VP8 video,
+  ProRes and others) are not decoded; VP9 is not encoded.
+- Audio codecs other than AAC, MP3, MP2, Opus, FLAC and PCM (AC-3, E-AC-3,
+  DTS, Vorbis, ALAC and others) are not decoded. The AAC encoder makes AAC-LC
+  only, not HE-AAC.
+- Bitmap subtitles (PGS, VobSub, DVB) are not read; only text ones are.
+- MP3 gapless information (encoder delay and padding) is not kept when a
+  track is copied, and MP3 files written here carry none.
+
+## Features in detail
+
+### Capture
+
+Windows.Graphics.Capture records a monitor, a window (its client area or the
+whole window), or a fixed area of either. Frames stay on the GPU from capture
+to encoder.
+
+On macOS, ScreenCaptureKit records a display, part of one or a window. On
+Linux, X11 records a monitor, part of one or a window. Under Wayland the user
+picks a monitor or window in the desktop's screen sharing dialog (the
+xdg-desktop-portal ScreenCast interface) and the frames come over PipeWire;
+a token from the first recording skips the dialog the next time.
+
+### Video encoding
+
+| Codec | NVIDIA | AMD and Intel | CPU |
+|---|---|---|---|
+| H.264 | NVENC | Media Foundation | x264 (`x264` feature) |
+| HEVC | NVENC | Media Foundation | x265 (`x265` feature) |
+| AV1 | NVENC | Media Foundation | SVT-AV1 (`svt-av1` feature) |
+
+NVENC is used directly. Rate control: CBR, VBR, constant quality, constant QP
+and lossless. On macOS, VideoToolbox encodes H.264 and HEVC. On Linux, VA-API
+encodes H.264 with CBR, VBR or constant QP, falling back to the CPU encoders
+when no GPU takes it.
+
+### Audio
+
+On Windows, telecine records system sound, one process (such as a game),
+everything but one process, any playback device and microphones. Each source
+can be its own track, mixed into one, or both. Each has its own volume and
+mute that can change while recording, and a microphone can have noise
+suppression. Tracks are encoded as AAC, Opus, MP3 or FLAC.
+
+On macOS, system sound (macOS 13) and the microphone (macOS 15) are recorded;
+on Linux, system sound and the microphone come from PulseAudio or PipeWire.
+Both encode their tracks as AAC, Opus, MP3 or FLAC. Windows encodes AAC, MP3
+and FLAC through Media Foundation; macOS uses AudioToolbox for AAC; elsewhere
+AAC-LC, MP3 and FLAC have encoders of this crate's own.
+
+### Files, replay buffer and streaming
+
+- Files are MP4, MOV, Matroska, WebM (AV1 with Opus) or MPEG-TS (H.264 or
+  HEVC with AAC, MP3 or Opus), fragmented by default so a crash still
+  leaves a playable file.
+- Recording can pause and resume, and start and stop files while the
+  recording goes on. On Windows it can also show a picture in place of the
+  capture.
+- The replay buffer lives in memory or on disk; its last N seconds can be
+  saved at any time.
+- Live streaming goes out over RTMP and RTMPS, with reconnects and a choice of
+  audio tracks.
+
+### Editing and export
+
+For files you already have:
+
+- Export: cut, crop, turn, scale, watermark, EBU R128 loudness, re-encode.
+- Cuts copied without encoding that still start on the exact frame.
+- Join, repair and probe.
+- Thumbnails, contact sheets, animated GIFs or WebPs and audio waveforms.
+
+On Windows, export and the media tools decode video through Media
+Foundation, or through the GPU for what Media Foundation can't decode: NVDEC
+on NVIDIA, D3D11 video decoding for H.264 and HEVC on any GPU. On macOS and
+Linux they use `VideoDecoder` (below); crop, turn, scale and watermark run on
+the CPU, and the video is encoded with VideoToolbox on macOS and with VA-API
+H.264 or the x264, x265 and SVT-AV1 features on Linux.
+
+### Video decoding
+
+`VideoDecoder` has the same calls on every system and gives pictures in
+display order with their colour information (BT.601, BT.709, BT.2020, PQ, HLG):
+
+| System | Tried in turn | Pictures come as |
+|---|---|---|
+| Windows | D3D11 video decoding on your own device: H.264, HEVC (10-bit included), VP9 | NV12 or P010 textures, nothing copied |
+| Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP9), the CPU | NV12 or P010 in memory |
+| macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it), the CPU | NV12 or P010 in memory |
+
+On the CPU, H.264 is decoded by a decoder of this crate (progressive 8-bit
+4:2:0, Baseline to High, bit-exact on the conformance streams it takes, about
+twice real time for 1080p60 on one core and faster with more). On Linux, HEVC,
+VP9 and AV1 use the system's libde265, libvpx and libdav1d, loaded when first
+needed. When a GPU decoder turns a stream down before its first picture, the
+next one takes over from the start. `FrameReader` turns any of these pictures
+into scaled BGRA, HDR tone mapped to SDR.
+
+### Playback and decoding
+
+| Type | What it does |
+|---|---|
+| `Demuxer` | Reads packets as they arrive (HLS, DASH, live), from any `Read`, or from a file or ranged reader with seeking |
+| `VideoDecoder` | Decodes H.264, HEVC (10-bit and HDR10/HLG included), VP9 and AV1 (not yet on Windows); see [Video decoding](#video-decoding) |
+| `FrameReader` | Turns decoded frames into scaled BGRA for previews, tone mapping HDR to SDR |
+| `AudioDecoder` | Turns AAC (LC, HE-AAC and HE-AAC v2 with parametric stereo), MP3 and MP2, Opus, FLAC and PCM into f32 PCM at the rate and channel count you ask for, with decoders of its own on every system. HE-AAC and parametric stereo match the ISO conformance references to the limit of their 24-bit samples |
+| `save_audio` | Saves a track as WAV, FLAC, AAC or MP3; a track already in the target codec is copied |
+| `subtitle_text`, `parse_subtitles` | Text subtitle tracks come out as packets that `subtitle_text` reads; `parse_subtitles` reads .srt and .vtt files |
+| `PacketRecorder` | Writes the packets you read to MP4, MOV, MKV, WebM or MPEG-TS, a replay buffer and RTMP without decoding them |
+| `Picture` | Opens, crops, turns, scales and saves pictures; formats under [Pictures](#pictures) |
+| `Animation` | Opens, crops, turns, scales and saves animated GIF, WebP, APNG and JPEG XL, keeping each frame's time and the loop count |
+
+### Containers
+
+| Container | Read (`Demuxer`) | Written |
+|---|---|---|
+| MP4 | Yes | Yes |
+| MOV | Yes | Yes |
+| Matroska (MKV) | Yes | Yes |
+| WebM | Yes | Yes: AV1 or VP9, Opus |
+| MPEG-TS | Yes | Yes: H.264 or HEVC; AAC, MP3 or Opus |
+| MP3 | Yes | Audio tracks (`save_audio`) |
+| AAC | Yes | Audio tracks (`save_audio`) |
+| WAV | Yes | Audio tracks (`save_audio`) |
+| FLAC | Yes | Audio tracks (`save_audio`) |
+
+Text subtitle tracks are read from Matroska (SubRip, ASS, WebVTT) and from MP4
+(timed text, WebVTT).
+
+### Pictures
+
+`Picture`, `Animation` and `telecine convert` handle these. Windows reads
+through WIC and macOS through ImageIO; PNG, JPEG, WebP, GIF, JPEG XL, BMP, TIFF and
+ICO also have codecs of their own here, which Linux uses. The table is for Windows;
+off Windows, JPEG XR is not supported, and on Linux HEIC, AVIF (opened) and
+camera raw are not yet.
+
+| Format | Opened | Saved |
+|---|---|---|
+| JPEG | Yes | Yes, quality 1 to 100 (90 by default), full colour detail from 90 up; transparency laid over white |
+| PNG | Yes, APNG animations included | Yes, with transparency; animations as APNG |
+| WebP | Yes, with a decoder of its own: lossy, lossless, transparency, animation | Yes, with an encoder of its own: lossy (VP8) with transparency, lossless (VP8L) at quality 100, still or animated |
+| HEIC, HEIF | Yes, on the GPU without the Store extensions (HEVC 8-bit 4:2:0, grids and transparency included); through the extensions otherwise | Yes, through the GPU's HEVC encoder, with transparency, up to 8192 pixels a side |
+| AVIF | Yes, on NVIDIA GPUs without the Store extensions; through the extensions otherwise | Yes, through the GPU's AV1 encoder or SVT-AV1 (`svt-av1` feature), with transparency, up to 8192 pixels a side |
+| GIF | Yes, with a decoder of its own, animation included | Yes, one frame or an animation in up to 255 colours, exact when it has no more (videos become animated GIFs or WebPs through `telecine gif`) |
+| BMP | Yes | Yes; transparency laid over white |
+| TIFF | Yes | Yes, with transparency |
+| JPEG XR | Yes | Yes, with transparency |
+| ICO, camera raw | Yes | No |
+| JPEG XL | Yes, with a decoder of its own: lossy, lossless, transparency, animation | Yes, with an encoder of its own: lossy (VarDCT), lossless (Modular) at quality 100, still or animated |
+
+Pictures are turned by their Exif orientation and converted to sRGB when
+opened; they can be cropped, turned and scaled before saving. `Animation`
+opens GIF, WebP, APNG and JPEG XL with every frame, and `telecine convert`
+turns any of these animations into another, with the same timing and loop
+count.
+
+## Requirements
+
+- Windows 10 1903 or later; Windows 11 24H2 for the lowest capture overhead.
+  Process audio capture needs Windows 10 2004.
+- A GPU with a video encoder for hardware encoding. AV1 needs an NVIDIA RTX 40,
+  AMD RX 7000 or Intel Arc or newer.
+- Rust 1.88 or later and the MSVC toolchain.
+- macOS 12.3 or later for recording on macOS.
+- X11, or Wayland with xdg-desktop-portal and PipeWire, and PulseAudio or
+  PipeWire's PulseAudio server for sound, for recording on Linux.
+- For video decoding on Linux, any of: the NVIDIA driver (libcuda,
+  libnvcuvid), a VA-API driver (libva with iHD, i965 or Mesa), and for HEVC,
+  VP9 and AV1 on the CPU the libde265, libvpx and libdav1d packages. H.264
+  needs none of them.
+- For `telecine play` on Linux: an X server (XWayland is fine) and PulseAudio
+  or PipeWire's PulseAudio server; fontconfig and FreeType for subtitles,
+  which fall back to a built-in font without them.
+
+## Usage
+
+```text
+cargo add telecine
+```
+
+```rust,no_run
+use std::time::Duration;
+use telecine::{Recorder, VideoCodec};
+
+fn main() -> telecine::Result<()> {
+    let recorder = Recorder::builder("game.mp4")
+        .codec(VideoCodec::Hevc)
+        .fps(60)
+        .bitrate_kbps(20_000)
+        .start()?;
+    std::thread::sleep(Duration::from_secs(10));
+    let stats = recorder.stop()?;
+    println!("{} frames, {} bytes", stats.frames_encoded, stats.bytes);
+    Ok(())
+}
+```
+
+A replay buffer of the last two minutes, saved on demand:
+
+```rust,no_run
+use telecine::RecorderBuilder;
+
+fn main() -> telecine::Result<()> {
+    let recorder = RecorderBuilder::replay_only(120).start()?;
+    // ... when something worth keeping happens:
+    recorder.save_replay("clip.mp4", Some(30))?;
+    Ok(())
+}
+```
+
+Exporting part of a file at 720p:
+
+```rust,no_run
+use std::time::Duration;
+use telecine::Export;
+
+fn main() -> telecine::Result<()> {
+    let stats = Export::new("game.mp4", "clip.mp4")
+        .range(Duration::from_secs(5)..Duration::from_secs(20))
+        .max_height(720)
+        .run(|done| {
+            println!("{:.0}%", done * 100.0);
+            true
+        })?;
+    println!("{} frames at {:.1}x real time", stats.frames, stats.speed);
+    Ok(())
+}
+```
+
+[`examples/record.rs`](examples/record.rs) records with most of the options
+from the command line:
+
+```text
+cargo run --release --example record -- 10 hevc 60 20000 out.mp4 --window game --tracks app,mic
+```
+
+## Command line
+
+[`telecine-cli`](crates/telecine-cli) builds a `telecine` program on the
+library, to probe, convert, join, repair, record and play files:
+
+```text
+cargo install telecine-cli
+
+telecine probe live.ts                      # tracks, length, frame rate, bitrate
+telecine probe clip.mp4 --packets --json    # every packet, as JSON
+telecine convert live.ts clip.mp4 --copy -s 1:30 -e 2:00
+telecine convert clip.mp4 small.mkv --codec hevc --height 720 --bitrate 4000 --audio opus
+telecine convert clip.mp4 short.mp4 --crop 1080:1080:420:0 --watermark logo.png --loudness -14
+telecine convert film.mkv sound.flac --audio-track 2   # or .wav, .aac or .mp3; the same codec is copied
+telecine convert clip.mp4 rtmp://live.example.com/app/key   # streams it in real time
+telecine join part1.mp4 part2.mp4 -o whole.mp4
+telecine thumbnail clip.mp4 cover.jpg -t 1:05     # or --sheet 4x4 for a contact sheet
+telecine convert photo.heic photo.jpg --quality 85 --height 1080
+telecine gif clip.mp4 moment.gif -s 12 -e 16 --width 480 --fps 15   # or moment.webp
+telecine convert moment.gif moment.webp     # animated; --quality 100 is lossless
+telecine repair cut-off.mp4
+telecine record game.mp4 --window "Game" --tracks app,mic --denoise -t 60
+telecine play clip.mp4                      # keys below; drop another file on the window to play it
+telecine play film.mkv --audio-track 2 --speed 1.5 --loop
+telecine play film.mp4 --sub film.tr.srt    # film.srt or film.vtt beside it is found by itself
+telecine play https://example.com/live/master.m3u8 --hls-height 720
+telecine probe https://example.com/live/master.m3u8 -t 30
+```
+
+`--help` after any command lists its options. Where a file goes in, so can
+an HLS playlist's address: live streams start at the live edge, Amazon IVS
+low-latency HLS included.
+
+Probing, copying, joining, repairing and converting pictures and animations
+work everywhere, and so do encoding video again, `thumbnail` and `gif`.
+`play` opens a window on every system, and recording works where the library records.
+`--features x264,x265` builds the CPU encoders in, which puts the program
+under the GPL (see [License](#license)).
+
+### Player keys
+
+| Key | Action |
+|---|---|
+| Space | Pause |
+| Left, Right | Seek 5 s |
+| Page Up, Page Down | Seek 60 s |
+| 0 to 9 | Jump to that tenth |
+| `.`, `,` | Step a picture on or back |
+| `[` and `]` (or `-` and `+`) | Change the speed |
+| Backspace | Set the speed back |
+| A | Switch the sound track |
+| S | Switch the subtitles |
+| L | Loop |
+| Up, Down, mouse wheel | Volume |
+| M | Mute |
+| F, double click | Full screen |
+| Esc, Q | Quit |
+
+## Cargo features
+
+| Feature | Default | What it adds | Building it needs |
+|---|---|---|---|
+| `opus` | yes | Opus audio | CMake |
+| `rtmps` | yes | `rtmps://` streaming over the system's TLS: SChannel, Secure Transport or OpenSSL | |
+| `hls` | yes | HLS input with `Hls`, Amazon IVS low-latency HLS included | |
+| `x264` | no | Software H.264 (GPL, see below) | nasm on `PATH` for speed |
+| `x265` | no | Software HEVC (GPL, see below) | CMake, a C++ compiler, nasm for speed |
+| `svt-av1` | no | Software AV1 | CMake, nasm for speed |
+
+The encoder sources come as git submodules; clone with
+`git clone --recursive`, or run `git submodule update --init` after cloning.
+
+## License
+
+telecine's own code is licensed under either of the [MIT license](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.
+
+The `x264` and `x265` features bring in x264 and x265 through their own
+crates, [`telecine-x264-sys`](crates/telecine-x264-sys) and
+[`telecine-x265-sys`](crates/telecine-x265-sys), which are licensed under the
+GNU General Public License, version 2 or later, like the encoders. A program
+built with either feature has to be distributed under the GPL. Without them
+nothing of the GPL is built in.
+
+Unless you explicitly state otherwise, any contribution you submit for
+inclusion in telecine is dual licensed as above, without any additional terms
+or conditions.
+
+It builds in third-party code under these licenses:
+
+| Code | Where | License |
+|---|---|---|
+| x264 | `crates/telecine-x264-sys/vendor/x264` | GPL-2.0-or-later |
+| x265 | `crates/telecine-x265-sys/vendor/x265` | GPL-2.0-or-later |
+| SVT-AV1 | `vendor/svt-av1` | BSD-3-Clause-Clear, with the Alliance for Open Media patent license |
+| Opus | `vendor/opus` | BSD-3-Clause |
+| NVIDIA Video Codec SDK headers | `vendor/nvenc`, `vendor/nvdec` | MIT |
+| PacketVideo AAC decoder (tables) | `src/aac` | Apache-2.0 |
+| libxaac (SBR details) | `src/aac/sbr` | Apache-2.0 |
+| libjxl (tables and steps) | `src/jxl` | BSD-3-Clause |
+| jxl-oxide (transforms, ICC) | `src/jxl` | MIT or Apache-2.0 |
+| VP8 data format, RFC 6386 (tables) | `src/webp/vp8` | BSD-3-Clause |
+| The Independent JPEG Group's software (IDCT, FDCT, upsampling) | `src/jpeg` | IJG license |
+
+[NOTICE](NOTICE) holds their copyright notices and license texts. This
+software is based in part on the work of the Independent JPEG Group.
+
+The codecs written here (AAC and MP3 decoders and encoders, FLAC, H.264, VP8 and VP8L WebP, JPEG XL, JPEG,
+PNG and deflate, GIF, TIFF, BMP, HEIF) name the specifications and code they
+follow in their source files.
+
+Noise suppression uses the `nnnoiseless` crate, a Rust port of RNNoise with
+its trained model, under the BSD-3-Clause license.
+
+NVENC and NVDEC are loaded from the NVIDIA driver at run time, and on Linux
+libva, libde265, libvpx and libdav1d from the system; nothing of them is
+distributed. Shipping software that encodes or decodes H.264, HEVC or
+AAC can need patent licenses in some countries; that is up to whoever
+distributes it.

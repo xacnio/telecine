@@ -1,0 +1,21 @@
+[package]
+name = "telecine-x264-sys"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Vendored x264 (H.264 encoder) behind a small C surface, for telecine"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/xacnio/telecine"
+keywords = ["x264", "h264", "encoder", "ffi"]
+categories = ["external-ffi-bindings", "multimedia::encoding"]
+links = "x264"
+exclude = [
+    "vendor/x264/doc",
+]
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+
+[build-dependencies]
+cc = "1.2"

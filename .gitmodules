@@ -1,0 +1,13 @@
+[submodule "vendor/x264"]
+	path = crates/telecine-x264-sys/vendor/x264
+	url = https://code.videolan.org/videolan/x264.git
+	branch = stable
+[submodule "vendor/x265"]
+	path = crates/telecine-x265-sys/vendor/x265
+	url = https://bitbucket.org/multicoreware/x265_git.git
+[submodule "vendor/svt-av1"]
+	path = vendor/svt-av1
+	url = https://gitlab.com/AOMediaCodec/SVT-AV1.git
+[submodule "vendor/opus"]
+	path = vendor/opus
+	url = https://github.com/xiph/opus.git

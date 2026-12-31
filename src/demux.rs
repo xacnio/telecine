@@ -1,0 +1,476 @@
+//! Reads back fragmented MP4 files this crate wrote: the init segment and,
+//! per fragment, where it sits and what a new file needs to rebase it. Only the
+//! `moof` boxes are read; sample data stays on disk.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+
+use crate::clock::HNS_PER_SEC;
+use crate::codec::AudioCodec;
+use crate::subtitle::SubtitleCodec;
+use crate::error::{Error, Result};
+use crate::mux::VIDEO_TRACK;
+use crate::output::Fragment;
+
+/// One fragment found in a file.
+pub(crate) struct Found {
+    /// File offset of the `moof`.
+    pub moof_at: u64,
+    /// File offset of the `mdat` that follows the `moof`.
+    pub mdat_at: u64,
+    pub mdat_len: u64,
+    /// The `moof` alone in `data`, with its offsets filled in.
+    pub fragment: Fragment,
+}
+
+pub(crate) struct Scanned {
+    pub init: Vec<u8>,
+    pub fragments: Vec<Found>,
+}
+
+/// Size and type of the box at the reader's position, and its header length.
+fn header(file: &mut File) -> std::io::Result<Option<(u64, [u8; 4], u64)>> {
+    let mut head = [0u8; 8];
+    match file.read_exact(&mut head) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let kind: [u8; 4] = head[4..].try_into().unwrap();
+    let size = u32::from_be_bytes(head[..4].try_into().unwrap()) as u64;
+    Ok(Some(match size {
+        1 => {
+            let mut large = [0u8; 8];
+            file.read_exact(&mut large)?;
+            (u64::from_be_bytes(large), kind, 16)
+        }
+        // To the end of the file: only an `mdat` being written does this.
+        0 => (u64::MAX, kind, 8),
+        size => (size, kind, 8),
+    }))
+}
+
+/// Scans `file`. A fragment cut off by a crash ends the scan without an error.
+pub(crate) fn scan(file: &mut File) -> Result<Scanned> {
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(0))?;
+    let mut init = Vec::new();
+    let mut timescales = HashMap::new();
+    let mut fragments = Vec::new();
+    let mut at = 0u64;
+    while let Some((size, kind, head_len)) = header(file)? {
+        if size < head_len || at.saturating_add(size) > length {
+            break;
+        }
+        match &kind {
+            b"ftyp" | b"moov" => {
+                let mut data = vec![0u8; size as usize];
+                data[..4].copy_from_slice(&(size as u32).to_be_bytes());
+                data[4..8].copy_from_slice(&kind);
+                file.read_exact(&mut data[8..])?;
+                if &kind == b"moov" {
+                    timescales = track_timescales(&data[8..]);
+                }
+                init.extend_from_slice(&data);
+            }
+            b"moof" => {
+                let mut moof = vec![0u8; size as usize];
+                moof[..4].copy_from_slice(&(size as u32).to_be_bytes());
+                moof[4..8].copy_from_slice(&kind);
+                file.read_exact(&mut moof[8..])?;
+                let Some((mdat_size, mdat_kind, mdat_head)) = header(file)? else { break };
+                let mdat_at = at + size;
+                if &mdat_kind != b"mdat" || mdat_size < mdat_head || mdat_at.saturating_add(mdat_size) > length {
+                    break;
+                }
+                let fragment = read_moof(moof, &timescales)
+                    .ok_or(Error::Unsupported("a fragment this crate can't read".into()))?;
+                fragments.push(Found { moof_at: at, mdat_at, mdat_len: mdat_size, fragment });
+                at = mdat_at + mdat_size;
+                file.seek(SeekFrom::Start(at))?;
+                continue;
+            }
+            _ => {
+                file.seek(SeekFrom::Current((size - head_len) as i64))?;
+            }
+        }
+        at += size;
+    }
+    if init.is_empty() {
+        return Err(Error::Unsupported("no MP4 header in the segment".into()));
+    }
+    Ok(Scanned { init, fragments })
+}
+
+/// Children of a box body: `(type, offset of the box in body, box bytes)`.
+pub(crate) fn children(body: &[u8]) -> impl Iterator<Item = ([u8; 4], usize, &[u8])> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let size = u32::from_be_bytes(body.get(at..at + 4)?.try_into().ok()?) as usize;
+        let kind: [u8; 4] = body.get(at + 4..at + 8)?.try_into().ok()?;
+        let item = body.get(at..at + size.max(8))?;
+        let start = at;
+        at += size.max(8);
+        Some((kind, start, item))
+    })
+}
+
+pub(crate) fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Track id to media timescale, from `moov`'s body.
+fn track_timescales(moov: &[u8]) -> HashMap<u32, u32> {
+    let mut out = HashMap::new();
+    for (_, _, trak) in children(moov).filter(|(kind, ..)| kind == b"trak") {
+        let body = &trak[8..];
+        let id = children(body).find(|(kind, ..)| kind == b"tkhd").and_then(|(_, _, tkhd)| {
+            let version = *tkhd.get(8)?;
+            u32_at(tkhd, if version == 1 { 28 } else { 20 })
+        });
+        let scale = children(body)
+            .find(|(kind, ..)| kind == b"mdia")
+            .and_then(|(_, _, mdia)| children(&mdia[8..]).find(|(kind, ..)| kind == b"mdhd"))
+            .and_then(|(_, _, mdhd)| {
+                let version = *mdhd.get(8)?;
+                u32_at(mdhd, if version == 1 { 28 } else { 20 })
+            });
+        if let (Some(id), Some(scale)) = (id, scale) {
+            out.insert(id, scale);
+        }
+    }
+    out
+}
+
+/// What a file needs from a `moof`: sequence and `tfdt` offsets, times and key.
+fn read_moof(moof: Vec<u8>, timescales: &HashMap<u32, u32>) -> Option<Fragment> {
+    let body_at = 8;
+    let mut sequence_at = None;
+    let mut times = Vec::new();
+    let (mut start, mut end, mut key) = (i64::MAX, i64::MIN, false);
+    for (kind, offset, item) in children(&moof[body_at..]) {
+        let item_at = body_at + offset;
+        if &kind == b"mfhd" {
+            sequence_at = Some(item_at + 12);
+            continue;
+        }
+        if &kind != b"traf" {
+            continue;
+        }
+        let (mut track, mut time, mut duration, mut first_flags) = (None, None, 0u64, None);
+        let mut default_duration = 0u64;
+        for (kind, offset, child) in children(&item[8..]) {
+            let child_at = item_at + 8 + offset;
+            match &kind {
+                b"tfhd" => {
+                    track = u32_at(child, 12);
+                    // Optional fields: base data offset (8 bytes), description index, duration.
+                    let flags = u32_at(child, 8)?;
+                    if flags & 0x08 != 0 {
+                        let at = 16 + if flags & 0x01 != 0 { 8 } else { 0 } + if flags & 0x02 != 0 { 4 } else { 0 };
+                        default_duration = u32_at(child, at)? as u64;
+                    }
+                }
+                b"tfdt" => {
+                    // Only the 64-bit form, which this crate writes, can be patched in place.
+                    if child.get(8) != Some(&1) {
+                        return None;
+                    }
+                    time = Some((child_at + 12, u64::from_be_bytes(child.get(12..20)?.try_into().ok()?)));
+                }
+                b"trun" => {
+                    let flags = u32_at(child, 8)? & 0x00ff_ffff;
+                    let count = u32_at(child, 12)? as usize;
+                    let mut at = 16;
+                    if flags & 0x1 != 0 {
+                        at += 4;
+                    }
+                    if flags & 0x4 != 0 {
+                        first_flags = u32_at(child, at);
+                        at += 4;
+                    }
+                    let per = [0x100, 0x200, 0x400, 0x800].iter().filter(|&&f| flags & f != 0).count() * 4;
+                    if flags & 0x100 == 0 {
+                        duration += count as u64 * default_duration;
+                    }
+                    for i in 0..count {
+                        let sample = at + i * per;
+                        if flags & 0x100 != 0 {
+                            duration += u32_at(child, sample)? as u64;
+                        }
+                        if i == 0 && flags & 0x400 != 0 && first_flags.is_none() {
+                            let skip = [0x100, 0x200].iter().filter(|&&f| flags & f != 0).count() * 4;
+                            first_flags = u32_at(child, sample + skip);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (track, (time_at, time)) = (track?, time?);
+        let scale = *timescales.get(&track)?;
+        let to_hns = |t: u64| (t as i128 * HNS_PER_SEC as i128 / scale as i128) as i64;
+        times.push((time_at, scale, track));
+        start = start.min(to_hns(time));
+        if track == VIDEO_TRACK {
+            end = to_hns(time + duration);
+            // sample_is_non_sync_sample is bit 16.
+            key = first_flags.is_some_and(|f| f & 0x0001_0000 == 0);
+        }
+    }
+    let moof_len = moof.len();
+    Some(Fragment { data: moof, moof_len, sequence_at: sequence_at?, times, start, end: end.max(start), key })
+}
+
+/// One sample of a track run.
+#[derive(Clone, Copy)]
+pub(crate) struct Sample {
+    pub size: u32,
+    pub duration: u32,
+    /// Composition offset, in the track's timescale.
+    pub offset: i32,
+    pub key: bool,
+}
+
+/// One track's samples in a fragment, stored back to back.
+pub(crate) struct Run {
+    pub track: u32,
+    /// Decode time of the first sample, in the track's timescale.
+    pub time: u64,
+    /// Where the samples start, from the start of the `moof`.
+    pub data_offset: u64,
+    pub samples: Vec<Sample>,
+}
+
+/// Every track run of a `moof` (the whole box), for files whose data offsets
+/// count from the `moof`, as this crate's do.
+pub(crate) fn runs(moof: &[u8]) -> Option<Vec<Run>> {
+    let mut out = Vec::new();
+    for (kind, _, traf) in children(moof.get(8..)?) {
+        if &kind != b"traf" {
+            continue;
+        }
+        let (mut track, mut time) = (None, 0u64);
+        let (mut default_duration, mut default_size, mut default_flags) = (0, 0, 0);
+        for (kind, _, child) in children(&traf[8..]) {
+            match &kind {
+                b"tfhd" => {
+                    let flags = u32_at(child, 8)? & 0x00ff_ffff;
+                    track = u32_at(child, 12);
+                    let mut at = 16;
+                    for (bit, len) in [(0x1, 8), (0x2, 4)] {
+                        if flags & bit != 0 {
+                            at += len;
+                        }
+                    }
+                    if flags & 0x8 != 0 {
+                        default_duration = u32_at(child, at)?;
+                        at += 4;
+                    }
+                    if flags & 0x10 != 0 {
+                        default_size = u32_at(child, at)?;
+                        at += 4;
+                    }
+                    if flags & 0x20 != 0 {
+                        default_flags = u32_at(child, at)?;
+                    }
+                }
+                b"tfdt" => {
+                    time = if child.get(8) == Some(&1) {
+                        u64::from_be_bytes(child.get(12..20)?.try_into().ok()?)
+                    } else {
+                        u32_at(child, 12)? as u64
+                    };
+                }
+                b"trun" => {
+                    let version = *child.get(8)?;
+                    let flags = u32_at(child, 8)? & 0x00ff_ffff;
+                    let count = u32_at(child, 12)? as usize;
+                    let mut at = 16;
+                    let mut data_offset = 0;
+                    if flags & 0x1 != 0 {
+                        data_offset = u32_at(child, at)? as i32 as i64;
+                        at += 4;
+                    }
+                    let mut first_flags = None;
+                    if flags & 0x4 != 0 {
+                        first_flags = u32_at(child, at);
+                        at += 4;
+                    }
+                    let mut samples = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let mut field = |bit: u32, default: u32| -> Option<u32> {
+                            if flags & bit == 0 {
+                                return Some(default);
+                            }
+                            let value = u32_at(child, at)?;
+                            at += 4;
+                            Some(value)
+                        };
+                        let duration = field(0x100, default_duration)?;
+                        let size = field(0x200, default_size)?;
+                        let sample_flags = field(0x400, default_flags)?;
+                        let offset = field(0x800, 0)?;
+                        let sample_flags = if i == 0 { first_flags.unwrap_or(sample_flags) } else { sample_flags };
+                        let offset = if version == 0 { offset.min(i32::MAX as u32) as i32 } else { offset as i32 };
+                        samples.push(Sample { size, duration, offset, key: sample_flags & 0x0001_0000 == 0 });
+                    }
+                    let next = time + samples.iter().map(|s| s.duration as u64).sum::<u64>();
+                    out.push(Run { track: track?, time, data_offset: data_offset.max(0) as u64, samples });
+                    time = next;
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(out)
+}
+
+/// What a track of an init segment is.
+pub(crate) enum Media {
+    /// `fourcc` of the sample entry: `avc1`, `hvc1` or `av01`, or `avc3`
+    /// and `hev1` from other muxers.
+    Video { fourcc: [u8; 4], width: u16, height: u16 },
+    Audio { codec: AudioCodec, sample_rate: u32, channels: u16 },
+    Subtitle { codec: SubtitleCodec },
+}
+
+/// One track of an init segment.
+pub(crate) struct TrackInfo {
+    pub id: u32,
+    pub timescale: u32,
+    pub media: Media,
+    /// `avcC`/`hvcC`/`av1C` contents, or the AAC `AudioSpecificConfig`.
+    pub config: Vec<u8>,
+    pub name: Option<String>,
+    /// Media time presentation starts at (the B-frame delay), in the timescale.
+    pub delay: u64,
+    /// How long the one edit presents, in the movie's timescale.
+    pub edit: Option<u64>,
+}
+
+/// The first child box of `body` named `name`, whole.
+pub(crate) fn find<'a>(body: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    children(body).find(|(kind, ..)| kind == name).map(|(_, _, b)| b)
+}
+
+/// The tracks of an init segment (`ftyp` + `moov`) this crate wrote.
+pub(crate) fn tracks(init: &[u8]) -> Option<Vec<TrackInfo>> {
+    let moov = find(init, b"moov")?;
+    children(&moov[8..]).filter(|(kind, ..)| kind == b"trak").map(|(_, _, trak)| track(&trak[8..])).collect()
+}
+
+/// One track from a `trak` body.
+pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
+    let tkhd = find(body, b"tkhd")?;
+    let id = u32_at(tkhd, if tkhd.get(8) == Some(&1) { 28 } else { 20 })?;
+    let mdia = find(body, b"mdia")?;
+    let mdhd = find(&mdia[8..], b"mdhd")?;
+    let timescale = u32_at(mdhd, if mdhd.get(8) == Some(&1) { 28 } else { 20 })?;
+    let stbl = find(&find(&find(&mdia[8..], b"minf")?[8..], b"stbl")?[8..], b"stsd")?;
+    // stsd: header, version and flags, entry count, then the entry.
+    let entry = children(stbl.get(16..)?).next()?.2;
+    let fourcc: [u8; 4] = entry.get(4..8)?.try_into().ok()?;
+    let (media, config) = if matches!(&fourcc, b"mp4a" | b"Opus" | b"fLaC") {
+        let mut channels = u16::from_be_bytes(entry.get(24..26)?.try_into().ok()?);
+        let mut sample_rate = u32_at(entry, 32)? >> 16;
+        // QuickTime sound descriptions grow with their version.
+        let boxes = match u16::from_be_bytes(entry.get(16..18)?.try_into().ok()?) {
+            1 => entry.get(52..)?,
+            2 => {
+                sample_rate = f64::from_bits(u64::from_be_bytes(entry.get(40..48)?.try_into().ok()?)).round() as u32;
+                channels = u32_at(entry, 48)? as u16;
+                entry.get(72..)?
+            }
+            _ => entry.get(36..)?,
+        };
+        // QuickTime puts the `esds` inside a `wave`.
+        let esds = find(boxes, b"esds").or_else(|| find(find(boxes, b"wave")?.get(8..)?, b"esds"));
+        let (codec, config) = match &fourcc {
+            b"Opus" => (AudioCodec::Opus, opus_head(find(boxes, b"dOps")?.get(8..)?)?),
+            // The STREAMINFO block after its 4 byte header.
+            b"fLaC" => (AudioCodec::Flac, find(boxes, b"dfLa")?.get(16..50)?.to_vec()),
+            _ => match audio_config(esds?.get(12..)?)? {
+                (0x6b | 0x69, _) => (AudioCodec::Mp3, Vec::new()),
+                (_, config) => (AudioCodec::Aac, config),
+            },
+        };
+        (Media::Audio { codec, sample_rate, channels }, config)
+    } else if matches!(&fourcc, b"tx3g" | b"wvtt") {
+        let codec = if &fourcc == b"tx3g" { SubtitleCodec::MovText } else { SubtitleCodec::WebVtt };
+        (Media::Subtitle { codec }, Vec::new())
+    } else {
+        let width = u16::from_be_bytes(entry.get(32..34)?.try_into().ok()?);
+        let height = u16::from_be_bytes(entry.get(34..36)?.try_into().ok()?);
+        let config = children(entry.get(86..)?)
+            .find(|(kind, ..)| matches!(kind, b"avcC" | b"hvcC" | b"av1C" | b"vpcC"))
+            .map(|(_, _, b)| b[8..].to_vec())?;
+        (Media::Video { fourcc, width, height }, config)
+    };
+    let name = find(body, b"udta")
+        .and_then(|udta| find(&udta[8..], b"name"))
+        .map(|n| String::from_utf8_lossy(&n[8..]).into_owned());
+    let elst = find(body, b"edts").and_then(|edts| find(&edts[8..], b"elst"));
+    let delay = elst
+        .and_then(|elst| match elst.get(8)? {
+            0 => Some(u32_at(elst, 20)? as i32 as i64),
+            _ => Some(u64::from_be_bytes(elst.get(24..32)?.try_into().ok()?) as i64),
+        })
+        .unwrap_or(0)
+        .max(0) as u64;
+    let edit = elst
+        .filter(|elst| u32_at(elst, 12) == Some(1))
+        .and_then(|elst| match elst.get(8)? {
+            0 => Some(u32_at(elst, 16)? as u64),
+            _ => Some(u64::from_be_bytes(elst.get(16..24)?.try_into().ok()?)),
+        })
+        .filter(|&d| d > 0);
+    Some(TrackInfo { id, timescale, media, config, name, delay, edit })
+}
+
+/// An `OpusHead` from a `dOps` body.
+pub(crate) fn opus_head(dops: &[u8]) -> Option<Vec<u8>> {
+    let mut head = b"OpusHead".to_vec();
+    head.push(1);
+    head.push(*dops.get(1)?);
+    head.extend_from_slice(&u16::from_be_bytes(dops.get(2..4)?.try_into().ok()?).to_le_bytes());
+    head.extend_from_slice(&u32_at(dops, 4)?.to_le_bytes());
+    head.extend_from_slice(&u16::from_be_bytes(dops.get(8..10)?.try_into().ok()?).to_le_bytes());
+    head.push(0);
+    Some(head)
+}
+
+/// The object type and `DecoderSpecificInfo` (empty when there is none)
+/// inside an `esds` body's descriptors.
+fn audio_config(mut data: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let mut object = 0;
+    // Tags: 3 ES, 4 DecoderConfig, 5 DecoderSpecificInfo.
+    loop {
+        let Some(&tag) = data.first() else {
+            return Some((object, Vec::new()));
+        };
+        let mut len = 0usize;
+        let mut at = 1;
+        loop {
+            let byte = *data.get(at)?;
+            len = len << 7 | (byte & 0x7f) as usize;
+            at += 1;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let body = data.get(at..at + len)?;
+        match tag {
+            // ES_ID and flags; this crate writes none of the optional fields.
+            3 => data = body.get(3..)?,
+            // Object type, stream type, buffer size and bitrates.
+            4 => {
+                object = *body.first()?;
+                data = body.get(13..)?;
+            }
+            5 => return Some((object, body.to_vec())),
+            _ => data = data.get(at + len..)?,
+        }
+    }
+}

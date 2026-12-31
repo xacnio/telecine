@@ -1,0 +1,247 @@
+//! Bare audio files: MPEG audio (MP3 and layers I and II) and AAC in ADTS
+//! frames, with an ID3v2 tag in front or not.
+
+use std::collections::VecDeque;
+use std::io::Read;
+
+use super::{to_hns, Input, Packet, Track, TrackKind};
+use crate::codec::AudioCodec;
+use crate::error::Result;
+
+/// The track id a bare audio file's packets carry.
+const TRACK: u32 = 1;
+
+const ADTS_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
+/// One frame's header, read.
+struct Frame {
+    length: usize,
+    /// Bytes of header before the payload a decoder takes.
+    header: usize,
+    samples: i64,
+    rate: u32,
+    channels: u16,
+    /// The AAC `AudioSpecificConfig`; empty for MPEG audio.
+    config: Vec<u8>,
+}
+
+fn adts(h: &[u8]) -> Option<Frame> {
+    if h.len() < 7 || h[0] != 0xff || h[1] & 0xf6 != 0xf0 {
+        return None;
+    }
+    let length = ((h[3] as usize & 3) << 11) | (h[4] as usize) << 3 | (h[5] as usize) >> 5;
+    let header = if h[1] & 1 == 1 { 7 } else { 9 };
+    let profile = (h[2] >> 6) + 1;
+    let rate_index = (h[2] >> 2) & 0xf;
+    let channel_config = ((h[2] & 1) << 2) | (h[3] >> 6);
+    let rate = *ADTS_RATES.get(rate_index as usize)?;
+    if length <= header {
+        return None;
+    }
+    Some(Frame {
+        length,
+        header,
+        samples: 1024 * ((h[6] & 3) as i64 + 1),
+        rate,
+        channels: if channel_config == 7 { 8 } else { channel_config as u16 },
+        config: vec![(profile << 3) | (rate_index >> 1), ((rate_index & 1) << 7) | (channel_config << 3)],
+    })
+}
+
+fn mpeg(h: &[u8]) -> Option<Frame> {
+    if h.len() < 4 || h[0] != 0xff || h[1] & 0xe0 != 0xe0 {
+        return None;
+    }
+    // Version: 3 MPEG-1, 2 MPEG-2, 0 MPEG-2.5. Layer: 3 is I, 1 is III.
+    let (version, layer) = ((h[1] >> 3) & 3, (h[1] >> 1) & 3);
+    let (bitrate_index, rate_index) = ((h[2] >> 4) as usize, ((h[2] >> 2) & 3) as usize);
+    if version == 1 || layer == 0 || bitrate_index == 0 || bitrate_index == 15 || rate_index == 3 {
+        return None;
+    }
+    let v1 = version == 3;
+    const V1: [[u32; 15]; 3] = [
+        [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+        [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+        [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    ];
+    const V2_LAYER1: [u32; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256];
+    const V2: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    let kbps = match (v1, layer) {
+        (true, _) => V1[(3 - layer) as usize][bitrate_index],
+        (false, 3) => V2_LAYER1[bitrate_index],
+        _ => V2[bitrate_index],
+    };
+    let rate = [44_100, 48_000, 32_000][rate_index] >> [2, 0, 1, 0][version as usize];
+    let padding = ((h[2] >> 1) & 1) as usize;
+    let bits = kbps as usize * 1000;
+    let (length, samples) = match layer {
+        3 => ((12 * bits / rate as usize + padding) * 4, 384),
+        2 => (144 * bits / rate as usize + padding, 1152),
+        _ if v1 => (144 * bits / rate as usize + padding, 1152),
+        _ => (72 * bits / rate as usize + padding, 576),
+    };
+    Some(Frame { length, header: 0, samples, rate, channels: if h[3] >> 6 == 3 { 1 } else { 2 }, config: Vec::new() })
+}
+
+/// What a Xing, Info or VBRI frame gives, if this is one: such a frame holds
+/// no sound.
+struct VbrInfo {
+    frames: Option<u32>,
+    /// Encoder delay and padding in samples, from a LAME tag.
+    gaps: Option<(u32, u32)>,
+}
+
+fn vbr_info(frame: &[u8]) -> Option<VbrInfo> {
+    let (v1, mono) = ((frame[1] >> 3) & 3 == 3, frame[3] >> 6 == 3);
+    let side = match (v1, mono) {
+        (true, false) => 32,
+        (true, true) | (false, false) => 17,
+        (false, true) => 9,
+    };
+    let at = 4 + side;
+    let tag = frame.get(at..at + 4)?;
+    if tag == b"Xing" || tag == b"Info" {
+        let flags = u32::from_be_bytes(frame.get(at + 4..at + 8)?.try_into().ok()?);
+        let frames = (flags & 1 == 1).then(|| frame.get(at + 8..at + 12)).flatten();
+        // Frames, bytes, table of contents, quality, then the LAME tag.
+        let lame = at + 8 + [4, 4, 100, 4].iter().enumerate().filter(|(i, _)| flags >> i & 1 == 1).map(|(_, n)| n).sum::<usize>();
+        let gaps = frame
+            .get(lame..lame + 24)
+            .filter(|tag| [&b"LAME"[..], b"Lavf", b"Lavc"].contains(&&tag[..4]))
+            .map(|tag| ((tag[21] as u32) << 4 | (tag[22] as u32) >> 4, (tag[22] as u32 & 15) << 8 | tag[23] as u32));
+        return Some(VbrInfo { frames: frames.map(|b| u32::from_be_bytes(b.try_into().unwrap())), gaps });
+    }
+    if frame.get(36..40)? == b"VBRI" {
+        return Some(VbrInfo { frames: frame.get(50..54).map(|b| u32::from_be_bytes(b.try_into().unwrap())), gaps: None });
+    }
+    None
+}
+
+/// Bytes of an ID3v2 tag at the start of `head`, 0 without one.
+pub(super) fn tag_length(head: &[u8]) -> u64 {
+    if head.len() < 10 || &head[..3] != b"ID3" {
+        return 0;
+    }
+    let size = head[6..10].iter().fold(0u64, |n, &b| n << 7 | (b & 0x7f) as u64);
+    let footer = if head[5] & 0x10 != 0 { 10 } else { 0 };
+    10 + size + footer
+}
+
+/// Whether `head` starts a bare audio file, and whether it's AAC.
+pub(super) fn detect(head: &[u8]) -> Option<bool> {
+    if tag_length(head) > 0 {
+        // The frames come after the tag; which kind shows at the first one.
+        return Some(false);
+    }
+    if adts(head).is_some() {
+        return Some(true);
+    }
+    mpeg(head).is_some().then_some(false)
+}
+
+pub(super) struct Elementary {
+    pub changed: bool,
+    /// Frames times sum from; for MP3 the Xing frame count.
+    pub duration: Option<i64>,
+    /// ID3v2 bytes still to pass.
+    skip: u64,
+    /// Bytes read and not yet used.
+    buffer: Vec<u8>,
+    /// AAC rather than MPEG audio, once the first frame told.
+    aac: Option<bool>,
+    samples: i64,
+    first: bool,
+    /// What the Xing frame said: frame count, encoder delay and padding.
+    vbr: Option<VbrInfo>,
+}
+
+impl Elementary {
+    pub fn new(head: &[u8]) -> Self {
+        Self { changed: false, duration: None, skip: tag_length(head), buffer: Vec::new(), aac: None, samples: 0, first: true, vbr: None }
+    }
+
+    /// Reads until `buffer` holds `n` bytes; false if the stream ends first.
+    fn fill<R: Read>(&mut self, input: &mut Input<R>, n: usize) -> Result<bool> {
+        while self.buffer.len() < n {
+            let at = self.buffer.len();
+            self.buffer.resize(n, 0);
+            let got = input.fill(&mut self.buffer[at..])?;
+            self.buffer.truncate(at + got);
+            if got == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reads one frame; false at the end.
+    pub fn step<R: Read>(&mut self, input: &mut Input<R>, tracks: &mut Vec<Track>, queue: &mut VecDeque<Packet>) -> Result<bool> {
+        if self.skip > 0 {
+            let skip = std::mem::take(&mut self.skip);
+            if !input.go_to(input.position + skip)? {
+                return Ok(false);
+            }
+        }
+        loop {
+            if !self.fill(input, 9)? {
+                return Ok(false);
+            }
+            let header = match self.aac {
+                Some(true) => adts(&self.buffer),
+                Some(false) => mpeg(&self.buffer),
+                None => adts(&self.buffer).or_else(|| mpeg(&self.buffer)),
+            };
+            let Some(frame) = header else {
+                // Lost sync, or a tag between frames: on to the next sync byte.
+                let next = self.buffer.iter().skip(1).position(|&b| b == 0xff).map_or(self.buffer.len(), |i| i + 1);
+                self.buffer.drain(..next);
+                continue;
+            };
+            if !self.fill(input, frame.length)? {
+                return Ok(false);
+            }
+            let data: Vec<u8> = self.buffer.drain(..frame.length).collect();
+            let aac = !frame.config.is_empty();
+            if self.aac.is_none() {
+                self.aac = Some(aac);
+            }
+            let first = std::mem::take(&mut self.first);
+            if first && !aac && let Some(info) = vbr_info(&data) {
+                self.duration = info.frames.map(|n| to_hns(n as i64 * frame.samples, frame.rate));
+                self.vbr = Some(info);
+                continue;
+            }
+            let kind = TrackKind::Audio {
+                codec: if aac { AudioCodec::Aac } else { AudioCodec::Mp3 },
+                sample_rate: frame.rate,
+                channels: frame.channels,
+            };
+            if tracks.first().is_none_or(|t| t.kind != kind || t.config != frame.config) {
+                let gaps = self.vbr.as_ref().and_then(|v| Some((v.frames, v.gaps?)));
+                *tracks = vec![Track {
+                    id: TRACK,
+                    kind,
+                    config: frame.config.clone(),
+                    language: None,
+                    audio_start: gaps.map(|(_, (delay, _))| to_hns(delay as i64, frame.rate)),
+                    audio_end: gaps.and_then(|(frames, (_, padding))| {
+                        Some(to_hns(frames? as i64 * frame.samples - padding as i64, frame.rate))
+                    }),
+                }];
+                self.changed = true;
+            }
+            let pts = to_hns(self.samples, frame.rate);
+            self.samples += frame.samples;
+            queue.push_back(Packet {
+                track: TRACK,
+                data: data[frame.header..].to_vec(),
+                pts,
+                dts: pts,
+                duration: to_hns(frame.samples, frame.rate),
+                keyframe: true,
+                discontinuity: false,
+            });
+            return Ok(true);
+        }
+    }
+}

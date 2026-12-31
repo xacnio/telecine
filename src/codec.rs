@@ -1,0 +1,78 @@
+//! The codecs telecine knows, on every platform.
+
+/// Video codecs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VideoCodec {
+    /// H.264: plays everywhere.
+    H264,
+    /// HEVC: smaller files than H.264 at the same quality.
+    Hevc,
+    /// Needs an AV1 encoder: NVIDIA RTX 40 or newer, AMD RX 7000 or newer, Intel Arc.
+    Av1,
+    /// For decoding WebM only: nothing here encodes it.
+    Vp9,
+}
+
+/// Audio codecs: of recorded tracks, and of tracks read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioCodec {
+    /// AAC-LC: plays everywhere.
+    #[default]
+    Aac,
+    /// Smaller than AAC at the same quality.
+    Opus,
+    /// For players and services that take nothing newer.
+    Mp3,
+    /// Lossless and several times larger.
+    Flac,
+    /// Uncompressed, as WAV files hold it: read and decoded only, nothing
+    /// encodes it.
+    Pcm,
+}
+
+/// How the encoder spends bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateControl {
+    /// Constant bitrate: predictable size, the usual choice for streaming.
+    Cbr {
+        /// Kilobits per second.
+        kbps: u32,
+    },
+    /// Variable bitrate averaging `kbps`, never above `max_kbps`.
+    Vbr {
+        /// The average, in kilobits per second.
+        kbps: u32,
+        /// The ceiling.
+        max_kbps: u32,
+    },
+    /// Constant quality, 1 (smallest) to 100 (best). Size follows the content.
+    Quality(u8),
+    /// Variable bitrate holding a quality level: lower is better,
+    /// on the codec's quantizer scale (0-51, AV1 0-255). Averages at most `kbps`
+    /// and never goes above `max_kbps`.
+    TargetQuality {
+        /// The quality level.
+        cq: u8,
+        /// The highest average, in kilobits per second.
+        kbps: u32,
+        /// The ceiling.
+        max_kbps: u32,
+    },
+    /// The same quantizer for every frame: 0 (best) to 51,
+    /// for AV1 to 255.
+    ConstantQp(u8),
+    /// Every pixel kept. Exact on NVIDIA for H.264 and HEVC and with x264;
+    /// elsewhere, and for AV1, the finest quantizer. Very large files.
+    Lossless,
+}
+
+impl RateControl {
+    /// The bitrate to announce in the stream headers.
+    pub(crate) fn nominal_kbps(self) -> u32 {
+        match self {
+            Self::Cbr { kbps } | Self::Vbr { kbps, .. } | Self::TargetQuality { kbps, .. } => kbps,
+            Self::Quality(_) | Self::ConstantQp(_) | Self::Lossless => 0,
+        }
+    }
+}

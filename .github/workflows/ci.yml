@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly, for the longer fuzzing run.
+    - cron: "0 3 * * 1"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    # Windows runner minutes are billed on private repositories.
+    if: ${{ !github.event.repository.private }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Tests
+        # Tests that need a GPU, a screen or media files are ignored.
+        run: cargo test --workspace --all-features
+      - name: Docs
+        run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  linux:
+    # Linux minutes are cheap, so this one runs on the private repository too.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sources
+        run: git submodule update --init --depth 1 vendor/opus crates/telecine-x264-sys/vendor/x264
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y nasm xvfb libssl-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: |
+          cargo clippy -p telecine --all-targets --features x264 -- -D warnings
+          cargo clippy -p telecine-cli --all-targets --features x264 -- -D warnings
+      - name: Tests
+        run: |
+          cargo test -p telecine --lib --features x264
+          cargo test -p telecine-cli
+      - name: Recording under Xvfb
+        run: xvfb-run -a -s "-screen 0 1280x720x24" cargo test -p telecine --lib --features x264 -- --ignored --nocapture records_the_x_screen
+      - name: Docs
+        run: cargo doc -p telecine --no-deps --features x264
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  fuzz:
+    # A minute a target on pushes once public, half an hour each weekly.
+    if: ${{ github.event_name != 'push' && github.event_name != 'pull_request' || !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [demuxer, demuxer_stream]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Fuzz
+        run: >-
+          cargo fuzz run ${{ matrix.target }} --
+          -dict=fuzz/demuxer.dict -max_len=16384 -rss_limit_mb=2048
+          -max_total_time=${{ github.event_name == 'schedule' && 1800 || 60 }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts
+
+  macos:
+    # What builds on macOS: containers, packets, streaming, repair, recording.
+    if: ${{ !github.event.repository.private }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Opus sources
+        run: git submodule update --init --depth 1 vendor/opus
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy -p telecine-cli --all-targets -- -D warnings
+      - name: Tests
+        run: |
+          cargo test --lib
+          cargo test -p telecine-cli
+      - name: Docs
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    if: ${{ !github.event.repository.private }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets --all-features

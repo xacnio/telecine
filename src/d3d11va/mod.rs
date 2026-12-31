@@ -1,0 +1,904 @@
+//! Video decoding with D3D11 (DXVA) on any GPU whose driver decodes H.264,
+//! HEVC or VP9. The codecs in `hwdec` parse headers, keep the reference
+//! pictures and order the output; this side fills DXVA's buffers.
+
+mod h264;
+mod hevc;
+mod vp9;
+
+use std::collections::VecDeque;
+
+use windows::core::{Interface, GUID};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoDecoder, ID3D11VideoDecoderOutputView, ID3D11VideoDevice, D3D11_BIND_DECODER, D3D11_BOX,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
+    D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEX2D_VDOV,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VDOV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, D3D11_VIDEO_DECODER_BUFFER_DESC,
+    D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX, D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS,
+    D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, D3D11_VIDEO_DECODER_BUFFER_TYPE, D3D11_VIDEO_DECODER_CONFIG,
+    D3D11_VIDEO_DECODER_DESC, D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC, D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC_0,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
+
+use crate::error::{Context, Error, Result};
+use crate::frame::{nv12_to_bgra, scale_nv12, tone_map};
+use crate::hwdec::{self, Accel, Shown};
+use crate::VideoCodec;
+
+/// `DXVA_NoEncrypt`.
+const NO_ENCRYPTION: GUID = GUID::from_u128(0x1b81bed0_a0c7_11d3_b984_00c04f2e73c5);
+
+/// `DXVA_Slice_H264_Short`, `DXVA_Slice_HEVC_Short` and `DXVA_Slice_VPx_Short`, which share a layout.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct SliceShort {
+    location: u32,
+    bytes: u32,
+    bad_slice_chopping: u16,
+}
+
+const _: () = assert!(size_of::<SliceShort>() == 10);
+
+fn as_bytes<T: Copy>(value: &T) -> &[u8] {
+    // SAFETY: The DXVA structs are packed plain data.
+    unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }
+}
+
+/// What a DXVA decoder for one picture size needs.
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    profile: GUID,
+    /// `ConfigBitstreamRaw` of the short slice format.
+    raw: u32,
+    width: u32,
+    height: u32,
+    align: u32,
+    count: usize,
+    /// NV12, or P010 for 10-bit pictures.
+    format: DXGI_FORMAT,
+}
+
+impl Layout {
+    fn new(layout: &hwdec::Layout) -> Result<Self> {
+        let ten_bit = layout.bit_depth == 10;
+        let (profile, raw, align) = match layout.codec {
+            VideoCodec::H264 => (D3D11_DECODER_PROFILE_H264_VLD_NOFGT, 2, 16),
+            VideoCodec::Hevc if ten_bit => (D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, 1, 128),
+            VideoCodec::Hevc => (D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, 1, 128),
+            VideoCodec::Vp9 if !ten_bit => (D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, 1, 128),
+            VideoCodec::Vp9 => return Err(Error::Unsupported("D3D11 decoding takes only VP9 profile 0 (8-bit 4:2:0)".into())),
+            VideoCodec::Av1 => return Err(Error::Unsupported("AV1 has no D3D11 decoder here".into())),
+        };
+        let format = if ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
+        Ok(Self { profile, raw, width: layout.width, height: layout.height, align, count: layout.count, format })
+    }
+}
+
+/// The decoder and its surfaces, made for one layout.
+struct Surfaces {
+    decoder: ID3D11VideoDecoder,
+    texture: ID3D11Texture2D,
+    views: Vec<ID3D11VideoDecoderOutputView>,
+    layout: Layout,
+}
+
+/// The device side every codec shares.
+struct Engine {
+    device: ID3D11Device,
+    video: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    surfaces: Option<Surfaces>,
+    /// Counts surface sets, so frames of an old set are told apart.
+    generation: u64,
+    feedback: u32,
+}
+
+impl Engine {
+    fn new(device: &ID3D11Device, profile: &GUID, name: &str) -> Result<Self> {
+        // SAFETY: Interface queries and a format check on a live device.
+        unsafe {
+            let context = device.GetImmediateContext()?;
+            let video: ID3D11VideoDevice =
+                device.cast().map_err(|_| Error::Unsupported("the GPU has no video decoding".into()))?;
+            let video_context: ID3D11VideoContext = context.cast()?;
+            if !video.CheckVideoDecoderFormat(profile, DXGI_FORMAT_NV12).is_ok_and(|b| b.as_bool()) {
+                return Err(Error::Unsupported(format!("the GPU doesn't decode {name}")));
+            }
+            Ok(Self { device: device.clone(), video, video_context, surfaces: None, generation: 0, feedback: 0 })
+        }
+    }
+
+    fn fits(&self, layout: &Layout) -> bool {
+        self.surfaces.as_ref().is_some_and(|s| s.layout == *layout)
+    }
+
+    fn slots(&self) -> usize {
+        self.surfaces.as_ref().map_or(0, |s| s.views.len())
+    }
+
+    fn next_feedback(&mut self) -> u32 {
+        self.feedback = self.feedback.wrapping_add(1).max(1);
+        self.feedback
+    }
+
+    /// Makes the decoder and surfaces for `layout` unless they fit already.
+    fn prepare(&mut self, layout: Layout) -> Result<()> {
+        if self.fits(&layout) {
+            return Ok(());
+        }
+        self.surfaces = None;
+        let desc = D3D11_VIDEO_DECODER_DESC {
+            Guid: layout.profile,
+            SampleWidth: layout.width,
+            SampleHeight: layout.height,
+            OutputFormat: layout.format,
+        };
+        // SAFETY: Object creation on a live device; descriptors outlive the calls.
+        unsafe {
+            if !self.video.CheckVideoDecoderFormat(&layout.profile, layout.format).is_ok_and(|b| b.as_bool()) {
+                let depth = if layout.format == DXGI_FORMAT_P010 { "10-bit" } else { "this" };
+                return Err(Error::Unsupported(format!("the GPU doesn't decode {depth} video")));
+            }
+            let mut config = None;
+            for i in 0..self.video.GetVideoDecoderConfigCount(&desc)? {
+                let mut c = D3D11_VIDEO_DECODER_CONFIG::default();
+                self.video.GetVideoDecoderConfig(&desc, i, &mut c)?;
+                if c.ConfigBitstreamRaw == layout.raw && c.guidConfigBitstreamEncryption == NO_ENCRYPTION {
+                    config = Some(c);
+                    break;
+                }
+            }
+            let config = config
+                .ok_or(Error::Unsupported(format!("the GPU can't decode {}x{} video", layout.width, layout.height)))?;
+            let decoder = self.video.CreateVideoDecoder(&desc, &config).context("Creating the video decoder")?;
+            let texture_desc = D3D11_TEXTURE2D_DESC {
+                Width: layout.width.next_multiple_of(layout.align),
+                Height: layout.height.next_multiple_of(layout.align),
+                MipLevels: 1,
+                ArraySize: layout.count as u32,
+                Format: layout.format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_DECODER.0 as u32,
+                ..Default::default()
+            };
+            let mut texture = None;
+            self.device.CreateTexture2D(&texture_desc, None, Some(&mut texture)).context("Creating decoder surfaces")?;
+            let texture = texture.ok_or(Error::Unsupported("no decoder surfaces".into()))?;
+            let mut views = Vec::with_capacity(layout.count);
+            for slice in 0..layout.count as u32 {
+                let view_desc = D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
+                    DecodeProfile: layout.profile,
+                    ViewDimension: D3D11_VDOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VDOV { ArraySlice: slice } },
+                };
+                let mut view = None;
+                self.video.CreateVideoDecoderOutputView(&texture, &view_desc, Some(&mut view)).context("Creating a decoder view")?;
+                views.push(view.ok_or(Error::Unsupported("no decoder view".into()))?);
+            }
+            self.surfaces = Some(Surfaces { decoder, texture, views, layout });
+        }
+        self.generation += 1;
+        Ok(())
+    }
+
+    /// Decodes one picture into `slot` from `data`, which `slices` divide.
+    fn submit(&self, slot: usize, params: &[u8], qmatrix: Option<&[u8]>, data: &[u8], slices: &mut [SliceShort]) -> Result<()> {
+        let surfaces = self.surfaces.as_ref().ok_or(Error::Unsupported("no decoder".into()))?;
+        // Bitstream buffers end on 128 bytes; the last slice takes the padding.
+        let padding = data.len().next_multiple_of(128) - data.len();
+        if let Some(last) = slices.last_mut() {
+            last.bytes += padding as u32;
+        }
+        let decoder = &surfaces.decoder;
+        let video = &self.video_context;
+        // SAFETY: Each buffer is filled within the size the driver reports, then released.
+        unsafe {
+            let mut tries = 0;
+            loop {
+                match video.DecoderBeginFrame(decoder, &surfaces.views[slot], 0, None) {
+                    Ok(()) => break,
+                    // The surface is still in use.
+                    Err(e) if e.code().0 == 0x8000000Au32 as i32 && tries < 100 => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(e) => return Err(Error::Windows { context: "Starting a frame", source: e }),
+                }
+            }
+            let result = (|| -> Result<()> {
+                // Copies `bytes` and then `zeros` zero bytes.
+                let fill = |kind: D3D11_VIDEO_DECODER_BUFFER_TYPE, bytes: &[u8], zeros: usize| -> Result<D3D11_VIDEO_DECODER_BUFFER_DESC> {
+                    let (mut size, mut data) = (0u32, std::ptr::null_mut());
+                    video.GetDecoderBuffer(decoder, kind, &mut size, &mut data).context("Getting a decoder buffer")?;
+                    let total = bytes.len() + zeros;
+                    let fits = total <= size as usize;
+                    if fits {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast::<u8>(), bytes.len());
+                        std::ptr::write_bytes(data.cast::<u8>().add(bytes.len()), 0, zeros);
+                    }
+                    video.ReleaseDecoderBuffer(decoder, kind).context("Releasing a decoder buffer")?;
+                    if !fits {
+                        return Err(Error::Unsupported("picture too big for the decoder buffer".into()));
+                    }
+                    Ok(D3D11_VIDEO_DECODER_BUFFER_DESC { BufferType: kind, DataSize: total as u32, ..Default::default() })
+                };
+                let mut descs = Vec::with_capacity(4);
+                descs.push(fill(D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, params, 0)?);
+                if let Some(qmatrix) = qmatrix {
+                    descs.push(fill(D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX, qmatrix, 0)?);
+                }
+                let slices: Vec<u8> = slices.iter().flat_map(|s| as_bytes(s).to_vec()).collect();
+                descs.push(fill(D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, &slices, 0)?);
+                descs.push(fill(D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, data, padding)?);
+                video.SubmitDecoderBuffers(decoder, &descs).context("Submitting decoder buffers")
+            })();
+            let ended = video.DecoderEndFrame(decoder).context("Ending a frame");
+            result?;
+            ended?;
+        }
+        Ok(())
+    }
+}
+
+/// A decoded picture waiting to be taken.
+struct Ready {
+    texture: ID3D11Texture2D,
+    slot: usize,
+    generation: u64,
+    time: i64,
+    shown: Shown,
+}
+
+/// Pictures in display order, and the one last handed out.
+#[derive(Default)]
+struct Output {
+    ready: VecDeque<Ready>,
+    held: Option<(u64, usize)>,
+}
+
+impl Output {
+    /// Whether a surface still has a picture nobody has finished with.
+    fn busy(&self, generation: u64, slot: usize) -> bool {
+        self.held == Some((generation, slot)) || self.ready.iter().any(|r| r.generation == generation && r.slot == slot)
+    }
+
+    fn push(&mut self, engine: &Engine, slot: usize, time: i64, shown: Shown) {
+        if let Some(surfaces) = &engine.surfaces {
+            self.ready.push_back(Ready { texture: surfaces.texture.clone(), slot, generation: engine.generation, time, shown });
+        }
+    }
+}
+
+/// The device and its output, as the codecs see them.
+struct Dxva {
+    engine: Engine,
+    output: Output,
+}
+
+impl Accel for Dxva {
+    const LONG_SLICES: bool = false;
+
+    fn fits(&self, layout: &hwdec::Layout) -> bool {
+        Layout::new(layout).is_ok_and(|l| self.engine.fits(&l))
+    }
+
+    fn prepare(&mut self, layout: hwdec::Layout) -> Result<()> {
+        self.engine.prepare(Layout::new(&layout)?)
+    }
+
+    fn free_slot(&self, held: &dyn Fn(usize) -> bool) -> Result<usize> {
+        (0..self.engine.slots())
+            .find(|&slot| !held(slot) && !self.output.busy(self.engine.generation, slot))
+            .ok_or_else(hwdec::no_free_slot)
+    }
+
+    fn output(&mut self, slot: usize, time: i64, shown: Shown) {
+        self.output.push(&self.engine, slot, time, shown);
+    }
+
+    fn h264(&mut self, picture: &hwdec::h264::Picture) -> Result<()> {
+        h264::submit(&mut self.engine, picture)
+    }
+
+    fn hevc(&mut self, picture: &hwdec::hevc::Picture) -> Result<()> {
+        hevc::submit(&mut self.engine, picture)
+    }
+
+    fn vp9(&mut self, picture: &hwdec::vp9::Picture) -> Result<()> {
+        vp9::submit(&mut self.engine, picture)
+    }
+}
+
+/// Video decoding on the GPU through D3D11, for H.264 (up to High, 8-bit
+/// 4:2:0, progressive), HEVC (Main and Main 10) and VP9 (profile 0) on any
+/// GPU whose driver decodes them.
+///
+/// Feed it access units, or VP9 frames as WebM holds them, with [`decode`](Self::decode), then take the
+/// pictures that are ready, in display order, with
+/// [`receive`](Self::receive) until it returns `None`. Pictures stay on the
+/// GPU: each is a slice of an NV12 texture array, P010 for 10-bit video, on
+/// the device the decoder was made with.
+///
+/// ```no_run
+/// # fn run(device: &windows::Win32::Graphics::Direct3D11::ID3D11Device, units: Vec<(Vec<u8>, i64)>) -> telecine::Result<()> {
+/// let mut decoder = telecine::VideoDecoder::new(device, telecine::VideoCodec::H264)?;
+/// for (unit, time) in units {
+///     decoder.decode(&unit, time)?;
+///     while let Some(frame) = decoder.receive() {
+///         // Draw `frame.texture`, array slice `frame.index`, before the next receive.
+///     }
+/// }
+/// decoder.flush()?;
+/// while let Some(frame) = decoder.receive() {}
+/// # Ok(()) }
+/// ```
+pub struct VideoDecoder {
+    accel: Dxva,
+    codec: hwdec::Decoder,
+}
+
+// SAFETY: The device is free-threaded and the immediate context is only used
+// through `&mut self`, or behind the device's multithread lock when shared.
+unsafe impl Send for VideoDecoder {}
+
+/// A decoded picture: one slice of an NV12 or P010 texture array.
+///
+/// The surface stays the picture's until the next
+/// [`VideoDecoder::receive`]; copy or draw it before then.
+pub struct DecodedFrame {
+    /// The decoder's texture array: NV12, or P010 when `bit_depth` is 10.
+    pub texture: ID3D11Texture2D,
+    /// The array slice holding this picture.
+    pub index: u32,
+    /// Left edge of the visible picture in the texture.
+    pub x: u32,
+    /// Top edge of the visible picture in the texture.
+    pub y: u32,
+    /// Visible width, even.
+    pub width: u32,
+    /// Visible height, even.
+    pub height: u32,
+    /// The time given with the access unit the picture came in.
+    pub time: i64,
+    /// Pixel aspect ratio as width:height, `(1, 1)` for square pixels.
+    pub sample_aspect: (u32, u32),
+    /// Full-range (0-255) samples rather than limited range (16-235).
+    pub full_range: bool,
+    /// Colour matrix as ITU-T H.273 numbers it: 1 BT.709, 5 and 6 BT.601,
+    /// 9 BT.2020, 2 when the stream doesn't say.
+    pub matrix: u8,
+    /// Colour primaries, H.273 numbers: 1 BT.709, 9 BT.2020, 2 unsaid.
+    pub primaries: u8,
+    /// Transfer characteristics, H.273 numbers: 1 BT.709, 16 PQ (HDR10),
+    /// 18 HLG, 2 unsaid.
+    pub transfer: u8,
+    /// Bits per sample: 8, or 10.
+    pub bit_depth: u8,
+}
+
+impl DecodedFrame {
+    /// Whether the picture is HDR: PQ or HLG.
+    pub fn is_hdr(&self) -> bool {
+        matches!(self.transfer, 16 | 18)
+    }
+}
+
+impl VideoDecoder {
+    /// A decoder for `codec` on `device`, which needs
+    /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`. Share the device between threads
+    /// only with its multithread protection on.
+    pub fn new(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
+        let engine = match codec {
+            VideoCodec::H264 => Engine::new(device, &D3D11_DECODER_PROFILE_H264_VLD_NOFGT, "H.264")?,
+            VideoCodec::Hevc => Engine::new(device, &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, "HEVC")?,
+            VideoCodec::Vp9 => Engine::new(device, &D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, "VP9")?,
+            VideoCodec::Av1 => return Err(Error::Unsupported("AV1 has no D3D11 decoder here".into())),
+        };
+        Ok(Self { accel: Dxva { engine, output: Output::default() }, codec: hwdec::Decoder::new(codec)? })
+    }
+
+    /// Takes the decoder configuration record from the container (`avcC`
+    /// or `hvcC`): its parameter sets, and from then on access units come
+    /// with length prefixes instead of start codes. VP9 needs none; its
+    /// record is ignored.
+    pub fn configure(&mut self, record: &[u8]) -> Result<()> {
+        self.codec.configure(&mut self.accel, record)
+    }
+
+    /// Decodes one access unit: Annex B, or length-prefixed after
+    /// [`configure`](Self::configure). `time` comes back with its picture.
+    /// New parameter sets in the stream take effect at the next keyframe,
+    /// sizes included.
+    pub fn decode(&mut self, data: &[u8], time: i64) -> Result<()> {
+        self.codec.decode(&mut self.accel, data, time)
+    }
+
+    /// Ends the stream: every picture still held becomes ready.
+    pub fn flush(&mut self) -> Result<()> {
+        self.codec.flush(&mut self.accel)
+    }
+
+    /// Forgets every picture, for a seek or a switch to another stream.
+    /// Parameter sets and the configuration stay; decoding starts again at
+    /// the next keyframe.
+    pub fn reset(&mut self) {
+        self.accel.output = Output::default();
+        self.codec.reset();
+    }
+
+    /// The next picture in display order, if one is ready.
+    pub fn receive(&mut self) -> Option<DecodedFrame> {
+        let output = &mut self.accel.output;
+        let Some(ready) = output.ready.pop_front() else {
+            output.held = None;
+            return None;
+        };
+        output.held = Some((ready.generation, ready.slot));
+        let (x, y, width, height) = ready.shown.area;
+        Some(DecodedFrame {
+            texture: ready.texture,
+            index: ready.slot as u32,
+            x,
+            y,
+            width,
+            height,
+            time: ready.time,
+            sample_aspect: ready.shown.signal.sample_aspect,
+            full_range: ready.shown.signal.full_range,
+            matrix: ready.shown.signal.matrix,
+            primaries: ready.shown.signal.primaries,
+            transfer: ready.shown.signal.transfer,
+            bit_depth: ready.shown.bit_depth,
+        })
+    }
+
+    fn has_ready(&self) -> bool {
+        !self.accel.output.ready.is_empty()
+    }
+}
+
+/// Copies decoded pictures off the GPU as BGRA bytes, scaled, for
+/// thumbnails and small previews.
+///
+/// Use it on the thread that decodes, or with the device's multithread
+/// protection on: it copies on the device's immediate context.
+#[derive(Default)]
+pub struct FrameReader {
+    staging: Option<(ID3D11Texture2D, (u32, u32, bool))>,
+    bgra: Vec<u8>,
+}
+
+// SAFETY: As for `VideoDecoder`.
+unsafe impl Send for FrameReader {}
+
+impl FrameReader {
+    /// A reader with nothing allocated yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The frame's visible picture as BGRA rows of `width` x `height`
+    /// pixels, its own size where either is 0, scaled by averaging. Alpha
+    /// is 255. HDR comes out tone mapped to SDR.
+    pub fn bgra(&mut self, frame: &DecodedFrame, width: u32, height: u32) -> Result<&[u8]> {
+        let (w, h) = if width == 0 || height == 0 { (frame.width, frame.height) } else { (width, height) };
+        let nv12 = self.nv12(frame)?;
+        // Scaled to even sizes, then cut to the odd ones.
+        let (even_w, even_h) = (w.next_multiple_of(2), h.next_multiple_of(2));
+        let scaled =
+            if (even_w, even_h) == (frame.width, frame.height) { nv12 } else { scale_nv12(&nv12, frame.width, frame.height, even_w, even_h) };
+        // Tone mapping leaves BT.709 behind it.
+        let (matrix, full_range) = if frame.is_hdr() { (1, false) } else { (frame.matrix, frame.full_range) };
+        nv12_to_bgra(&scaled, even_w as usize, (w as usize, h as usize), matrix, full_range, &mut self.bgra);
+        Ok(&self.bgra)
+    }
+
+    /// Copies a frame's visible area into tight 8-bit NV12 bytes; HDR is
+    /// tone mapped to BT.709.
+    fn nv12(&mut self, frame: &DecodedFrame) -> Result<Vec<u8>> {
+        // SAFETY: Interface queries on a live texture.
+        let (device, context) = unsafe {
+            let device = frame.texture.GetDevice()?;
+            let context = device.GetImmediateContext()?;
+            (device, context)
+        };
+        let (w, h) = (frame.width, frame.height);
+        let deep = frame.bit_depth > 8;
+        if self.staging.as_ref().is_none_or(|(_, shape)| *shape != (w, h, deep)) {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: if deep { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 },
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
+            let mut staging = None;
+            // SAFETY: Texture creation on a live device.
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }.context("Creating the readback texture")?;
+            self.staging = staging.map(|t| (t, (w, h, deep)));
+        }
+        let (staging, _) = self.staging.as_ref().ok_or(Error::Unsupported("no readback texture".into()))?;
+        let mut out = Vec::with_capacity(w as usize * h as usize * 3 / 2);
+        let mut wide: Vec<u16> = Vec::new();
+        // SAFETY: The mapped rows are read within the pitch and height D3D11 reports.
+        unsafe {
+            let area = D3D11_BOX { left: frame.x, top: frame.y, front: 0, right: frame.x + w, bottom: frame.y + h, back: 1 };
+            context.CopySubresourceRegion(staging, 0, 0, 0, 0, &frame.texture, frame.index, Some(&area));
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).context("Reading a decoded frame")?;
+            let pitch = mapped.RowPitch as usize;
+            let (w, h) = (w as usize, h as usize);
+            let all = std::slice::from_raw_parts(mapped.pData.cast::<u8>().cast_const(), pitch * h * 3 / 2);
+            for row in 0..h + h / 2 {
+                if deep {
+                    wide.extend(all[row * pitch..][..w * 2].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)));
+                } else {
+                    out.extend_from_slice(&all[row * pitch..][..w]);
+                }
+            }
+            context.Unmap(staging, 0);
+        }
+        if deep {
+            out = if frame.is_hdr() {
+                tone_map(&wide, frame.width as usize, frame.height as usize, frame.transfer == 18, frame.full_range)
+            } else {
+                // P010 keeps its 10 bits at the top of each 16.
+                wide.iter().map(|v| (v >> 8) as u8).collect()
+            };
+        }
+        Ok(out)
+    }
+}
+
+/// A decoder whose frames come back as NV12 bytes, for thumbnails, exports
+/// and the player's fallback.
+pub(crate) struct D3d11va {
+    decoder: VideoDecoder,
+    reader: FrameReader,
+    /// Output size, or the picture's own where 0.
+    size: (u32, u32),
+    shown: Vec<u8>,
+}
+
+// SAFETY: As for `VideoDecoder`.
+unsafe impl Send for D3d11va {}
+
+impl D3d11va {
+    /// A decoder on `device`, or on the default GPU when `None`. Frames come
+    /// out `size`, or at their own where 0.
+    pub fn new(device: Option<&ID3D11Device>, codec: VideoCodec, size: (u32, u32)) -> Result<Self> {
+        let device = match device {
+            Some(device) => device.clone(),
+            None => video_device()?,
+        };
+        Ok(Self { decoder: VideoDecoder::new(&device, codec)?, reader: FrameReader::new(), size, shown: Vec::new() })
+    }
+
+    /// Forgets every picture, for a seek.
+    pub fn reset(&mut self) {
+        self.decoder.reset();
+    }
+
+    /// Decodes one access unit in Annex B form, or with `end` outputs what's left.
+    pub fn send(&mut self, data: &[u8], time: i64, end: bool) -> Result<()> {
+        if end { self.decoder.flush() } else { self.decoder.decode(data, time) }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.decoder.has_ready()
+    }
+
+    /// The next frame in display order: time, width, height and NV12 bytes.
+    pub fn receive(&mut self) -> Option<(i64, u32, u32, &[u8])> {
+        let frame = self.decoder.receive()?;
+        let (width, height) = (frame.width, frame.height);
+        let data = self.read_back(&frame).ok()?;
+        self.shown = match self.size {
+            (0, 0) => data,
+            size if size == (width, height) => data,
+            (w, h) => scale_nv12(&data, width, height, w, h),
+        };
+        let (width, height) = if self.size == (0, 0) { (width, height) } else { self.size };
+        Some((frame.time, width, height, &self.shown))
+    }
+
+    /// Copies a frame's visible area into tight NV12 bytes.
+    fn read_back(&mut self, frame: &DecodedFrame) -> Result<Vec<u8>> {
+        self.reader.nv12(frame)
+    }
+}
+
+/// A device on the default GPU with video support and its own locking.
+fn video_device() -> Result<ID3D11Device> {
+    let mut made = None;
+    // SAFETY: Plain device creation; the out pointer is valid.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut made),
+            None,
+            None,
+        )
+    }
+    .context("Creating a D3D11 device for decoding")?;
+    let device = made.ok_or(Error::Unsupported("D3D11 returned no device".into()))?;
+    // SAFETY: Turns on the device's own locking.
+    let _ = unsafe { device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true) };
+    Ok(device)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::bitstream::nal_units;
+
+    pub(crate) fn device() -> ID3D11Device {
+        video_device().unwrap()
+    }
+
+    /// Splits Annex B data into access units at each access unit delimiter.
+    fn access_units(data: &[u8]) -> Vec<Vec<u8>> {
+        let mut units: Vec<Vec<u8>> = Vec::new();
+        for nal in nal_units(data) {
+            if nal[0] & 0x1f == 9 || units.is_empty() {
+                units.push(Vec::new());
+            }
+            let unit = units.last_mut().unwrap();
+            unit.extend_from_slice(&[0, 0, 0, 1]);
+            unit.extend_from_slice(nal);
+        }
+        units
+    }
+
+    /// Decodes every WebM in TC_VP9_DIR through the demuxer and compares the
+    /// frames with the NV12 next to it, from a reference decoder.
+    #[test]
+    #[ignore = "needs a GPU and TC_VP9_DIR"]
+    fn vp9_matches_reference() {
+        let dir = std::path::PathBuf::from(std::env::var("TC_VP9_DIR").unwrap());
+        let device = video_device().unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "webm") {
+                continue;
+            }
+            let reference = std::fs::read(path.with_extension("nv12")).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let mut demuxer = crate::Demuxer::new(std::io::BufReader::new(file)).unwrap();
+            let track = demuxer.tracks().iter().find(|t| matches!(t.kind, crate::TrackKind::Video { .. })).unwrap().clone();
+            let crate::TrackKind::Video { codec, width, height } = track.kind else { unreachable!() };
+            assert_eq!(codec, VideoCodec::Vp9);
+            let frame_size = width as usize * height as usize * 3 / 2;
+            let mut decoder = D3d11va::new(Some(&device), codec, (0, 0)).unwrap();
+            let (mut frames, mut differing, mut worst) = (0usize, 0usize, 0u8);
+            let mut times = Vec::new();
+            let mut check = |time: i64, w: u32, h: u32, data: &[u8]| {
+                assert_eq!((w, h), (width, height));
+                let expected = &reference[frames * frame_size..][..frame_size];
+                let diff = data.iter().zip(expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                differing += (diff > 0) as usize;
+                worst = worst.max(diff);
+                times.push(time);
+                frames += 1;
+            };
+            while let Some(packet) = demuxer.read().unwrap() {
+                if packet.track != track.id {
+                    continue;
+                }
+                decoder.send(&packet.data, packet.pts, false).unwrap();
+                while let Some((time, w, h, data)) = decoder.receive() {
+                    check(time, w, h, data);
+                }
+            }
+            decoder.send(&[], 0, true).unwrap();
+            while let Some((time, w, h, data)) = decoder.receive() {
+                check(time, w, h, data);
+            }
+            eprintln!(
+                "{}: {width}x{height}, {frames} of {} frames, {differing} differ (worst by {worst})",
+                path.file_name().unwrap().to_string_lossy(),
+                reference.len() / frame_size
+            );
+            assert_eq!(frames, reference.len() / frame_size);
+            assert_eq!(differing, 0);
+            assert!(times.windows(2).all(|w| w[1] > w[0]));
+        }
+    }
+
+    /// Reads the first picture of TC_VP9_DIR's `a.webm` as BGRA and
+    /// compares it with `a.bgra` there, from a reference converter that
+    /// takes the nearest chroma sample too; then scaled down.
+    #[test]
+    #[ignore = "needs a GPU and TC_VP9_DIR"]
+    fn reads_bgra() {
+        let dir = std::path::PathBuf::from(std::env::var("TC_VP9_DIR").unwrap());
+        let reference = std::fs::read(dir.join("a.bgra")).unwrap();
+        let file = std::fs::File::open(dir.join("a.webm")).unwrap();
+        let mut demuxer = crate::Demuxer::new(std::io::BufReader::new(file)).unwrap();
+        let device = video_device().unwrap();
+        let mut decoder = VideoDecoder::new(&device, VideoCodec::Vp9).unwrap();
+        let mut reader = FrameReader::new();
+        let frame = loop {
+            let packet = demuxer.read().unwrap().unwrap();
+            if packet.track == 1 {
+                decoder.decode(&packet.data, packet.pts).unwrap();
+            }
+            if let Some(frame) = decoder.receive() {
+                break frame;
+            }
+        };
+        let full = reader.bgra(&frame, 0, 0).unwrap().to_vec();
+        assert_eq!(full.len(), reference.len());
+        let worst = full.iter().zip(&reference).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        let mean = full.iter().zip(&reference).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / full.len() as f64;
+        eprintln!("full size: worst {worst}, mean {mean:.3}");
+        assert!(worst <= 3);
+        let small = reader.bgra(&frame, 161, 91).unwrap();
+        assert_eq!(small.len(), 161 * 91 * 4);
+        assert!(small.chunks(4).all(|p| p[3] == 255));
+    }
+
+    /// Decodes every MP4 in TC_HEVC10_DIR, 10-bit HEVC, and compares the
+    /// 8-bit NV12 that comes back with `name.nv12` there, from a reference
+    /// decoder, or for HDR with `name.ref.nv12`, another converter's SDR,
+    /// which only roughly agrees.
+    #[test]
+    #[ignore = "needs a GPU and TC_HEVC10_DIR"]
+    fn hevc10_matches_reference() {
+        let dir = std::path::PathBuf::from(std::env::var("TC_HEVC10_DIR").unwrap());
+        let device = video_device().unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "mp4") {
+                continue;
+            }
+            let (reference, exact) = match std::fs::read(path.with_extension("nv12")) {
+                Ok(data) => (data, true),
+                Err(_) => (std::fs::read(path.with_extension("ref.nv12")).unwrap(), false),
+            };
+            let open = || {
+                let file = std::fs::File::open(&path).unwrap();
+                let demuxer = crate::Demuxer::new(std::io::BufReader::new(file)).unwrap();
+                let track = demuxer.tracks()[0].clone();
+                (demuxer, track)
+            };
+            // What the frames say about themselves.
+            let (mut demuxer, track) = open();
+            let mut decoder = VideoDecoder::new(&device, VideoCodec::Hevc).unwrap();
+            decoder.configure(&track.config).unwrap();
+            let first = loop {
+                let packet = demuxer.read().unwrap().unwrap();
+                decoder.decode(&packet.data, packet.pts).unwrap();
+                if let Some(frame) = decoder.receive() {
+                    break frame;
+                }
+            };
+            assert_eq!(first.bit_depth, 10);
+            assert_eq!(first.is_hdr(), !exact);
+
+            let (mut demuxer, track) = open();
+            let crate::TrackKind::Video { width, height, .. } = track.kind else { unreachable!() };
+            let frame_size = width as usize * height as usize * 3 / 2;
+            let mut decoder = D3d11va::new(Some(&device), VideoCodec::Hevc, (0, 0)).unwrap();
+            decoder.decoder.configure(&track.config).unwrap();
+            let (mut frames, mut total, mut worst) = (0usize, 0f64, 0u8);
+            let mut check = |data: &[u8]| {
+                let expected = &reference[frames * frame_size..][..frame_size];
+                worst = worst.max(data.iter().zip(expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap());
+                total += data.iter().zip(expected).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / frame_size as f64;
+                frames += 1;
+            };
+            while let Some(packet) = demuxer.read().unwrap() {
+                decoder.send(&packet.data, packet.pts, false).unwrap();
+                while let Some((_, _, _, data)) = decoder.receive() {
+                    check(data);
+                }
+            }
+            decoder.send(&[], 0, true).unwrap();
+            while let Some((_, _, _, data)) = decoder.receive() {
+                check(data);
+            }
+            let mean = total / frames as f64;
+            eprintln!("{}: {frames} frames, mean difference {mean:.2}, worst {worst}", path.file_name().unwrap().to_string_lossy());
+            assert_eq!(frames, reference.len() / frame_size);
+            assert!(if exact { mean < 0.6 && worst <= 2 } else { mean < 20.0 });
+        }
+    }
+
+    fn drain(decoder: &mut VideoDecoder, out: &mut Vec<(i64, u32, u32)>) {
+        while let Some(frame) = decoder.receive() {
+            out.push((frame.time, frame.width, frame.height));
+        }
+    }
+
+    /// Decodes TC_H264_ANNEXB, H.264 with delimiters whose size changes at
+    /// an IDR, as Annex B, as length-prefixed units after an `avcC`, and
+    /// with a reset in the middle.
+    #[test]
+    #[ignore = "needs a GPU and TC_H264_ANNEXB"]
+    fn follows_size_changes_and_resets() {
+        let data = std::fs::read(std::env::var("TC_H264_ANNEXB").unwrap()).unwrap();
+        let units = access_units(&data);
+        let device = video_device().unwrap();
+
+        let mut decoder = VideoDecoder::new(&device, VideoCodec::H264).unwrap();
+        let mut frames = Vec::new();
+        for (i, unit) in units.iter().enumerate() {
+            decoder.decode(unit, i as i64).unwrap();
+            drain(&mut decoder, &mut frames);
+        }
+        decoder.flush().unwrap();
+        drain(&mut decoder, &mut frames);
+        let mut sizes: Vec<(u32, u32)> = frames.iter().map(|f| (f.1, f.2)).collect();
+        sizes.dedup();
+        eprintln!("annex b: {} units, {} frames, sizes {sizes:?}", units.len(), frames.len());
+        // Times are decoding order here, so only each unit's coming back is checked.
+        let mut times: Vec<i64> = frames.iter().map(|f| f.0).collect();
+        times.sort_unstable();
+        assert_eq!(times, (0..units.len() as i64).collect::<Vec<_>>());
+        assert_eq!(sizes.len(), 2);
+
+        // The same with length prefixes and the parameter sets in an avcC.
+        let (mut sps, mut pps) = (None, None);
+        for nal in nal_units(&data) {
+            match nal[0] & 0x1f {
+                7 if sps.is_none() => sps = Some(nal.to_vec()),
+                8 if pps.is_none() => pps = Some(nal.to_vec()),
+                _ => {}
+            }
+        }
+        let (sps, pps) = (sps.unwrap(), pps.unwrap());
+        let mut record = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1];
+        record.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        record.extend_from_slice(&sps);
+        record.push(1);
+        record.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        record.extend_from_slice(&pps);
+        let mut decoder = VideoDecoder::new(&device, VideoCodec::H264).unwrap();
+        decoder.configure(&record).unwrap();
+        let mut prefixed = Vec::new();
+        for (i, unit) in units.iter().enumerate() {
+            let mut out = Vec::new();
+            for nal in nal_units(unit) {
+                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                out.extend_from_slice(nal);
+            }
+            decoder.decode(&out, i as i64).unwrap();
+            drain(&mut decoder, &mut prefixed);
+        }
+        decoder.flush().unwrap();
+        drain(&mut decoder, &mut prefixed);
+        assert_eq!(prefixed, frames);
+
+        // A reset drops what's held and waits for the next keyframe.
+        let mut decoder = VideoDecoder::new(&device, VideoCodec::H264).unwrap();
+        let mut seeked = Vec::new();
+        for (i, unit) in units.iter().enumerate() {
+            if i == units.len() / 3 {
+                decoder.reset();
+            }
+            decoder.decode(unit, i as i64).unwrap();
+            drain(&mut decoder, &mut seeked);
+        }
+        decoder.flush().unwrap();
+        drain(&mut decoder, &mut seeked);
+        let resumed = seeked.iter().filter(|f| f.0 >= units.len() as i64 / 3).map(|f| f.0).min();
+        eprintln!("with a reset at {}: {} frames, resumed at {resumed:?}", units.len() / 3, seeked.len());
+        assert!(seeked.iter().all(|f| f.0 < units.len() as i64 / 3 || f.0 >= resumed.unwrap()));
+    }
+}

@@ -1,0 +1,68 @@
+[package]
+name = "telecine-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "The telecine command: probe, convert, join, repair, record and play media files"
+license = "MIT OR Apache-2.0"
+readme = "../../README.md"
+repository = "https://github.com/xacnio/telecine"
+keywords = ["video", "probe", "player", "screen-recording", "cli"]
+categories = ["multimedia::video", "command-line-utilities"]
+
+[[bin]]
+name = "telecine"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+telecine = { version = "0.1.0", path = "../..", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.101"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+libloading = "0.8"
+x11rb = { version = "0.14", features = ["allow-unsafe-code", "shm"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "objc2", "CFCGTypes"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+
+[features]
+default = ["opus", "rtmps", "hls"]
+## Opus audio, as the library's feature.
+opus = ["telecine/opus"]
+## `rtmps://` streaming.
+rtmps = ["telecine/rtmps"]
+## HLS input from http(s) addresses.
+hls = ["telecine/hls"]
+## x264 on the CPU. x264 is GPL-2.0-or-later: a binary built with it comes under the GPL.
+x264 = ["telecine/x264"]
+## x265 on the CPU. x265 is GPL-2.0-or-later: a binary built with it comes under the GPL.
+x265 = ["telecine/x265"]
+## SVT-AV1 on the CPU.
+svt-av1 = ["telecine/svt-av1"]

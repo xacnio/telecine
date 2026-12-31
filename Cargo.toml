@@ -1,0 +1,131 @@
+[package]
+name = "telecine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Screen and audio recording, GPU video encoding and decoding, muxing, streaming, export and pictures for Windows, macOS and Linux"
+# Its own code is MIT OR Apache-2.0; the rest is adapted or vendored code, see NOTICE.
+license = "(MIT OR Apache-2.0) AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND BSD-3-Clause-Clear AND IJG AND MIT"
+readme = "README.md"
+repository = "https://github.com/xacnio/telecine"
+keywords = ["screen-recording", "video", "audio", "codec", "streaming"]
+categories = ["multimedia::video", "multimedia::audio", "multimedia::encoding", "multimedia::images"]
+
+# Parts of the vendored code no build here uses: docs, tests, model training,
+# other CPU architectures. Keeps the package under crates.io's size limit.
+exclude = [
+    "vendor/opus/dnn/torch",
+    "vendor/opus/doc",
+    "vendor/svt-av1/Docs",
+    "vendor/svt-av1/test",
+    "vendor/svt-av1/third_party/googletest",
+    "vendor/svt-av1/Source/App",
+    "vendor/svt-av1/Source/Lib/ASM_NEON*",
+    "vendor/svt-av1/Source/Lib/ASM_ARM_CRC32",
+    "vendor/svt-av1/ffmpeg_plugin",
+    "vendor/svt-av1/snap",
+]
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+all-features = true
+
+[dependencies]
+native-tls = { version = "0.2", optional = true }
+telecine-x264-sys = { version = "0.1.0", path = "crates/telecine-x264-sys", optional = true }
+telecine-x265-sys = { version = "0.1.0", path = "crates/telecine-x265-sys", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Wdk_Graphics_Direct3D",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.101"
+# RNNoise in Rust, for the microphone's noise suppression.
+nnnoiseless = { version = "0.5", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMSampleBuffer", "CMTime"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSError", "NSString"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "dispatch2",
+    "libc",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+    "SCShareableContent",
+    "SCStream",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+libloading = "0.8"
+x11rb = { version = "0.14", features = ["allow-unsafe-code", "randr", "shm", "xfixes"] }
+# The desktop portal, for screen capture under Wayland.
+zbus = "5"
+
+[features]
+default = ["opus", "rtmps", "hls"]
+## `rtmps://` streaming over the system's TLS (SChannel, Secure Transport or OpenSSL).
+rtmps = ["dep:native-tls"]
+## HLS input, Amazon IVS low-latency HLS included, over the system's TLS.
+hls = ["dep:native-tls"]
+## Opus audio with the vendored libopus. Building it wants CMake.
+opus = []
+## Software H.264 with x264, from `telecine-x264-sys`. x264 is GPL-2.0-or-later, so a
+## program built with this feature comes under the GPL. Building it wants nasm on PATH
+## (or NASM set); without nasm it still builds, several times slower.
+x264 = ["dep:telecine-x264-sys"]
+## Software HEVC with x265, from `telecine-x265-sys`. x265 is GPL-2.0-or-later, so a
+## program built with this feature comes under the GPL. Building it wants CMake and a
+## C++ compiler, and nasm for speed.
+x265 = ["dep:telecine-x265-sys"]
+## Software AV1 with the vendored SVT-AV1. Building it wants CMake, and nasm for speed.
+svt-av1 = []
+
+[build-dependencies]
+cc = "1.2"
+cmake = "0.1"
+
+[[example]]
+name = "record"
+required-features = ["x264", "x265", "svt-av1", "opus", "rtmps"]
+
+[workspace]
+members = ["crates/telecine-cli", "crates/telecine-x264-sys", "crates/telecine-x265-sys"]

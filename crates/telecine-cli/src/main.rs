@@ -1,0 +1,264 @@
+//! The `telecine` command: reads, converts, records and plays media with the
+//! telecine library.
+
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use telecine::{AudioCodec, Container, Demuxer, SubtitleCodec, TrackKind, VideoCodec};
+
+mod convert;
+mod picture;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod play;
+mod probe;
+mod record;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Parser)]
+#[command(name = "telecine", version, about = "Probe, convert, record and play media")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Shows a file's tracks, length and packets.
+    Probe(probe::Args),
+    /// Copies a file into another container or streams it, or encodes it again.
+    Convert(convert::Args),
+    /// Joins fragmented MP4 recordings with the same tracks, without encoding.
+    Join(convert::JoinArgs),
+    /// Finishes a recording that was cut off, such as by a crash.
+    Repair(convert::RepairArgs),
+    /// Records the screen and its sound.
+    Record(record::Args),
+    /// Plays a file in a window.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    Play(play::Args),
+    /// Saves a frame, or a sheet of frames, as a picture.
+    Thumbnail(picture::ThumbnailArgs),
+    /// Saves part of a video as an animated GIF or WebP.
+    Gif(picture::GifArgs),
+}
+
+fn main() -> ExitCode {
+    let result = match Cli::parse().command {
+        Command::Probe(args) => probe::run(args),
+        Command::Convert(args) => convert::run(args),
+        Command::Join(args) => convert::join(args),
+        Command::Repair(args) => convert::repair(args),
+        Command::Record(args) => record::run(args),
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        Command::Play(args) => play::run(args),
+        Command::Thumbnail(args) => picture::thumbnail(args),
+        Command::Gif(args) => picture::gif(args),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("telecine: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// 100 ns units per second, the library's time unit.
+const HNS: i64 = 10_000_000;
+
+/// `90`, `1:30`, `01:02:03.5` or `2.5s` as a duration.
+/// A file opened whole, or an HLS address read as it arrives.
+enum Source {
+    File(BufReader<File>),
+    #[cfg(feature = "hls")]
+    Hls(Box<telecine::Hls>),
+}
+
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(buf),
+            #[cfg(feature = "hls")]
+            Self::Hls(hls) => hls.read(buf),
+        }
+    }
+}
+
+impl Seek for Source {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::File(file) => file.seek(to),
+            #[cfg(feature = "hls")]
+            Self::Hls(_) => Err(std::io::Error::other("a stream can't seek")),
+        }
+    }
+}
+
+/// Whether `input` is a web address rather than a file.
+fn is_url(input: &Path) -> bool {
+    input.to_str().is_some_and(|s| s.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("http://")) || s.get(..8).is_some_and(|h| h.eq_ignore_ascii_case("https://")))
+}
+
+/// Opens a file, or an HLS playlist at an http(s) address with its best
+/// variant at most `height` tall; whether it is a live stream.
+fn open_input(input: &Path, height: Option<u32>) -> Result<(Demuxer<Source>, bool)> {
+    if is_url(input) {
+        #[cfg(feature = "hls")]
+        {
+            let mut builder = telecine::Hls::builder(input.to_string_lossy());
+            if let Some(height) = height {
+                builder = builder.max_height(height);
+            }
+            let hls = builder.open()?;
+            if let Some(v) = hls.variant() {
+                eprintln!("variant {}x{} {} kbit/s{}", v.width, v.height, v.bandwidth / 1000, if hls.is_live() { ", live" } else { "" });
+            }
+            let live = hls.is_live();
+            return Ok((Demuxer::new(Source::Hls(Box::new(hls)))?, live));
+        }
+        #[cfg(not(feature = "hls"))]
+        return Err("web addresses need the hls feature".into());
+    }
+    let _ = height;
+    let file = File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    Ok((Demuxer::open(Source::File(BufReader::new(file)))?, false))
+}
+
+fn parse_time(text: &str) -> std::result::Result<Duration, String> {
+    let bad = || format!("not a time: {text}");
+    let text = text.trim().trim_end_matches('s');
+    let mut seconds = 0.0;
+    for part in text.split(':') {
+        let value: f64 = part.parse().map_err(|_| bad())?;
+        if value.is_nan() || value < 0.0 {
+            return Err(bad());
+        }
+        seconds = seconds * 60.0 + value;
+    }
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+/// `WxH` as a size.
+fn parse_size(text: &str) -> std::result::Result<(u32, u32), String> {
+    text.split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        .ok_or_else(|| format!("not a size: {text} (give WxH)"))
+}
+
+/// A time in 100 ns units as `hh:mm:ss.mmm`, negative ones with a sign.
+fn clock(hns: i64) -> String {
+    let sign = if hns < 0 { "-" } else { "" };
+    let ms = hns.unsigned_abs() / 10_000;
+    format!("{sign}{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+/// The container a file name's extension asks for.
+fn container_for(path: &Path, fragmented: bool) -> Option<Container> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match (extension.as_str(), fragmented) {
+        ("mp4" | "m4v", false) => Container::Mp4,
+        ("mp4" | "m4v", true) => Container::Mp4Fragmented,
+        ("mov", false) => Container::Mov,
+        ("mov", true) => Container::MovFragmented,
+        ("mkv" | "mka", _) => Container::Mkv,
+        ("webm", _) => Container::WebM,
+        ("ts" | "m2ts" | "mts", _) => Container::Ts,
+        _ => return None,
+    })
+}
+
+fn video_name(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "H.264",
+        VideoCodec::Hevc => "HEVC",
+        VideoCodec::Av1 => "AV1",
+        VideoCodec::Vp9 => "VP9",
+        _ => "video",
+    }
+}
+
+fn audio_name(codec: AudioCodec) -> &'static str {
+    match codec {
+        AudioCodec::Aac => "AAC",
+        AudioCodec::Opus => "Opus",
+        AudioCodec::Mp3 => "MP3",
+        AudioCodec::Flac => "FLAC",
+        AudioCodec::Pcm => "PCM",
+    }
+}
+
+/// What a track carries, in a few words.
+fn describe(kind: &TrackKind) -> String {
+    match *kind {
+        TrackKind::Video { codec, width, height } => format!("video {} {width}x{height}", video_name(codec)),
+        TrackKind::Audio { codec, sample_rate, channels } => {
+            format!("audio {} {sample_rate} Hz {}", audio_name(codec), channel_name(channels))
+        }
+        TrackKind::Subtitle { codec } => format!("subtitles {}", subtitle_name(codec)),
+    }
+}
+
+/// `mono`, `stereo`, `5.1`, `7.1` or so many channels.
+fn channel_name(channels: u16) -> String {
+    match channels {
+        1 => "mono".to_string(),
+        2 => "stereo".to_string(),
+        6 => "5.1".to_string(),
+        8 => "7.1".to_string(),
+        n => format!("{n} channels"),
+    }
+}
+
+fn subtitle_name(codec: SubtitleCodec) -> &'static str {
+    match codec {
+        SubtitleCodec::Text => "SubRip",
+        SubtitleCodec::Ass => "ASS",
+        SubtitleCodec::WebVtt => "WebVTT",
+        SubtitleCodec::MovText => "timed text",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_times() {
+        assert_eq!(parse_time("90"), Ok(Duration::from_secs(90)));
+        assert_eq!(parse_time("1:30"), Ok(Duration::from_secs(90)));
+        assert_eq!(parse_time("01:00:02.5"), Ok(Duration::from_secs_f64(3602.5)));
+        assert_eq!(parse_time("2.5s"), Ok(Duration::from_secs_f64(2.5)));
+        assert!(parse_time("x").is_err());
+        assert!(parse_time("-1").is_err());
+        assert_eq!(clock(36_025_000_000), "01:00:02.500");
+        assert_eq!(clock(-5_000_000), "-00:00:00.500");
+    }
+
+    #[test]
+    fn converts_animations_both_ways() {
+        let dir = std::env::temp_dir().join(format!("telecine-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let frames = (0..3u8)
+            .map(|k| telecine::AnimationFrame {
+                pixels: (0..8 * 6).flat_map(|i: u8| if (i + k).is_multiple_of(5) { [0; 4] } else { [i * 5, k * 80, 200, 255] }).collect(),
+                duration: Duration::from_millis(50 + 10 * k as u64),
+            })
+            .collect();
+        let animation = telecine::Animation { width: 8, height: 6, frames, loops: 0 };
+        let (gif, webp, back) = (dir.join("a.gif"), dir.join("b.webp"), dir.join("c.gif"));
+        animation.save(&gif).unwrap();
+        for (from, to) in [(&gif, &webp), (&webp, &back)] {
+            let cli = Cli::try_parse_from(["telecine", "convert", from.to_str().unwrap(), to.to_str().unwrap(), "--quality", "100"]).unwrap();
+            let Command::Convert(args) = cli.command else { unreachable!() };
+            convert::run(args).unwrap();
+        }
+        assert_eq!(telecine::Animation::open(&webp).unwrap(), animation);
+        assert_eq!(telecine::Animation::open(&back).unwrap(), animation);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

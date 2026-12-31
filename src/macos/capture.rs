@@ -1,0 +1,415 @@
+//! Screen, window and audio capture with ScreenCaptureKit.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchRetained};
+use objc2::rc::Retained;
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, sel, AllocAnyThread, ClassType, DefinedClass};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
+use objc2_foundation::{NSArray, NSError, NSString};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoStatus,
+    SCStreamOutput, SCStreamOutputType,
+};
+
+use super::ffi::{self, Cf, CFTypeRef};
+use crate::clock::now_hns;
+use crate::error::{Error, Result};
+use crate::session::AudioChunk;
+
+/// What to record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The main display.
+    PrimaryMonitor,
+    /// A display by its `CGDirectDisplayID`.
+    Monitor(u32),
+    /// A window by its `CGWindowID`.
+    Window(u32),
+}
+
+/// What the capture callbacks share with the recorder.
+pub(crate) struct Shared {
+    /// The newest complete frame and a number that changes with it.
+    pub latest: Mutex<Option<(Cf, u64)>>,
+    pub arrived: AtomicU64,
+    pub system: Mutex<Option<Sender<AudioChunk>>>,
+    pub microphone: Mutex<Option<Sender<AudioChunk>>>,
+    /// Why the capture stopped on its own.
+    pub failed: Mutex<Option<String>>,
+    /// The recording clock minus the host clock.
+    offset: i64,
+}
+
+impl Shared {
+    pub fn new() -> Self {
+        Self {
+            latest: Mutex::new(None),
+            arrived: AtomicU64::new(0),
+            system: Mutex::new(None),
+            microphone: Mutex::new(None),
+            failed: Mutex::new(None),
+            offset: now_hns() - ffi::host_now(),
+        }
+    }
+
+    fn arrive(&self, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
+        let sample: CFTypeRef = (sample as *const CMSampleBuffer).cast();
+        // SAFETY: The buffer is live for the length of the callback.
+        unsafe {
+            if ffi::CMSampleBufferDataIsReady(sample) == 0 {
+                return;
+            }
+            if kind == SCStreamOutputType::Screen {
+                self.frame(sample);
+            } else {
+                self.sound(sample, kind);
+            }
+        }
+    }
+
+    unsafe fn frame(&self, sample: CFTypeRef) {
+        unsafe {
+            // Only complete frames carry a picture; idle ones repeat the last.
+            let key: CFTypeRef = (SCStreamFrameInfoStatus as *const NSString).cast();
+            let status = ffi::attachment(sample, key);
+            let mut value = -1i64;
+            if status.is_null() || ffi::CFNumberGetValue(status, ffi::kCFNumberSInt64Type, (&raw mut value).cast()) == 0 {
+                return;
+            }
+            if value != 0 {
+                return;
+            }
+            let Some(image) = Cf::retained(ffi::CMSampleBufferGetImageBuffer(sample)) else { return };
+            let mut latest = self.latest.lock().unwrap();
+            let generation = latest.as_ref().map_or(1, |l| l.1 + 1);
+            *latest = Some((image, generation));
+            self.arrived.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    unsafe fn sound(&self, sample: CFTypeRef, kind: SCStreamOutputType) {
+        unsafe {
+            let Some(at) = ffi::CMSampleBufferGetPresentationTimeStamp(sample).hns() else { return };
+            let Some(pcm) = interleave(sample) else { return };
+            let sender = if kind == SCStreamOutputType::Microphone { &self.microphone } else { &self.system };
+            if let Some(tx) = sender.lock().unwrap().as_ref() {
+                let _ = tx.send(AudioChunk { at: at + self.offset, pcm });
+            }
+        }
+    }
+}
+
+/// The sample buffer's audio as interleaved stereo `f32`.
+unsafe fn interleave(sample: CFTypeRef) -> Option<Vec<f32>> {
+    unsafe {
+        let description = ffi::CMSampleBufferGetFormatDescription(sample);
+        if description.is_null() {
+            return None;
+        }
+        let format = ffi::CMAudioFormatDescriptionGetStreamBasicDescription(description).as_ref().copied()?;
+        let frames = ffi::CMSampleBufferGetNumSamples(sample).max(0) as usize;
+        let mut list = std::mem::MaybeUninit::<ffi::AudioBufferList<8>>::zeroed();
+        let mut block: CFTypeRef = std::ptr::null();
+        let status = ffi::CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sample,
+            std::ptr::null_mut(),
+            list.as_mut_ptr().cast(),
+            size_of::<ffi::AudioBufferList<8>>(),
+            std::ptr::null(),
+            std::ptr::null(),
+            ffi::kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            &mut block,
+        );
+        if status != 0 {
+            return None;
+        }
+        // Holds the samples until they are copied.
+        let _block = Cf::owned(block);
+        let list = list.assume_init();
+        let channels = format.mChannelsPerFrame.max(1) as usize;
+        let planar = format.mFormatFlags & ffi::kAudioFormatFlagIsNonInterleaved != 0;
+        let float = format.mFormatFlags & ffi::kAudioFormatFlagIsFloat != 0;
+        let bytes = (format.mBitsPerChannel / 8) as usize;
+        if !(float && bytes == 4 || !float && bytes == 2 && format.mFormatFlags & ffi::kAudioFormatFlagIsSignedInteger != 0) {
+            return None;
+        }
+        let buffers = &list.mBuffers[..(list.mNumberBuffers as usize).min(8)];
+        let read = |channel: usize, frame: usize| -> f32 {
+            let (buffer, index) =
+                if planar { (buffers.get(channel), frame) } else { (buffers.first(), frame * channels + channel) };
+            let Some(buffer) = buffer else { return 0.0 };
+            if buffer.mData.is_null() || (index + 1) * bytes > buffer.mDataByteSize as usize {
+                return 0.0;
+            }
+            if float {
+                *buffer.mData.cast::<f32>().add(index)
+            } else {
+                *buffer.mData.cast::<i16>().add(index) as f32 / 32768.0
+            }
+        };
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            pcm.push(read(0, frame));
+            pcm.push(read(1.min(channels - 1), frame));
+        }
+        Some(pcm)
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[ivars = Arc<Shared>]
+    struct Output;
+
+    unsafe impl NSObjectProtocol for Output {}
+
+    unsafe impl SCStreamOutput for Output {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
+            self.ivars().arrive(sample, kind);
+        }
+    }
+
+    unsafe impl SCStreamDelegate for Output {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn did_stop(&self, _stream: &SCStream, error: &NSError) {
+            let message = error.localizedDescription().to_string();
+            self.ivars().failed.lock().unwrap().get_or_insert(message);
+        }
+    }
+);
+
+impl Output {
+    fn new(shared: Arc<Shared>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(shared);
+        // SAFETY: NSObject's plain initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Moves objects to the thread waiting on a completion handler.
+struct Sendable<T>(T);
+
+// SAFETY: The objects are only handed over, never used on two threads at once.
+unsafe impl<T> Send for Sendable<T> {}
+
+fn reason(error: *mut NSError) -> String {
+    // SAFETY: Null or a live error from the framework.
+    unsafe { error.as_ref() }.map_or_else(|| "no reason given".into(), |e| e.localizedDescription().to_string())
+}
+
+fn shareable() -> Result<Retained<SCShareableContent>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+        // SAFETY: Null or a live object, retained before the handler returns.
+        let result = match unsafe { Retained::retain(content) } {
+            Some(content) => Ok(Sendable(content)),
+            None => Err(reason(error)),
+        };
+        let _ = tx.send(result);
+    });
+    // SAFETY: The handler is copied by the call.
+    unsafe {
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+            false, true, &handler,
+        );
+    }
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(content)) => Ok(content.0),
+        Ok(Err(message)) => Err(Error::Os { context: "Listing what can be captured", message }),
+        Err(_) => Err(Error::Stopped("the capture service")),
+    }
+}
+
+/// A display or window found and measured.
+pub(crate) struct Target {
+    filter: Retained<SCContentFilter>,
+    /// Physical pixels.
+    pub size: (u32, u32),
+    /// Physical pixels per point.
+    scale: f64,
+    display: bool,
+}
+
+// SAFETY: Content filters are immutable once made.
+unsafe impl Send for Target {}
+
+impl Target {
+    pub fn find(source: Source) -> Result<Self> {
+        // SAFETY: Plain queries; the request shows the system prompt once.
+        if !unsafe { ffi::CGPreflightScreenCaptureAccess() } {
+            unsafe { ffi::CGRequestScreenCaptureAccess() };
+            return Err(Error::Os {
+                context: "Capturing the screen",
+                message: "screen recording isn't allowed for this app; allow it in System Settings, \
+                          Privacy & Security, Screen & System Audio Recording"
+                    .into(),
+            });
+        }
+        let content = shareable()?;
+        // SAFETY: Objects from the capture service, used as documented.
+        unsafe {
+            let (filter, points, display) = match source {
+                Source::PrimaryMonitor | Source::Monitor(_) => {
+                    let id = match source {
+                        Source::Monitor(id) => id,
+                        _ => ffi::CGMainDisplayID(),
+                    };
+                    let display = content
+                        .displays()
+                        .iter()
+                        .find(|d| d.displayID() == id)
+                        .ok_or_else(|| Error::Unsupported(format!("no display {id} to capture")))?;
+                    let filter = SCContentFilter::initWithDisplay_excludingWindows(
+                        SCContentFilter::alloc(),
+                        &display,
+                        &NSArray::new(),
+                    );
+                    (filter, (display.width() as f64, display.height() as f64), true)
+                }
+                Source::Window(id) => {
+                    let window = content
+                        .windows()
+                        .iter()
+                        .find(|w| w.windowID() == id)
+                        .ok_or_else(|| Error::Unsupported(format!("no window {id} to capture")))?;
+                    let filter = SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window);
+                    let frame = window.frame();
+                    (filter, (frame.size.width, frame.size.height), false)
+                }
+            };
+            // The filter's own measure, where the system has it, includes the pixel scale.
+            let (points, scale) = if SCShareableContent::class().metaclass().responds_to(sel!(infoForFilter:)) {
+                let info = SCShareableContent::infoForFilter(&filter);
+                let rect = info.contentRect();
+                ((rect.size.width, rect.size.height), info.pointPixelScale() as f64)
+            } else {
+                (points, 1.0)
+            };
+            let scale = if scale > 0.0 { scale } else { 1.0 };
+            let size = ((points.0 * scale).round().max(2.0) as u32, (points.1 * scale).round().max(2.0) as u32);
+            Ok(Self { filter, size, scale, display })
+        }
+    }
+}
+
+pub(crate) struct Options {
+    pub size: (u32, u32),
+    pub fps: u32,
+    pub cursor: bool,
+    /// Part of a display, in its physical pixels.
+    pub area: Option<(u32, u32, u32, u32)>,
+    pub system_audio: bool,
+    pub microphone: bool,
+    pub exclude_own_audio: bool,
+    pub audio_rate: u32,
+}
+
+pub(crate) struct Capture {
+    stream: Retained<SCStream>,
+    _output: Retained<Output>,
+    _queue: DispatchRetained<DispatchQueue>,
+    pub shared: Arc<Shared>,
+}
+
+// SAFETY: The stream is only started and stopped, which any thread may do.
+unsafe impl Send for Capture {}
+
+impl Capture {
+    pub fn start(target: &Target, options: &Options, shared: Arc<Shared>) -> Result<Self> {
+        // SAFETY: Objects made here and used as documented.
+        unsafe {
+            let config = SCStreamConfiguration::new();
+            config.setWidth(options.size.0 as usize);
+            config.setHeight(options.size.1 as usize);
+            config.setMinimumFrameInterval(CMTime {
+                value: 1,
+                timescale: options.fps.max(1) as i32,
+                flags: CMTimeFlags::Valid,
+                epoch: 0,
+            });
+            config.setPixelFormat(ffi::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+            config.setShowsCursor(options.cursor);
+            config.setQueueDepth(5);
+            if let Some((x, y, width, height)) = options.area {
+                if !target.display {
+                    return Err(Error::Unsupported("an area is recorded only from a display".into()));
+                }
+                let s = target.scale;
+                config.setSourceRect(CGRect {
+                    origin: CGPoint { x: x as f64 / s, y: y as f64 / s },
+                    size: CGSize { width: width as f64 / s, height: height as f64 / s },
+                });
+            }
+            if options.system_audio || options.microphone {
+                if !config.respondsToSelector(sel!(setCapturesAudio:)) {
+                    return Err(Error::Unsupported("recording sound needs macOS 13 or later".into()));
+                }
+                config.setSampleRate(options.audio_rate as isize);
+                config.setChannelCount(2);
+            }
+            if options.system_audio {
+                config.setCapturesAudio(true);
+                config.setExcludesCurrentProcessAudio(options.exclude_own_audio);
+            }
+            if options.microphone {
+                if !config.respondsToSelector(sel!(setCaptureMicrophone:)) {
+                    return Err(Error::Unsupported("recording the microphone needs macOS 15 or later".into()));
+                }
+                config.setCaptureMicrophone(true);
+            }
+
+            let output = Output::new(shared.clone());
+            let stream = SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &target.filter,
+                &config,
+                Some(ProtocolObject::from_ref(&*output)),
+            );
+            let queue = DispatchQueue::new("telecine capture", None);
+            let mut kinds = vec![SCStreamOutputType::Screen];
+            if options.system_audio {
+                kinds.push(SCStreamOutputType::Audio);
+            }
+            if options.microphone {
+                kinds.push(SCStreamOutputType::Microphone);
+            }
+            for kind in kinds {
+                stream
+                    .addStreamOutput_type_sampleHandlerQueue_error(ProtocolObject::from_ref(&*output), kind, Some(&queue))
+                    .map_err(|e| Error::Os { context: "Starting capture", message: reason(Retained::as_ptr(&e).cast_mut()) })?;
+            }
+            wait(|handler| stream.startCaptureWithCompletionHandler(Some(handler)), "Starting capture")?;
+            Ok(Self { stream, _output: output, _queue: queue, shared })
+        }
+    }
+
+    pub fn stop(&self) {
+        // SAFETY: A started stream.
+        let _ = wait(|handler| unsafe { self.stream.stopCaptureWithCompletionHandler(Some(handler)) }, "Stopping capture");
+        // Ends the audio threads' input.
+        self.shared.system.lock().unwrap().take();
+        self.shared.microphone.lock().unwrap().take();
+    }
+}
+
+/// Calls `start` with a completion handler and waits for it.
+fn wait(start: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>), context: &'static str) -> Result<()> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handler = RcBlock::new(move |error: *mut NSError| {
+        let _ = tx.send((!error.is_null()).then(|| reason(error)));
+    });
+    start(&handler);
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(None) => Ok(()),
+        Ok(Some(message)) => Err(Error::Os { context, message }),
+        Err(_) => Err(Error::Stopped("the capture service")),
+    }
+}

@@ -1,0 +1,29 @@
+[package]
+name = "telecine-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+telecine = { path = "..", default-features = false }
+
+# Kept out of the main workspace: it builds on nightly with sanitizers.
+[workspace]
+
+[[bin]]
+name = "demuxer"
+path = "fuzz_targets/demuxer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demuxer_stream"
+path = "fuzz_targets/demuxer_stream.rs"
+test = false
+doc = false
+bench = false

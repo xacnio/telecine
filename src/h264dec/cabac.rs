@@ -1,0 +1,277 @@
+//! The CABAC arithmetic decoding engine (9.3.1.2, 9.3.3.2) and context
+//! initialisation (9.3.1.1).
+//!
+//! `value` holds codIOffset with `bits` more stream bits below it, so
+//! renormalising only moves `bits` and the stream is read 32 bits at a time.
+
+use super::tables::{CABAC_INIT, RANGE_LPS, TRANS_LPS};
+
+pub(super) const CONTEXTS: usize = 460;
+
+/// Next state after an MPS, by state.
+const TRANS_MPS: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        t[i] = if i < 62 { i as u8 + 1 } else { i as u8 };
+        i += 1;
+    }
+    t
+};
+
+pub(super) struct Cabac<'a> {
+    data: &'a [u8],
+    /// Next byte to load.
+    pos: usize,
+    value: u64,
+    bits: u32,
+    range: u32,
+    /// pStateIdx * 2 + valMPS for each context.
+    pub ctx: [u8; CONTEXTS],
+}
+
+impl<'a> Cabac<'a> {
+    /// An engine reading `data` from byte `pos`, with contexts set up for
+    /// `slice_qp` and `init`: 0 for I slices, 1 to 3 for cabac_init_idc 0 to 2.
+    pub fn new(data: &'a [u8], pos: usize, init: usize, slice_qp: i32) -> Self {
+        let mut ctx = [0u8; CONTEXTS];
+        let qp = slice_qp.clamp(0, 51);
+        for (c, &(m, n)) in ctx.iter_mut().zip(&CABAC_INIT[init]) {
+            let pre = (((m as i32 * qp) >> 4) + n as i32).clamp(1, 126);
+            *c = if pre <= 63 { ((63 - pre) << 1) as u8 } else { (((pre - 64) << 1) | 1) as u8 };
+        }
+        let mut this = Self { data, pos, value: 0, bits: 0, range: 510, ctx };
+        this.start(pos);
+        this
+    }
+
+    /// Starts decoding at byte `pos` with the contexts kept (after I_PCM).
+    pub fn start(&mut self, pos: usize) {
+        self.pos = pos;
+        self.value = 0;
+        for _ in 0..8 {
+            self.value = (self.value << 8) | self.byte() as u64;
+        }
+        self.bits = 64 - 9;
+        self.range = 510;
+    }
+
+    #[inline(always)]
+    fn byte(&mut self) -> u8 {
+        let b = self.data.get(self.pos).copied().unwrap_or(0);
+        self.pos += 1;
+        b
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.bits < 16 {
+            let word = match self.data.get(self.pos..self.pos + 4) {
+                Some(w) => u32::from_be_bytes(w.try_into().unwrap()),
+                None => {
+                    let mut w = 0u32;
+                    for i in 0..4 {
+                        w |= (self.data.get(self.pos + i).copied().unwrap_or(0) as u32) << (24 - 8 * i);
+                    }
+                    w
+                }
+            };
+            self.pos += 4;
+            self.value = (self.value << 32) | word as u64;
+            self.bits += 32;
+        }
+    }
+
+    /// DecodeDecision for context `i`.
+    #[inline(always)]
+    pub fn decision(&mut self, i: usize) -> u32 {
+        let s = self.ctx[i];
+        let state = (s >> 1) as usize;
+        let mps = (s & 1) as u32;
+        let lps = RANGE_LPS[state][((self.range >> 6) & 3) as usize] as u32;
+        let range = self.range - lps;
+        let scaled = (range as u64) << self.bits;
+        if self.value < scaled {
+            self.ctx[i] = (TRANS_MPS[state] << 1) | mps as u8;
+            if range >= 256 {
+                self.range = range;
+                return mps;
+            }
+            self.range = range << 1;
+            self.bits -= 1;
+            self.refill();
+            mps
+        } else {
+            self.value -= scaled;
+            let next = TRANS_LPS[state];
+            let flip = (state == 0) as u8;
+            self.ctx[i] = (next << 1) | (mps as u8 ^ flip);
+            let shift = lps.leading_zeros() - 23;
+            self.range = lps << shift;
+            self.bits -= shift;
+            self.refill();
+            mps ^ 1
+        }
+    }
+
+    /// DecodeBypass.
+    #[inline(always)]
+    pub fn bypass(&mut self) -> u32 {
+        self.bits -= 1;
+        let scaled = (self.range as u64) << self.bits;
+        let bin = if self.value >= scaled {
+            self.value -= scaled;
+            1
+        } else {
+            0
+        };
+        self.refill();
+        bin
+    }
+
+    /// DecodeTerminate.
+    pub fn terminate(&mut self) -> u32 {
+        self.range -= 2;
+        let scaled = (self.range as u64) << self.bits;
+        if self.value >= scaled {
+            return 1;
+        }
+        if self.range < 256 {
+            self.range <<= 1;
+            self.bits -= 1;
+            self.refill();
+        }
+        0
+    }
+
+    /// The byte after the bits read so far, rounded up: where I_PCM samples
+    /// start after a terminating bin.
+    pub fn aligned_position(&self) -> usize {
+        let consumed = self.pos * 8 - self.bits as usize;
+        consumed.div_ceil(8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An encoder after 9.3.4.2 and 9.3.4.4, to check the decoder against.
+    struct Encoder {
+        low: u32,
+        range: u32,
+        outstanding: u32,
+        first: bool,
+        out: Vec<u8>,
+        bit: u32,
+        ctx: [u8; CONTEXTS],
+    }
+
+    impl Encoder {
+        fn put(&mut self, b: u32) {
+            if self.first {
+                self.first = false;
+            } else {
+                self.write(b);
+            }
+            while self.outstanding > 0 {
+                self.write(1 - b);
+                self.outstanding -= 1;
+            }
+        }
+        fn write(&mut self, b: u32) {
+            if self.bit.is_multiple_of(8) {
+                self.out.push(0);
+            }
+            if b == 1 {
+                *self.out.last_mut().unwrap() |= 0x80 >> (self.bit % 8);
+            }
+            self.bit += 1;
+        }
+        fn renorm(&mut self) {
+            while self.range < 256 {
+                if self.low < 256 {
+                    self.put(0);
+                } else if self.low >= 512 {
+                    self.low -= 512;
+                    self.put(1);
+                } else {
+                    self.low -= 256;
+                    self.outstanding += 1;
+                }
+                self.range <<= 1;
+                self.low <<= 1;
+            }
+        }
+        fn decision(&mut self, i: usize, bin: u32) {
+            let s = self.ctx[i];
+            let (state, mps) = ((s >> 1) as usize, (s & 1) as u32);
+            let lps = RANGE_LPS[state][((self.range >> 6) & 3) as usize] as u32;
+            self.range -= lps;
+            if bin != mps {
+                self.low += self.range;
+                self.range = lps;
+                let flip = (state == 0) as u8;
+                self.ctx[i] = (TRANS_LPS[state] << 1) | (mps as u8 ^ flip);
+            } else {
+                self.ctx[i] = (TRANS_MPS[state] << 1) | mps as u8;
+            }
+            self.renorm();
+        }
+        fn bypass(&mut self, bin: u32) {
+            self.low <<= 1;
+            if bin == 1 {
+                self.low += self.range;
+            }
+            if self.low >= 1024 {
+                self.put(1);
+                self.low -= 1024;
+            } else if self.low < 512 {
+                self.put(0);
+            } else {
+                self.low -= 512;
+                self.outstanding += 1;
+            }
+        }
+        fn finish(&mut self) {
+            self.range -= 2;
+            self.low += self.range;
+            self.range = 2;
+            self.renorm();
+            self.put((self.low >> 9) & 1);
+            let v = ((self.low >> 7) & 3) | 1;
+            self.write(v >> 1);
+            self.write(v & 1);
+        }
+    }
+
+    #[test]
+    fn decodes_what_the_encoder_wrote() {
+        let mut seed = 12345u32;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            seed >> 16
+        };
+        let ops: Vec<(u32, usize, u32)> = (0..20000)
+            .map(|_| {
+                let kind = rand() % 4;
+                let ctx = (rand() % 8) as usize;
+                // Skewed bins so states move.
+                let bin = if ctx < 4 { (rand() % 10 == 0) as u32 } else { rand() & 1 };
+                (kind, ctx, bin)
+            })
+            .collect();
+        let init = Cabac::new(&[0; 16], 0, 1, 30).ctx;
+        let mut e = Encoder { low: 0, range: 510, outstanding: 0, first: true, out: Vec::new(), bit: 0, ctx: init };
+        for &(kind, ctx, bin) in &ops {
+            if kind == 0 { e.bypass(bin) } else { e.decision(ctx, bin) }
+        }
+        e.finish();
+        let mut d = Cabac::new(&e.out, 0, 1, 30);
+        for (n, &(kind, ctx, bin)) in ops.iter().enumerate() {
+            let got = if kind == 0 { d.bypass() } else { d.decision(ctx) };
+            assert_eq!(got, bin, "bin {n}");
+        }
+        assert_eq!(d.terminate(), 1);
+    }
+}
