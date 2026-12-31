@@ -203,8 +203,12 @@ fn show() {
 /// centred, in the layer's points. The origin is at the bottom left.
 fn shown(size: (u32, u32), bounds: CGSize) -> CGRect {
     let (w, h) = (size.0.max(1) as CGFloat, size.1.max(1) as CGFloat);
-    let scale = (bounds.width / w).min(bounds.height / h);
-    let (w, h) = (w * scale, h * scale);
+    // The side that limits the fit takes the layer's size exactly.
+    let (w, h) = if bounds.width * h <= bounds.height * w {
+        (bounds.width, h * bounds.width / w)
+    } else {
+        (w * bounds.height / h, bounds.height)
+    };
     CGRect::new(CGPoint::new((bounds.width - w) / 2.0, (bounds.height - h) / 2.0), CGSize::new(w, h))
 }
 
