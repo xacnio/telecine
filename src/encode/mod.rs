@@ -59,17 +59,15 @@ pub(crate) enum ActiveEncoder {
 
 impl ActiveEncoder {
     pub fn new(gpu: &Gpu, kind: Encoder, cfg: &VideoConfig, mux: SyncSender<MuxMsg>) -> Result<Self> {
-        if cfg.codec == crate::VideoCodec::Vp8 {
-            return Err(crate::Error::Unsupported("nothing here encodes VP8".into()));
-        }
         if cfg.codec == crate::VideoCodec::Mpeg2 {
             return Err(crate::Error::Unsupported("nothing here encodes MPEG-2".into()));
         }
         match kind {
-            // No GPU here encodes VP9: the CPU does.
-            Encoder::Hardware if cfg.codec == crate::VideoCodec::Vp9 => {
-                let preset = soft::Preset::vp9(cfg.tuning.preset);
-                Self::software(gpu, cfg, soft::Library::Vp9, crate::VideoCodec::Vp9, preset, mux)
+            // No GPU here encodes VP8 or VP9: the CPU does.
+            Encoder::Hardware if matches!(cfg.codec, crate::VideoCodec::Vp8 | crate::VideoCodec::Vp9) => {
+                let preset = soft::Preset::vpx(cfg.tuning.preset);
+                let library = if cfg.codec == crate::VideoCodec::Vp8 { soft::Library::Vp8 } else { soft::Library::Vp9 };
+                Self::software(gpu, cfg, library, cfg.codec, preset, mux)
             }
             Encoder::Hardware => match nvenc::NvencEncoder::new(gpu, cfg, mux.clone()) {
                 Ok(encoder) => Ok(Self::Nvenc(encoder)),

@@ -268,8 +268,7 @@ impl Writer<'_> {
             VideoCodec::H264 => bitstream::avcc(sets),
             VideoCodec::Hevc => bitstream::hvcc(sets),
             VideoCodec::Av1 => bitstream::av1c(sets),
-            VideoCodec::Vp9 => Some(bitstream::vpcc(cfg.width, cfg.height, cfg.fps)),
-            VideoCodec::Vp8 => return Err(Error::Unsupported("VP8 isn't written here".into())),
+            VideoCodec::Vp9 | VideoCodec::Vp8 => Some(bitstream::vpcc(cfg.width, cfg.height, cfg.fps)),
             VideoCodec::Mpeg2 => return Err(Error::Unsupported("MPEG-2 isn't written here".into())),
         }
         .ok_or(Error::Unsupported("the encoder's first keyframe had no parameter sets".into()))?;

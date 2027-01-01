@@ -68,7 +68,8 @@ mod h264dec;
 mod hevcdec;
 // VP8 on the CPU.
 mod vp8dec;
-// VP9 encoding on the CPU.
+// VP8 and VP9 encoding on the CPU.
+mod vp8enc;
 mod vp9enc;
 // MPEG-1 and MPEG-2 video on the CPU.
 mod mpeg2;

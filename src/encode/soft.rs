@@ -1,6 +1,6 @@
 //! CPU encoders: x264 (H.264) and x265 (HEVC) from their own GPL crates, and
 //! the vendored SVT-AV1, reached through small C shims that share one surface;
-//! and the crate's own VP9 encoder.
+//! and the crate's own VP8 and VP9 encoders.
 
 #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
 use std::ffi::c_int;
@@ -39,9 +39,9 @@ pub enum Preset {
 }
 
 impl Preset {
-    /// The VP9 encoder's speed for a tuning preset: 5 and up trade speed
-    /// for quality.
-    pub(crate) fn vp9(tuning: u8) -> Self {
+    /// The VP8 and VP9 encoders' speed for a tuning preset: 5 and up trade
+    /// speed for quality.
+    pub(crate) fn vpx(tuning: u8) -> Self {
         if tuning >= 5 { Self::Medium } else { Self::Veryfast }
     }
 
@@ -130,6 +130,8 @@ pub(crate) enum Library {
     X265,
     #[cfg(feature = "svt-av1")]
     Svt,
+    /// The crate's own VP8 encoder.
+    Vp8,
     /// The crate's own VP9 encoder.
     Vp9,
 }
@@ -143,6 +145,7 @@ impl Library {
             Self::X265 => "x265",
             #[cfg(feature = "svt-av1")]
             Self::Svt => "SVT-AV1",
+            Self::Vp8 => "VP8",
             Self::Vp9 => "VP9",
         }
     }
@@ -182,7 +185,7 @@ impl Library {
             // SAFETY: Upheld by the caller.
             #[cfg(feature = "svt-av1")]
             Self::Svt => unsafe { tc_svt_encode(handle, y, y_stride, uv, uv_stride, pts, packet) },
-            Self::Vp9 => -1,
+            Self::Vp8 | Self::Vp9 => -1,
         }
     }
 }
@@ -194,7 +197,13 @@ pub(crate) struct SoftCodec {
 enum Inner {
     #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
     Native(NativeCodec),
-    Vp9 { encoder: Box<crate::vp9enc::Vp9Encoder>, height: usize, key: bool },
+    Own { encoder: Own, height: usize, key: bool },
+}
+
+/// The crate's own encoders.
+enum Own {
+    Vp8(Box<crate::vp8enc::Vp8Encoder>),
+    Vp9(Box<crate::vp9enc::Vp9Encoder>),
 }
 
 #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
@@ -260,14 +269,18 @@ impl SoftCodec {
         preset: Preset,
         rate: (RateControl, u32),
     ) -> Result<Self> {
-        if library == Library::Vp9 {
+        if matches!(library, Library::Vp8 | Library::Vp9) {
             let speed = match preset {
                 Preset::Ultrafast | Preset::Superfast | Preset::Veryfast | Preset::Faster => crate::vp9enc::Speed::Fast,
                 Preset::Fast | Preset::Medium | Preset::Slow => crate::vp9enc::Speed::Good,
             };
             let settings = crate::vp9enc::Settings { width, height, fps: fps as f64, keyint, rate, speed, threads: 0 };
-            let encoder = Box::new(crate::vp9enc::Vp9Encoder::new(settings)?);
-            return Ok(Self { inner: Inner::Vp9 { encoder, height: height as usize, key: false } });
+            let encoder = if library == Library::Vp8 {
+                Own::Vp8(Box::new(crate::vp8enc::Vp8Encoder::new(settings)?))
+            } else {
+                Own::Vp9(Box::new(crate::vp9enc::Vp9Encoder::new(settings)?))
+            };
+            return Ok(Self { inner: Inner::Own { encoder, height: height as usize, key: false } });
         }
         Self::native(library, (width, height, fps, keyint), preset, rate)
     }
@@ -304,7 +317,7 @@ impl SoftCodec {
             // SAFETY: The caller's promise.
             #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             Inner::Native(codec) => unsafe { codec.encode(y, y_stride, uv, uv_stride, pts, out) },
-            Inner::Vp9 { encoder, height, key } => {
+            Inner::Own { encoder, height, key } => {
                 // SAFETY: The caller's promise: every row of both planes is readable.
                 let (y, uv) = unsafe {
                     (
@@ -312,7 +325,11 @@ impl SoftCodec {
                         std::slice::from_raw_parts(uv, uv_stride * height.div_ceil(2)),
                     )
                 };
-                let frame = encoder.encode(y, y_stride, uv, uv_stride, std::mem::take(key));
+                let key = std::mem::take(key);
+                let frame = match encoder {
+                    Own::Vp8(e) => e.encode(y, y_stride, uv, uv_stride, key),
+                    Own::Vp9(e) => e.encode(y, y_stride, uv, uv_stride, key),
+                };
                 out.push(Packet { pts, dts: pts, key: frame.key, data: frame.data });
                 Ok(())
             }
@@ -323,7 +340,7 @@ impl SoftCodec {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[allow(irrefutable_let_patterns)]
     pub fn request_key(&mut self) {
-        if let Inner::Vp9 { key, .. } = &mut self.inner {
+        if let Inner::Own { key, .. } = &mut self.inner {
             *key = true;
         }
     }
@@ -333,7 +350,7 @@ impl SoftCodec {
         match &mut self.inner {
             #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             Inner::Native(codec) => codec.drain(),
-            Inner::Vp9 { .. } => Ok(None),
+            Inner::Own { .. } => Ok(None),
         }
     }
 }
@@ -499,7 +516,7 @@ impl Drop for NativeCodec {
                 Library::X265 => x265::tc_x265_close(self.handle.cast()),
                 #[cfg(feature = "svt-av1")]
                 Library::Svt => tc_svt_close(self.handle),
-                Library::Vp9 => {}
+                Library::Vp8 | Library::Vp9 => {}
             }
         }
     }

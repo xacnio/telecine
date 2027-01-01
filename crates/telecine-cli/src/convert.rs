@@ -123,6 +123,8 @@ pub(crate) enum CodecArg {
     Hevc,
     Av1,
     /// On the CPU everywhere.
+    Vp8,
+    /// On the CPU everywhere.
     Vp9,
 }
 
@@ -197,6 +199,7 @@ impl From<CodecArg> for VideoCodec {
             CodecArg::H264 => VideoCodec::H264,
             CodecArg::Hevc => VideoCodec::Hevc,
             CodecArg::Av1 => VideoCodec::Av1,
+            CodecArg::Vp8 => VideoCodec::Vp8,
             CodecArg::Vp9 => VideoCodec::Vp9,
         }
     }

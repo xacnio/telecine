@@ -1,5 +1,5 @@
-//! H.264 and HEVC on the Mac's media engine, through VideoToolbox, and VP9
-//! on the CPU.
+//! H.264 and HEVC on the Mac's media engine, through VideoToolbox, and VP8
+//! and VP9 on the CPU.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,10 +37,10 @@ pub(crate) enum VideoEncoder {
 }
 
 impl VideoEncoder {
-    /// VideoToolbox for H.264 and HEVC, the CPU for VP9.
+    /// VideoToolbox for H.264 and HEVC, the CPU for VP8 and VP9.
     pub fn new(settings: &VideoSettings, mux: SyncSender<MuxMsg>) -> Result<Self> {
         match settings.codec {
-            VideoCodec::Vp9 => Ok(Self::Cpu(Cpu::new(settings, mux)?)),
+            VideoCodec::Vp8 | VideoCodec::Vp9 => Ok(Self::Cpu(Cpu::new(settings, mux)?)),
             _ => Ok(Self::Vt(Vt::new(settings, mux)?)),
         }
     }
@@ -48,7 +48,7 @@ impl VideoEncoder {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Vt(e) => e.name(),
-            Self::Cpu(_) => "VP9",
+            Self::Cpu(e) => e.name,
         }
     }
 
@@ -100,9 +100,10 @@ struct Frame {
     key: bool,
 }
 
-/// VP9 on the CPU: frames are copied out of their buffers and encoded on a
-/// thread of their own, which sends the packets on.
+/// VP8 or VP9 on the CPU: frames are copied out of their buffers and encoded
+/// on a thread of their own, which sends the packets on.
 pub(crate) struct Cpu {
+    name: &'static str,
     queue: Option<std::sync::mpsc::SyncSender<Frame>>,
     thread: Option<std::thread::JoinHandle<Result<()>>>,
     dropped: AtomicU64,
@@ -114,11 +115,12 @@ impl Cpu {
         use crate::soft::{Library, Preset, SoftCodec};
         let preset = if s.nv12 { Preset::Medium } else { Preset::Veryfast };
         let keyint = s.fps.max(1) * s.keyframe_secs.max(1);
-        let mut codec = SoftCodec::new(Library::Vp9, s.width, s.height, s.fps, keyint, preset, (s.rate, 0))?;
+        let library = if s.codec == VideoCodec::Vp8 { Library::Vp8 } else { Library::Vp9 };
+        let mut codec = SoftCodec::new(library, s.width, s.height, s.fps, keyint, preset, (s.rate, 0))?;
         let (width, height) = (s.width as usize, s.height as usize);
         let (queue, frames) = std::sync::mpsc::sync_channel::<Frame>(3);
         let thread = std::thread::Builder::new()
-            .name("telecine VP9".into())
+            .name(format!("telecine {}", library.name()))
             .spawn(move || {
                 let mut packets = Vec::new();
                 let result = (|| {
@@ -139,7 +141,8 @@ impl Cpu {
                 result
             })
             .map_err(Error::Io)?;
-        Ok(Self { queue: Some(queue), thread: Some(thread), dropped: AtomicU64::new(0), size: (width, height) })
+        let name = library.name();
+        Ok(Self { name, queue: Some(queue), thread: Some(thread), dropped: AtomicU64::new(0), size: (width, height) })
     }
 
     /// Copies a captured NV12 buffer out and queues it, or drops it while

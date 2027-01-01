@@ -11,7 +11,7 @@ Linux have most of it, with fewer recording controls; [What's missing](#whats-mi
 lists every gap.
 
 - **Recording**: a monitor, a window or part of either, kept on the GPU from capture to encoder.
-- **Encoding**: H.264, HEVC and AV1 on NVIDIA, AMD and Intel GPUs or on the CPU; VP9 on the CPU with an encoder of its own.
+- **Encoding**: H.264, HEVC and AV1 on NVIDIA, AMD and Intel GPUs or on the CPU; VP8 and VP9 on the CPU with encoders of its own.
 - **Audio**: system sound, one app, microphones, each as its own track or mixed;
   AAC (HE-AAC v2 included), MP3, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3 and some DTS ([gaps](#whats-missing)) decoded, and AAC (HE-AAC v2 included), MP3 and FLAC encoded, by code of its own on every system.
 - **Files**: MP4, MOV, Matroska, WebM and MPEG-TS that stay playable after a crash.
@@ -33,7 +33,7 @@ lists every gap.
 | Status | Complete, tested on real hardware | Most features ([gaps](#whats-missing)); built and checked, not run on a Mac yet | Most features ([gaps](#whats-missing)); tested in containers, recording not run on a real desktop yet |
 | System | Windows 10 1903 or later | macOS 12.3 or later | X11, or Wayland through the desktop portal |
 | Capture | Monitor, window (client area or whole, with its pop-ups or without), fixed area of either | Display, part of one, window (client area or whole, with its menus or without) | Monitor, part of one, window (client area or whole, with its pop-ups or without); under Wayland the one picked in the screen sharing dialog |
-| Video encoding | NVENC, Media Foundation (AMD, Intel), x264, x265, SVT-AV1; CPU: VP9 | VideoToolbox: H.264, HEVC; CPU: VP9 | VA-API: H.264; CPU: x264, x265, SVT-AV1, VP9 |
+| Video encoding | NVENC, Media Foundation (AMD, Intel), x264, x265, SVT-AV1; CPU: VP8, VP9 | VideoToolbox: H.264, HEVC; CPU: VP8, VP9 | VA-API: H.264; CPU: x264, x265, SVT-AV1, VP8, VP9 |
 | Audio capture | System, one process, all but one process, any playback device, microphones | The same; system sound and processes need macOS 13, a playback device macOS 14.2 | The same, from PulseAudio or PipeWire |
 | Audio tracks while recording | One per source, mixed or both; volume, mute, noise suppression, delay; volume and mute change live | The same | The same |
 | Live capture controls | Pause, move the area, cover picture, freeze, restart capture, snapshots | The same | The same |
@@ -41,7 +41,7 @@ lists every gap.
 | Files, replay buffer, streaming | Yes | Yes | Yes |
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
 | Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, some DTS, PCM) | Yes: D3D11, the CPU, Media Foundation and NVDEC in export | Yes: VideoToolbox, the CPU | Yes: NVDEC, VA-API, the CPU |
-| Export | Yes | Yes: VideoToolbox, SVT-AV1, VP9 | Yes: VA-API H.264, x264, x265, SVT-AV1, VP9 |
+| Export | Yes | Yes: VideoToolbox, SVT-AV1, VP8, VP9 | Yes: VA-API H.264, x264, x265, SVT-AV1, VP8, VP9 |
 | Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL, JPEG XR | Yes, codecs of its own, HEIC and AVIF through the video decoders, camera raw through LibRaw |
 | Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
 | Player (`telecine play`) | Yes: D3D11, WASAPI | Yes: AppKit, AudioUnit (not run on a Mac yet) | Yes: Wayland or X11, PulseAudio |
@@ -110,8 +110,8 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   aren't read. Tiles decode on threads of their own and the filters run by
   rows beside them, so a stream of one tile uses few threads.
 - Video codecs other than H.264, HEVC, VP8, VP9, AV1, MPEG-1 and MPEG-2
-  (MPEG-4 Part 2, VC-1, ProRes and others) are not decoded; VP8 is not
-  encoded, and is decoded on the CPU only. MPEG-1 and MPEG-2 are decoded on
+  (MPEG-4 Part 2, VC-1, ProRes and others) are not decoded; VP8 is decoded
+  on the CPU only. MPEG-1 and MPEG-2 are decoded on
   the CPU only, 8-bit 4:2:0 and 4:2:2 (no scalable streams, no 4:4:4), and
   are not encoded, nor copied into files by `PacketRecorder`: they are
   re-encoded.
@@ -122,6 +122,10 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   rectangular partitions) and no segmentation. At realtime speed it is close
   to libvpx's realtime mode, well behind libvpx's slower modes on busy
   content. FLV and RTMP don't carry VP9; MPEG-TS doesn't either.
+- The VP8 encoder uses no segmentation and no hidden alternate reference
+  frames: the alternate reference holds the previous golden frame, at the
+  slower speed only. VP8 in MP4 (`vp08`) and over RTMP (`vp08`, not in the
+  Enhanced RTMP specification) plays in few players; WebM is its container.
 - The crate's own VP9 decoder gives 4:2:0 pictures only: 4:4:4, 4:2:2 and
   4:4:0 streams come out with their chroma averaged down.
 - Audio codecs other than AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3,
@@ -167,6 +171,7 @@ a token from the first recording skips the dialog the next time.
 | H.264 | NVENC | Media Foundation | x264 (`x264` feature) |
 | HEVC | NVENC | Media Foundation | x265 (`x265` feature) |
 | AV1 | NVENC | Media Foundation | SVT-AV1 (`svt-av1` feature) |
+| VP8 | - | - | The crate's own, every system |
 | VP9 | - | - | The crate's own, every system |
 
 NVENC is used directly. Rate control: CBR, VBR, constant quality, constant QP
@@ -181,6 +186,15 @@ on a 16-thread CPU the realtime speed (tuning preset 1 to 4) encodes 720p at
 50 to 65 fps and 1080p at 32 to 39 fps; presets 5 to 7 are slower and
 better. It goes into WebM, Matroska and MP4 (`vp09`). Rate control: CBR, VBR,
 constant quality and constant QP (0 to 255).
+
+VP8 has an encoder of the crate's own too, picked the same way with
+`VideoCodec::Vp8`: key and inter frames from the last and golden frames,
+16x16 and 4x4 intra modes, split motion vectors at quarter-pel, a loop filter
+level searched per frame and up to eight token partitions, coded on all cores
+in macroblock-row wavefronts. On a 16-thread CPU the realtime speed encodes
+720p at about 90 fps and 1080p at about 60 fps; its pictures match libvpx's
+realtime mode or better at the same bitrate. Rate control: CBR, VBR, constant
+quality and constant QP (0 to 127).
 
 ### Audio
 
@@ -209,7 +223,7 @@ core, whose frames hold the rest, as players expect.
 
 ### Files, replay buffer and streaming
 
-- Files are MP4, MOV, Matroska, WebM (AV1 or VP9 with Opus) or MPEG-TS (H.264 or
+- Files are MP4, MOV, Matroska, WebM (AV1, VP8 or VP9 with Opus) or MPEG-TS (H.264 or
   HEVC with AAC, MP3 or Opus), fragmented by default so a crash still
   leaves a playable file.
 - Recording can pause and resume, and start and stop files while the
@@ -235,7 +249,7 @@ Foundation, or for what Media Foundation can't decode through NVDEC on
 NVIDIA, D3D11 video decoding on any GPU, then the CPU as `VideoDecoder`
 does. On macOS and Linux they use `VideoDecoder` (below); crop, turn, scale and watermark run on
 the CPU, and the video is encoded with VideoToolbox on macOS and with VA-API
-H.264 or the x264, x265 and SVT-AV1 features on Linux; VP9 on the CPU on both.
+H.264 or the x264, x265 and SVT-AV1 features on Linux; VP8 and VP9 on the CPU on both.
 
 ### Video decoding
 
@@ -301,7 +315,7 @@ into scaled BGRA, HDR tone mapped to SDR.
 | MP4 | Yes | Yes |
 | MOV | Yes | Yes |
 | Matroska (MKV) | Yes | Yes |
-| WebM | Yes | Yes: AV1 or VP9, Opus |
+| WebM | Yes | Yes: AV1, VP8 or VP9, Opus |
 | MPEG-TS | Yes | Yes: H.264 or HEVC; AAC, MP3 or Opus |
 | MPEG-PS (`.mpg`, `.vob`) | Yes: MPEG-1 or MPEG-2 video; MPEG audio, AC-3; VobSub | No |
 | MPEG video (`.m2v`, `.m1v`) | Yes | No |

@@ -506,11 +506,13 @@ fn cpu_encoder(encoder: Encoder) -> Option<(crate::soft::Library, crate::VideoCo
     }
 }
 
-/// The CPU encoders' speed: the one asked for, else VP9's from the tuning.
+/// The CPU encoders' speed: the one asked for, else VP8's and VP9's from the tuning.
 fn cpu_preset(export: &Export, asked: Option<crate::soft::Preset>) -> crate::soft::Preset {
     match asked {
         Some(preset) => preset,
-        None if export.codec == crate::VideoCodec::Vp9 => crate::soft::Preset::vp9(export.tuning.preset),
+        None if matches!(export.codec, crate::VideoCodec::Vp8 | crate::VideoCodec::Vp9) => {
+            crate::soft::Preset::vpx(export.tuning.preset)
+        }
         None => crate::soft::Preset::default(),
     }
 }
@@ -569,13 +571,19 @@ impl VideoOut {
         Ok(Self { kind, size: (width, height), mux, packets: Vec::new() })
     }
 
-    /// A CPU encoder on macOS, for AV1 and VP9 or when one is asked for.
+    /// A CPU encoder on macOS, for AV1, VP8 and VP9 or when one is asked for.
     #[cfg(target_os = "macos")]
     fn cpu(export: &Export, size: (u32, u32, u32, u32), rate: (crate::RateControl, u32)) -> Result<Kind> {
-        if export.codec == crate::VideoCodec::Vp9 && export.encoder == Encoder::Hardware {
+        use crate::soft::Library;
+        let own = match export.codec {
+            crate::VideoCodec::Vp8 => Some(Library::Vp8),
+            crate::VideoCodec::Vp9 => Some(Library::Vp9),
+            _ => None,
+        };
+        if let Some(library) = own.filter(|_| export.encoder == Encoder::Hardware) {
             let (width, height, fps, keyint) = size;
             let preset = cpu_preset(export, None);
-            let codec = crate::soft::SoftCodec::new(crate::soft::Library::Vp9, width, height, fps, keyint, preset, rate)?;
+            let codec = crate::soft::SoftCodec::new(library, width, height, fps, keyint, preset, rate)?;
             return Ok(Kind::Cpu(codec));
         }
         #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]

@@ -1,5 +1,5 @@
 //! The video encoders recording and exports share on Linux: H.264 on the GPU
-//! through VA-API, or x264, x265, SVT-AV1 or the crate's VP9 on the CPU.
+//! through VA-API, or x264, x265, SVT-AV1 or the crate's VP8 and VP9 on the CPU.
 
 use super::va::encode::VaH264;
 use crate::codec::{RateControl, VideoCodec};
@@ -50,6 +50,7 @@ impl VideoEncoder {
             VideoCodec::Hevc => Some(Library::X265),
             #[cfg(feature = "svt-av1")]
             VideoCodec::Av1 => Some(Library::Svt),
+            VideoCodec::Vp8 => Some(Library::Vp8),
             VideoCodec::Vp9 => Some(Library::Vp9),
             #[allow(unreachable_patterns)]
             _ => None,

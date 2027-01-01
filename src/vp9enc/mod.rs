@@ -14,12 +14,12 @@
 
 #![allow(clippy::needless_range_loop)] // index loops mirror the spec
 mod bool;
-mod frame;
+pub(crate) mod frame;
 mod header;
 mod lf;
 mod mvref;
 mod predict;
-mod rc;
+pub(crate) mod rc;
 mod search;
 mod tokens;
 mod write;
@@ -90,7 +90,7 @@ pub(crate) struct Vp9Encoder {
 /// Runs `jobs` rows of work on `threads` threads in a wavefront: item `k`
 /// of job `j` waits until job `j - lag_jobs` has finished `k + 2` items.
 /// `run(job, item)` does one item; `items(job)` is the job's length.
-fn wavefront<T: Send>(
+pub(crate) fn wavefront<T: Send>(
     threads: usize,
     jobs: usize,
     lag_jobs: usize,
@@ -193,7 +193,10 @@ impl Vp9Encoder {
             prev_grid: None,
             nz: [vec![0; nz_stride[0] * ah / 4], vec![0; nz_stride[1] * ah / 8], vec![0; nz_stride[2] * ah / 8]],
             nz_stride,
-            rc: rc::Rc::new(s.rate, fps, s.keyint, (width * height) as f64),
+            rc: {
+                let steps = AC_QLOOKUP.iter().map(|&q| q as f64).collect();
+                rc::Rc::new(s.rate, fps, s.keyint, (width * height) as f64, steps)
+            },
         })
     }
 

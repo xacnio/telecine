@@ -614,8 +614,8 @@ fn uvlc(b: &mut Bits) -> Option<u64> {
     Some(b.bits(zeros)? + (1 << zeros) - 1)
 }
 
-/// `vpcC` box payload, version and flags included, for 8-bit 4:2:0 VP9
-/// profile 0 in BT.709 limited range.
+/// `vpcC` box payload, version and flags included, for 8-bit 4:2:0 VP8, or
+/// VP9 profile 0, in BT.709 limited range.
 pub(crate) fn vpcc(width: u32, height: u32, fps: u32) -> Vec<u8> {
     // Levels by their largest picture and luma samples per second.
     const LEVELS: [(u8, u64, u64); 14] = [

@@ -1,6 +1,5 @@
 //! Rate control: the quantizer of each frame.
 
-use super::tables::AC_QLOOKUP;
 use crate::RateControl;
 
 enum Mode {
@@ -11,8 +10,10 @@ enum Mode {
     Rate { avg: f64, max: f64, window: f64, floor: u8 },
 }
 
-pub(super) struct Rc {
+pub(crate) struct Rc {
     mode: Mode,
+    /// The quantizer step of each index.
+    steps: Vec<f64>,
     keyint: f64,
     /// Bits times quantizer step, per frame type: what the content costs.
     key_c: f64,
@@ -24,13 +25,10 @@ pub(super) struct Rc {
     target: f64,
 }
 
-/// The quantizer index whose step is at least `step`.
-fn qindex_for(step: f64) -> u8 {
-    AC_QLOOKUP.iter().position(|&q| q as f64 >= step).unwrap_or(255).clamp(1, 255) as u8
-}
-
 impl Rc {
-    pub fn new((rate, buffer_ms): (RateControl, u32), fps: f64, keyint: u32, pixels: f64) -> Self {
+    /// `steps`: the AC quantizer step of each index, index 0 the finest.
+    pub fn new((rate, buffer_ms): (RateControl, u32), fps: f64, keyint: u32, pixels: f64, steps: Vec<f64>) -> Self {
+        let max = steps.len() as u32 - 1;
         let per_frame = |kbps: u32| kbps as f64 * 1000.0 / fps;
         let window = (buffer_ms.max(500) as f64 / 1000.0 * fps).max(4.0);
         let mode = match rate {
@@ -45,15 +43,16 @@ impl Rc {
                 avg: per_frame(kbps),
                 max: per_frame(max_kbps.max(kbps)),
                 window: window * 4.0,
-                floor: cq.max(1),
+                floor: (cq as u32).clamp(1, max) as u8,
             },
             // Quality 100 is the finest quantizer, 1 the coarsest.
-            RateControl::Quality(q) => Mode::Fixed((255 * (100 - q.clamp(1, 100) as u32) / 100).max(1) as u8),
-            RateControl::ConstantQp(q) => Mode::Fixed(q.max(1)),
+            RateControl::Quality(q) => Mode::Fixed((max * (100 - q.clamp(1, 100) as u32) / 100).max(1) as u8),
+            RateControl::ConstantQp(q) => Mode::Fixed((q as u32).clamp(1, max) as u8),
             RateControl::Lossless => Mode::Fixed(1),
         };
         Self {
             mode,
+            steps,
             keyint: keyint.max(1) as f64,
             key_c: pixels * 12.0,
             inter_c: pixels * 2.0,
@@ -62,6 +61,12 @@ impl Rc {
             last_q: 0,
             target: 0.0,
         }
+    }
+
+    /// The quantizer index whose step is at least `step`.
+    fn qindex_for(&self, step: f64) -> u8 {
+        let max = self.steps.len() - 1;
+        self.steps.iter().position(|&q| q >= step).unwrap_or(max).clamp(1, max) as u8
     }
 
     /// Whether the quantizer follows a bitrate.
@@ -85,11 +90,12 @@ impl Rc {
         };
         self.target = target;
         let c = if key { self.key_c } else { self.inter_c };
-        let mut q = qindex_for(c / target);
+        let mut q = self.qindex_for(c / target);
         if !key && self.last_q != 0 && self.seen_inter {
-            q = q.clamp(self.last_q.saturating_sub(24).max(1), self.last_q.saturating_add(24));
+            let swing = (self.steps.len() * 24 / 256) as u8;
+            q = q.clamp(self.last_q.saturating_sub(swing).max(1), self.last_q.saturating_add(swing));
         }
-        q.max(floor)
+        q.max(floor).min((self.steps.len() - 1) as u8)
     }
 
     /// Whether a key frame of `bits` at `q` missed its target enough to be
@@ -98,13 +104,13 @@ impl Rc {
         if !self.is_rate() {
             return false;
         }
-        self.key_c = bits * AC_QLOOKUP[q as usize] as f64;
+        self.key_c = bits * self.steps[q as usize];
         bits > self.target * 1.6 || bits < self.target * 0.5
     }
 
     /// Learns from a frame coded at `q` in `bits`.
     pub fn update(&mut self, key: bool, q: u8, bits: f64) {
-        let c = bits * AC_QLOOKUP[q as usize] as f64;
+        let c = bits * self.steps[q as usize];
         if key {
             self.key_c = c;
             if !self.seen_inter {

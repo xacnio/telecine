@@ -86,7 +86,7 @@ impl Grid for Cells<Mi> {
 
 /// One plane of 8-bit samples with a border around it.
 #[derive(Clone)]
-pub(super) struct Plane {
+pub(crate) struct Plane {
     pub data: Vec<u8>,
     pub stride: usize,
     pub border: usize,
@@ -130,7 +130,7 @@ impl Plane {
 
 /// A picture as three planes, 4:2:0.
 #[derive(Clone)]
-pub(super) struct Picture {
+pub(crate) struct Picture {
     pub planes: [Plane; 3],
 }
 
@@ -145,7 +145,7 @@ impl Picture {
 
 /// Elements the threads of one frame share, each writing only the ones of
 /// its own blocks and reading the ones other threads have finished.
-pub(super) struct Cells<T> {
+pub(crate) struct Cells<T> {
     ptr: *mut T,
     len: usize,
 }
@@ -205,7 +205,7 @@ impl<T: Copy> Cells<T> {
 
 /// A plane of a picture the threads share.
 #[derive(Clone, Copy)]
-pub(super) struct SharedPlane {
+pub(crate) struct SharedPlane {
     pub cells: Cells<u8>,
     pub stride: usize,
     pub border: usize,

@@ -1,6 +1,6 @@
 //! The Linux recording thread: X11 grabs or portal frames, paced, converted
 //! to NV12 and encoded on a thread of their own, on the GPU through VA-API or
-//! on the CPU by x264, x265, SVT-AV1 or the crate's VP9 encoder.
+//! on the CPU by x264, x265, SVT-AV1 or the crate's VP8 and VP9 encoders.
 
 use crate::error::{Error, Result};
 use crate::session::{GpuPriority, Info, RecorderBuilder, Running};

@@ -304,7 +304,16 @@ impl TokenSink for CostSink<'_> {
 /// Picks the probabilities to send: those whose update pays for itself.
 /// Returns the probabilities in effect and which of them are sent.
 pub fn choose_probs(counter: &TokenCounter, costs: &[u16; 257]) -> (Box<CoeffProbs>, Box<CoeffFlags>) {
-    let mut probs = Box::new(DEFAULT_COEFF_PROBS);
+    choose_probs_from(counter, costs, &DEFAULT_COEFF_PROBS)
+}
+
+/// As `choose_probs`, against the probabilities `current` in effect.
+pub fn choose_probs_from(
+    counter: &TokenCounter,
+    costs: &[u16; 257],
+    current: &CoeffProbs,
+) -> (Box<CoeffProbs>, Box<CoeffFlags>) {
+    let mut probs = Box::new(*current);
     let mut sent = Box::new([[[[false; 11]; 3]; 8]; 4]);
     for t in 0..4 {
         for b in 0..8 {
@@ -315,7 +324,7 @@ pub fn choose_probs(counter: &TokenCounter, costs: &[u16; 257]) -> (Box<CoeffPro
                     if total == 0 {
                         continue;
                     }
-                    let old = DEFAULT_COEFF_PROBS[t][b][c][n];
+                    let old = current[t][b][c][n];
                     let new = ((n0 as u64 * 256 + total / 2) / total).clamp(1, 255) as u8;
                     if new == old {
                         continue;

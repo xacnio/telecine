@@ -79,8 +79,9 @@ impl SoftwareEncoder {
             free,
             queue: Some(queue),
             thread: Some(thread),
-            name: if library == Library::Vp9 {
-                format!("VP9 ({})", if preset == Preset::Veryfast { "realtime" } else { "good" })
+            name: if matches!(library, Library::Vp8 | Library::Vp9) {
+                let speed = if preset == Preset::Veryfast { "realtime" } else { "good" };
+                format!("{} ({speed})", library.name())
             } else {
                 format!("{} ({preset:?})", library.name()).to_lowercase()
             },

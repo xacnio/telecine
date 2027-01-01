@@ -7,16 +7,16 @@
 #![forbid(unsafe_code)]
 
 mod alpha;
-mod bool_coder;
+pub(crate) mod bool_coder;
 mod decoder;
-mod encoder;
-mod filter;
-mod inter;
-mod predict;
-mod tables;
-mod tokens;
-mod transform;
-mod trees;
+pub(crate) mod encoder;
+pub(crate) mod filter;
+pub(crate) mod inter;
+pub(crate) mod predict;
+pub(crate) mod tables;
+pub(crate) mod tokens;
+pub(crate) mod transform;
+pub(crate) mod trees;
 mod yuv;
 
 #[cfg(test)]

@@ -134,22 +134,27 @@ fn encode_once(src: &Planes, width: usize, height: usize, qi: usize, tuning: Tun
 
 /// Quantizer for one kind of block; index 0 is DC, 1 is AC.
 #[derive(Clone, Copy)]
-struct Quant {
-    q: [u32; 2],
+pub(crate) struct Quant {
+    pub q: [u32; 2],
     recip: [u64; 2],
     bias: [u32; 2],
 }
 
 impl Quant {
     fn new(dc: u32, ac: u32, t: &Tuning) -> Self {
+        Self::with_rounding(dc, ac, t.round_dc, t.round_ac)
+    }
+
+    /// Rounding offsets in 1/256 of the step.
+    pub(crate) fn with_rounding(dc: u32, ac: u32, round_dc: u32, round_ac: u32) -> Self {
         let recip = |q: u32| (1u64 << 24).div_ceil(q as u64);
-        Self { q: [dc, ac], recip: [recip(dc), recip(ac)], bias: [(dc * t.round_dc) >> 8, (ac * t.round_ac) >> 8] }
+        Self { q: [dc, ac], recip: [recip(dc), recip(ac)], bias: [(dc * round_dc) >> 8, (ac * round_ac) >> 8] }
     }
 
     /// Quantizes raster coefficients from scan position `first`. Writes levels in scan order
     /// and the dequantized raster block, and returns one past the last nonzero position.
     #[inline]
-    fn quantize(&self, coef: &[i32; 16], first: usize, levels: &mut [i16; 16], deq: &mut [i32; 16]) -> usize {
+    pub(crate) fn quantize(&self, coef: &[i32; 16], first: usize, levels: &mut [i16; 16], deq: &mut [i32; 16]) -> usize {
         let mut count = 0;
         for i in first..16 {
             let pos = ZIGZAG[i];
@@ -287,7 +292,7 @@ struct ChromaCtx {
 type SubResult = (u64, [i16; 16], usize, [u8; 16]);
 
 /// Score scale: distortion is multiplied by this so that lambda can be fractional.
-const D_SCALE: u64 = 4096;
+pub(crate) const D_SCALE: u64 = 4096;
 
 struct Encoder<'a> {
     src: &'a Planes,
@@ -318,7 +323,7 @@ struct Encoder<'a> {
 }
 
 /// Sum of absolute Hadamard-transformed differences of two 4x4 blocks.
-fn satd4(a: &[u8; 16], b: &[u8; 16]) -> u32 {
+pub(crate) fn satd4(a: &[u8; 16], b: &[u8; 16]) -> u32 {
     let mut d = [0i32; 16];
     for i in 0..16 {
         d[i] = a[i] as i32 - b[i] as i32;
@@ -711,9 +716,6 @@ impl<'a> Encoder<'a> {
         if self.rdoq && self.rdoq_uv { self.try_uv(&x, best.mode, true) } else { best }
     }
 
-    /// Rate-distortion optimized quantization of one block: picks each level among zero and the
-    /// two nearest multiples of the step, and where the block ends, by dynamic programming over
-    /// the token context. Same outputs as `Quant::quantize`.
     #[allow(clippy::too_many_arguments)]
     fn trellis(
         &self,
@@ -726,90 +728,7 @@ impl<'a> Encoder<'a> {
         levels: &mut [i16; 16],
         deq: &mut [i32; 16],
     ) -> usize {
-        // Pixel error is a quarter of the coefficient error.
-        const W: u64 = D_SCALE / 4;
-        let mut c = [0i32; 16];
-        for i in 0..16 {
-            c[i] = coef[ZIGZAG[i]];
-        }
-        let mut tail = [0u64; 17];
-        for i in (first..16).rev() {
-            tail[i] = tail[i + 1] + (c[i] as i64 * c[i] as i64) as u64 * W;
-        }
-        let inf = u64::MAX;
-        let mut cost = [[inf; 3]; 17];
-        let mut from = [[(0u8, 0u32); 3]; 17];
-        cost[first][ctx] = 0;
-        // (score, end position, state there)
-        let mut best = (tail[first] + lam * self.tc.eob(t, BANDS[first], ctx) as u64, first, ctx);
-        if first == 0 && self.keep_dc && ((c[0].unsigned_abs() + q.bias[0]) as u64 * q.recip[0]) >> 24 != 0 {
-            best.0 = inf;
-        }
-        for i in first..16 {
-            let b = BANDS[i];
-            let qk = q.q[(i > 0) as usize];
-            let a = c[i].unsigned_abs();
-            let base = (a / qk).min(MAX_LEVEL);
-            let cands = if i == 0 && self.keep_dc {
-                let l = (((a + q.bias[0]) as u64 * q.recip[0]) >> 24).min(MAX_LEVEL as u64) as u32;
-                [l, l, l]
-            } else {
-                [0, base, (base + 1).min(MAX_LEVEL)]
-            };
-            for s in 0..3 {
-                let cur = cost[i][s];
-                if cur == inf {
-                    continue;
-                }
-                let after_zero = i > first && s == 0;
-                if i > first && !after_zero {
-                    let total = cur + lam * self.tc.eob(t, b, s) as u64 + tail[i];
-                    if total < best.0 {
-                        best = (total, i, s);
-                    }
-                }
-                let more = if after_zero { 0 } else { self.tc.more(t, b, s) };
-                for (k, &l) in cands.iter().enumerate() {
-                    if k > 0 && ((l == 0 && cands[0] == 0) || l == cands[k - 1]) {
-                        continue;
-                    }
-                    let err = a as i64 - (l * qk) as i64;
-                    let r = more + self.tc.magnitude(t, b, s, l);
-                    let total = cur + (err * err) as u64 * W + lam * r as u64;
-                    let ns = l.min(2) as usize;
-                    if total < cost[i + 1][ns] {
-                        cost[i + 1][ns] = total;
-                        from[i + 1][ns] = (s as u8, l);
-                    }
-                }
-            }
-        }
-        for (s, &total) in cost[16].iter().enumerate() {
-            if total < best.0 {
-                best = (total, 16, s);
-            }
-        }
-        for i in first..16 {
-            levels[i] = 0;
-            deq[ZIGZAG[i]] = 0;
-        }
-        let (mut i, mut s) = (best.1, best.2);
-        let mut count = 0;
-        while i > first {
-            let (ps, l) = from[i][s];
-            if l != 0 {
-                let pos = ZIGZAG[i - 1];
-                let v = if c[i - 1] < 0 { -(l as i32) } else { l as i32 };
-                levels[i - 1] = v as i16;
-                deq[pos] = v * q.q[(i - 1 > 0) as usize] as i32;
-                if count == 0 {
-                    count = i;
-                }
-            }
-            i -= 1;
-            s = ps as usize;
-        }
-        count
+        trellis(&self.tc, self.keep_dc, coef, q, t, ctx, first, lam, levels, deq)
     }
 
     fn commit(&mut self, mx: usize, my: usize, l: &LumaChoice, c: &ChromaChoice) {
@@ -1070,4 +989,106 @@ fn choose_filter_level(src: &Planes, rec: &Planes, inner: &[bool], width: usize,
         }
     }
     best.0
+}
+
+/// Rate-distortion optimized quantization of one block: picks each level among zero and the
+/// two nearest multiples of the step, and where the block ends, by dynamic programming over
+/// the token context. Same outputs as `Quant::quantize`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trellis(
+    tc: &TokenCosts,
+    keep_dc: bool,
+    coef: &[i32; 16],
+    q: &Quant,
+    t: usize,
+    ctx: usize,
+    first: usize,
+    lam: u64,
+    levels: &mut [i16; 16],
+    deq: &mut [i32; 16],
+) -> usize {
+    // Pixel error is a quarter of the coefficient error.
+    const W: u64 = D_SCALE / 4;
+    let mut c = [0i32; 16];
+    for i in 0..16 {
+        c[i] = coef[ZIGZAG[i]];
+    }
+    let mut tail = [0u64; 17];
+    for i in (first..16).rev() {
+        tail[i] = tail[i + 1] + (c[i] as i64 * c[i] as i64) as u64 * W;
+    }
+    let inf = u64::MAX;
+    let mut cost = [[inf; 3]; 17];
+    let mut from = [[(0u8, 0u32); 3]; 17];
+    cost[first][ctx] = 0;
+    // (score, end position, state there)
+    let mut best = (tail[first] + lam * tc.eob(t, BANDS[first], ctx) as u64, first, ctx);
+    if first == 0 && keep_dc && ((c[0].unsigned_abs() + q.bias[0]) as u64 * q.recip[0]) >> 24 != 0 {
+        best.0 = inf;
+    }
+    for i in first..16 {
+        let b = BANDS[i];
+        let qk = q.q[(i > 0) as usize];
+        let a = c[i].unsigned_abs();
+        let base = (a / qk).min(MAX_LEVEL);
+        let cands = if i == 0 && keep_dc {
+            let l = (((a + q.bias[0]) as u64 * q.recip[0]) >> 24).min(MAX_LEVEL as u64) as u32;
+            [l, l, l]
+        } else {
+            [0, base, (base + 1).min(MAX_LEVEL)]
+        };
+        for s in 0..3 {
+            let cur = cost[i][s];
+            if cur == inf {
+                continue;
+            }
+            let after_zero = i > first && s == 0;
+            if i > first && !after_zero {
+                let total = cur + lam * tc.eob(t, b, s) as u64 + tail[i];
+                if total < best.0 {
+                    best = (total, i, s);
+                }
+            }
+            let more = if after_zero { 0 } else { tc.more(t, b, s) };
+            for (k, &l) in cands.iter().enumerate() {
+                if k > 0 && ((l == 0 && cands[0] == 0) || l == cands[k - 1]) {
+                    continue;
+                }
+                let err = a as i64 - (l * qk) as i64;
+                let r = more + tc.magnitude(t, b, s, l);
+                let total = cur + (err * err) as u64 * W + lam * r as u64;
+                let ns = l.min(2) as usize;
+                if total < cost[i + 1][ns] {
+                    cost[i + 1][ns] = total;
+                    from[i + 1][ns] = (s as u8, l);
+                }
+            }
+        }
+    }
+    for (s, &total) in cost[16].iter().enumerate() {
+        if total < best.0 {
+            best = (total, 16, s);
+        }
+    }
+    for i in first..16 {
+        levels[i] = 0;
+        deq[ZIGZAG[i]] = 0;
+    }
+    let (mut i, mut s) = (best.1, best.2);
+    let mut count = 0;
+    while i > first {
+        let (ps, l) = from[i][s];
+        if l != 0 {
+            let pos = ZIGZAG[i - 1];
+            let v = if c[i - 1] < 0 { -(l as i32) } else { l as i32 };
+            levels[i - 1] = v as i16;
+            deq[pos] = v * q.q[(i - 1 > 0) as usize] as i32;
+            if count == 0 {
+                count = i;
+            }
+        }
+        i -= 1;
+        s = ps as usize;
+    }
+    count
 }
