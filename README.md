@@ -113,8 +113,7 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   (MPEG-4 Part 2, VC-1, ProRes and others) are not decoded; VP8 is decoded
   on the CPU only. MPEG-1 and MPEG-2 are decoded on
   the CPU only, 8-bit 4:2:0 and 4:2:2 (no scalable streams, no 4:4:4), and
-  are not encoded, nor copied into files by `PacketRecorder`: they are
-  re-encoded.
+  are not encoded; `PacketRecorder` copies them.
 - The VP9 encoder writes profile 0 only (8-bit 4:2:0): no 10-bit or 4:4:4
   (no recording or export pipeline hands it 10-bit pictures). Blocks go from
   64x64 down to 8x8 (no 4x4 or other sub-8x8 blocks), without compound
@@ -131,8 +130,7 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   4:4:0 streams come out with their chroma averaged down.
 - Audio codecs other than AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3,
   E-AC-3, DTS and PCM are not decoded: TrueHD, whose specification isn't
-  public, and WMA, AC-4 and RealAudio among them. DVD LPCM and DTS in MPEG
-  program streams are not read. E-AC-3 enhanced
+  public, and WMA, AC-4 and RealAudio among them. E-AC-3 enhanced
   coupling is rebuilt from its amplitudes only (its angle and chaos fields are
   reserved in the current standard); on the one public sample found, about a
   third of its frames still fail to parse and come out silent.
@@ -144,7 +142,15 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   the XCh channel; the DTS-HD extensions (96 kHz, XBR, XXCH, lossless and
   LBR) are left out, and so is dynamic range compression. DTS in MPEG-TS
   under stream type 0x06 is found only by its descriptor or registration. DTS
-  isn't encoded, and is written only to Matroska and, from MP4, to MP4.
+  isn't encoded.
+- Copied packets go where the container carries them: MP4 and MOV take
+  AC-3, E-AC-3 and DTS only from an MP4 or MOV source, whose track holds the
+  configuration box they need, and no Vorbis; MPEG-TS takes no FLAC, ALAC,
+  Vorbis or PCM; WebM takes AV1, VP8 or VP9 with Opus or Vorbis. Other
+  pairs fail before anything is written. Opus in MPEG-TS is written but not
+  read.
+- On Windows, export and the media tools open files through Media
+  Foundation, which can't open an MPEG-PS file with DTS sound.
 
 ## Features in detail
 
@@ -244,9 +250,15 @@ For files you already have:
 
 - Export: cut, crop, turn, scale, watermark, EBU R128 loudness, re-encode
   (sound as 32-bit float throughout, FLAC at 24 bits).
-- Cuts copied without encoding that still start on the exact frame.
+- Cuts copied without encoding that still start on the exact frame, in any
+  video codec and the audio codecs the containers carry.
 - Join, repair and probe.
 - Thumbnails, contact sheets, animated GIFs or WebPs and audio waveforms.
+
+Pictures with non-square pixels come out at their display aspect. Sound is
+read with the crate's own demuxers and decoders (on Windows with Media
+Foundation only where those fail), and keeps its place against the first
+frame shown.
 
 On Windows, export and the media tools decode video through Media
 Foundation, or for what Media Foundation can't decode through NVDEC on
@@ -319,9 +331,9 @@ into scaled BGRA, HDR tone mapped to SDR.
 | MP4 | Yes | Yes |
 | MOV | Yes | Yes |
 | Matroska (MKV) | Yes | Yes |
-| WebM | Yes | Yes: AV1, VP8 or VP9, Opus |
-| MPEG-TS | Yes | Yes: H.264 or HEVC; AAC, MP3 or Opus |
-| MPEG-PS (`.mpg`, `.vob`) | Yes: MPEG-1 or MPEG-2 video; MPEG audio, AC-3; VobSub | No |
+| WebM | Yes | Yes: AV1, VP8 or VP9; Opus or Vorbis |
+| MPEG-TS | Yes | Yes: H.264, HEVC, MPEG-1 or MPEG-2; AAC, MP3, MP2, Opus, AC-3, E-AC-3 or DTS |
+| MPEG-PS (`.mpg`, `.vob`) | Yes: MPEG-1 or MPEG-2 video; MPEG audio, AC-3, DTS, DVD LPCM; VobSub | No |
 | MPEG video (`.m2v`, `.m1v`) | Yes | No |
 | MP3 | Yes | Audio tracks (`save_audio`) |
 | AAC | Yes | Audio tracks (`save_audio`) |
