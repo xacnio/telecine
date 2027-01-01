@@ -221,8 +221,16 @@ fn describe(codec: VideoCodec, key: &FormatKey, hdr: &Hdr) -> Result<Cf> {
                 )
             }
             VideoCodec::Vp8 => return Err(Error::Unsupported("VideoToolbox isn't used for VP8 here".into())),
-            VideoCodec::Mpeg2 => return Err(Error::Unsupported("VideoToolbox isn't used for MPEG-2 here".into())),
             VideoCodec::ProRes => return Err(Error::Unsupported("VideoToolbox isn't used for ProRes here".into())),
+            // The sequence headers come with the samples.
+            VideoCodec::Mpeg2 => ffi::CMVideoFormatDescriptionCreate(
+                std::ptr::null(),
+                ffi::kCMVideoCodecType_MPEG2Video,
+                key.size.0 as i32,
+                key.size.1 as i32,
+                std::ptr::null(),
+                &mut description,
+            ),
             VideoCodec::Vp9 | VideoCodec::Av1 => {
                 let (codec_type, name) = if codec == VideoCodec::Vp9 {
                     (ffi::kCMVideoCodecType_VP9, c"vpcC")
@@ -334,6 +342,16 @@ enum Stream {
     Nals(Nals),
     Vp9(Vp9),
     Av1(Av1),
+    Mpeg2(Box<Mpeg2>),
+}
+
+/// MPEG-2 cut into frames, one sample each.
+struct Mpeg2 {
+    frames: crate::mpeg2::Packetizer,
+    /// Decoded frames waiting for the next, which may show before them.
+    waiting: Vec<VtFrame>,
+    /// Reference frames decoded since the last key frame: B-frames need two.
+    anchors: u8,
 }
 
 /// One picture ready for the session.
@@ -396,8 +414,11 @@ impl VtDecoder {
                 }
                 Stream::Av1(Av1::default())
             }
+            VideoCodec::Mpeg2 => {
+                let frames = crate::mpeg2::Packetizer::new();
+                Stream::Mpeg2(Box::new(Mpeg2 { frames, waiting: Vec::new(), anchors: 0 }))
+            }
             VideoCodec::Vp8 => return Err(Error::Unsupported("VideoToolbox isn't used for VP8 here".into())),
-            VideoCodec::Mpeg2 => return Err(Error::Unsupported("VideoToolbox isn't used for MPEG-2 here".into())),
             VideoCodec::ProRes => return Err(Error::Unsupported("VideoToolbox isn't used for ProRes here".into())),
         };
         Ok(Self {
@@ -424,7 +445,8 @@ impl VtDecoder {
     /// Takes the decoder configuration record from the container: `avcC`
     /// or `hvcC`, whose parameter sets it keeps and after which access units
     /// come with length prefixes instead of start codes; `vpcC`, whose
-    /// colours it keeps; or `av1C`.
+    /// colours it keeps; `av1C`; or MPEG-2's sequence header the container
+    /// keeps apart.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
         match &mut self.stream {
             Stream::Nals(nals) => {
@@ -437,6 +459,7 @@ impl VtDecoder {
             }
             Stream::Vp9(vp9) => vp9.configure(record),
             Stream::Av1(av1) => av1.configure(record)?,
+            Stream::Mpeg2(mpeg2) => mpeg2.frames.push(record, None, None),
         }
         Ok(())
     }
@@ -491,7 +514,55 @@ impl VtDecoder {
                 self.scratch = sample;
                 result
             }
+            Stream::Mpeg2(mpeg2) => {
+                mpeg2.frames.push(data, Some(time), None);
+                self.mpeg2_frames()
+            }
         }
+    }
+
+    /// Decodes the MPEG-2 frames cut so far. Only progressive 4:2:0
+    /// sequences go to VideoToolbox: its interlaced pictures wouldn't come
+    /// deinterlaced as the CPU's do.
+    fn mpeg2_frames(&mut self) -> Result<()> {
+        let Stream::Mpeg2(mpeg2) = &mut self.stream else { return Ok(()) };
+        let sequence = mpeg2.frames.sequence().cloned();
+        let frames: Vec<_> = std::iter::from_fn(|| mpeg2.frames.next()).collect();
+        let Some(sequence) = sequence else { return Ok(()) };
+        if sequence.mpeg1 || sequence.chroma_format != 1 || !sequence.progressive {
+            return Err(Error::Unsupported("VideoToolbox is used for progressive 4:2:0 MPEG-2 only here".into()));
+        }
+        let size = (sequence.width, sequence.height);
+        let shown = Shown { coded: size, area: (0, 0, size.0, size.1), signal: sequence.signal(), bit_depth: 8 };
+        for frame in frames {
+            let Stream::Mpeg2(mpeg2) = &mut self.stream else { break };
+            if frame.key && self.need_key {
+                // After a closed group's first frame, B-frames need no other.
+                mpeg2.anchors = mpeg2_closed(&frame.data) as u8;
+            }
+            let b = mpeg2_kind(&frame.data) == Some(crate::mpeg2::B);
+            if b && mpeg2.anchors < 2 {
+                continue;
+            }
+            let format = FormatKey { sets: Vec::new(), size, bit_depth: 8, full_range: false };
+            let unit = Unit { key: frame.key, format, hdr: Hdr::default(), data: &frame.data };
+            if !self.prepare(&unit)? {
+                continue;
+            }
+            let images = self.decode_sample(&frame.data)?;
+            let decoded: Vec<_> =
+                images.into_iter().map(|image| self.frame(image, &shown, frame.pts)).collect::<Result<_>>()?;
+            let Stream::Mpeg2(mpeg2) = &mut self.stream else { break };
+            if !b {
+                mpeg2.anchors = mpeg2.anchors.saturating_add(1);
+            }
+            mpeg2.waiting.extend(decoded);
+            // A reference frame shows after the B-frames that follow it.
+            while mpeg2.waiting.len() > 1 {
+                self.queue.push(0, 0, take_first(&mut mpeg2.waiting));
+            }
+        }
+        Ok(())
     }
 
     /// A VP9 or AV1 unit in `format`; `None` while a keyframe is awaited.
@@ -521,6 +592,15 @@ impl VtDecoder {
                 result = result.and(self.picture(picture));
             }
         }
+        if let Stream::Mpeg2(mpeg2) = &mut self.stream {
+            mpeg2.frames.finish();
+            result = self.mpeg2_frames();
+        }
+        if let Stream::Mpeg2(mpeg2) = &mut self.stream {
+            while !mpeg2.waiting.is_empty() {
+                self.queue.push(0, 0, take_first(&mut mpeg2.waiting));
+            }
+        }
         self.queue.drain();
         result
     }
@@ -535,6 +615,10 @@ impl VtDecoder {
             Stream::Nals(nals) => nals.reset(),
             Stream::Vp9(vp9) => vp9.reset(),
             Stream::Av1(_) => {}
+            Stream::Mpeg2(mpeg2) => {
+                mpeg2.frames.reset();
+                mpeg2.waiting.clear();
+            }
         }
         self.need_key = true;
     }
@@ -690,6 +774,25 @@ impl VtDecoder {
         }
         Ok(frame)
     }
+}
+
+/// The frame first in time.
+fn take_first(frames: &mut Vec<VtFrame>) -> VtFrame {
+    let first = frames.iter().enumerate().min_by_key(|(_, f)| f.time).map_or(0, |(i, _)| i);
+    frames.remove(first)
+}
+
+/// Whether the group of pictures `data` starts is closed.
+fn mpeg2_closed(data: &[u8]) -> bool {
+    let at = data.windows(4).position(|w| w == [0, 0, 1, crate::mpeg2::GROUP]);
+    at.is_some_and(|at| crate::mpeg2::group(&data[at + 4..]).0)
+}
+
+/// The coding type of the first MPEG-2 picture in `data`.
+fn mpeg2_kind(data: &[u8]) -> Option<u8> {
+    let at = data.windows(4).position(|w| w == [0, 0, 1, 0])?;
+    // After the 10-bit temporal reference.
+    data.get(at + 5).map(|b| b >> 3 & 7)
 }
 
 impl Drop for VtDecoder {

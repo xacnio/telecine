@@ -122,6 +122,7 @@ pub const kCMVideoCodecType_H264: u32 = u32::from_be_bytes(*b"avc1");
 pub const kCMVideoCodecType_HEVC: u32 = u32::from_be_bytes(*b"hvc1");
 pub const kCMVideoCodecType_VP9: u32 = u32::from_be_bytes(*b"vp09");
 pub const kCMVideoCodecType_AV1: u32 = u32::from_be_bytes(*b"av01");
+pub const kCMVideoCodecType_MPEG2Video: u32 = u32::from_be_bytes(*b"mp2v");
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: u32 = u32::from_be_bytes(*b"420v");
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: u32 = u32::from_be_bytes(*b"420f");
 pub const kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: u32 = u32::from_be_bytes(*b"x420");
