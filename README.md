@@ -43,7 +43,7 @@ lists every gap.
 | Export | Yes | Yes: VideoToolbox, SVT-AV1, VP9 | Yes: VA-API H.264, x264, x265, SVT-AV1, VP9 |
 | Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL, JPEG XR | Yes, codecs of its own, HEIC and AVIF through the video decoders, camera raw through LibRaw |
 | Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
-| Player (`telecine play`) | Yes: D3D11, WASAPI | Yes: AppKit, AudioUnit (not run on a Mac yet) | Yes: X11 (XWayland under Wayland), PulseAudio |
+| Player (`telecine play`) | Yes: D3D11, WASAPI | Yes: AppKit, AudioUnit (not run on a Mac yet) | Yes: Wayland or X11, PulseAudio |
 
 On Linux, H.264 is encoded on the GPU through VA-API (Intel, AMD and others
 with a VA-API driver). HEVC and AV1, and machines without VA-API, need one of
@@ -69,7 +69,10 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 - Linux saves HEIC only with the `x265` feature and AVIF only with
   `svt-av1`, and needs LibRaw installed for camera raw. macOS 12 opens AVIF
   only with libdav1d installed: ImageIO reads it from macOS 13 on.
-- The player runs on Wayland only through XWayland.
+- Under Wayland the player's window has a title bar only where the compositor
+  draws one (xdg-decoration; GNOME doesn't): without it the window moves by
+  dragging and resizes from its edges. Compositors without cursor-shape-v1
+  leave the pointer over it as it was.
 
 **Not tested yet**
 
@@ -80,6 +83,9 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 - Linux: tested in containers, VA-API through a translated driver and NVDEC
   through a passed-through GPU. Recording, the player's full screen and drag
   and drop, and PipeWire's own latency have not run on a real desktop yet.
+  The player's Wayland window ran on headless compositors, keys and the mouse
+  through virtual devices; a file dragged over it got as far as the window
+  accepting it, not to the drop.
 
 **On Windows**
 
@@ -316,9 +322,12 @@ count.
   VP9 and AV1 on the CPU the libde265, libvpx and libdav1d packages. H.264
   needs none of them. HEIC and AVIF pictures use the same decoders.
 - For camera raw pictures on Linux: LibRaw (the libraw23 or libraw20 package).
-- For `telecine play` on Linux: an X server (XWayland is fine) and PulseAudio
-  or PipeWire's PulseAudio server; fontconfig and FreeType for subtitles,
-  which fall back to a built-in font without them.
+- For `telecine play` on Linux: a Wayland compositor with xdg-shell (used
+  when `WAYLAND_DISPLAY` is set, X11 otherwise or when that fails) or an X
+  server, and PulseAudio or PipeWire's PulseAudio server; libxkbcommon for the
+  keyboard layout under Wayland (keys follow a US layout without it);
+  fontconfig and FreeType for subtitles, which fall back to a built-in font
+  without them.
 
 ## Usage
 

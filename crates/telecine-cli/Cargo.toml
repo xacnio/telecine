@@ -44,6 +44,9 @@ windows-core = "0.101"
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 libloading = "0.8"
+# The pure Rust backends: nothing to link.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 x11rb = { version = "0.14", features = ["shm"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
