@@ -209,7 +209,12 @@ every system.
 
 ### Editing and export
 
-- Export: cut, crop, turn, scale, watermark, EBU R128 loudness, re-encode.
+- Export: cut, crop, turn, flip, scale, watermark, frame rate, speed (the
+  sound keeps its pitch), fades, keyframe interval, re-encode.
+- Sound in an export: EBU R128 loudness, volume with a limiter, mono or
+  stereo downmix, resampling, any set of tracks, all tracks mixed into one,
+  or another file's sound added or put in its place at an offset. Video or
+  sound can be dropped, also when copying.
 - Cuts copied without encoding that still start on the exact frame.
 - Join files: copied when their tracks match, with times running on from one
   file to the next; otherwise encoded again into one size, with black bars
@@ -438,6 +443,10 @@ telecine convert clip.mp4 small.mkv --codec hevc --height 720 --bitrate 4000 --a
 telecine convert talk.mp4 small.mp4 --bitrate 800 --audio he-aac-v2 --audio-bitrate 32
 telecine convert clip.mp4 short.mp4 --crop 1080:1080:420:0 --watermark logo.png --loudness -14
 telecine convert film.mkv sound.flac --audio-track 2   # or .wav, .aac or .mp3; the same codec is copied
+telecine convert game.mp4 edit.mp4 --speed 2 --fps 60 --fade-in 1 --fade-out 2 --flip horizontal
+telecine convert game.mp4 voice.mp4 --mix-audio --volume -3dB --channels 1   # game and mic in one track
+telecine convert clip.mp4 music.mp4 --replace-audio song.mp3 --audio-offset 5   # or --add-audio
+telecine convert clip.mp4 silent.mp4 --copy --no-audio   # --no-video keeps the sound alone
 telecine convert clip.mp4 rtmp://live.example.com/app/key   # streams it in real time
 telecine join part1.mp4 part2.mkv -o whole.mp4   # --encode --width 1280 for files that differ
 telecine split long.mp4 --every 10:00       # long-001.mp4, ...; or --at 5:00,12:30, --size 500
