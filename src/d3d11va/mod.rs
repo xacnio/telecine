@@ -336,10 +336,9 @@ impl Accel for Dxva {
 /// 4:2:0, progressive), HEVC (Main and Main 10), VP9 (profile 0) and AV1
 /// (Main, 8 and 10-bit 4:2:0) on any GPU whose driver decodes them. What
 /// the GPU doesn't decode, or turns down on its first pictures, goes to the
-/// CPU, as [`cpu`](Self::cpu) says: this crate's own decoders for H.264 and
-/// VP8; for HEVC, VP9 (profiles 0 and 2) and AV1, libde265, libvpx or
-/// libdav1d where they are found, else the system's own decoders in
-/// software. VP8 always decodes on the CPU. CPU pictures go to the GPU as
+/// CPU, as [`cpu`](Self::cpu) says: this crate's own decoders for H.264,
+/// VP8 and VP9; for HEVC and AV1, libde265 or libdav1d where they are
+/// found, else the system's own decoders in software. VP8 always decodes on the CPU. CPU pictures go to the GPU as
 /// NV12 or P010 textures.
 ///
 /// Feed it access units, VP8 and VP9 frames as WebM holds them or AV1
@@ -563,13 +562,13 @@ impl VideoDecoder {
     }
 
     /// A decoder for `codec` on the CPU: this crate's own for H.264 (up to
-    /// High, 8-bit 4:2:0, progressive), VP8 and MPEG-1/MPEG-2 (4:2:0 and
-    /// 4:2:2, shown as 4:2:0); for HEVC (Main and Main 10), VP9 (profiles 0
-    /// and 2) and AV1 (Main), libde265, libvpx or libdav1d where the
-    /// program's folder or `PATH` has them (`libde265.dll`, `vpx.dll`,
-    /// `dav1d.dll`, or their MinGW names), else the decoders of Windows and
-    /// the Store's video extensions, in software. Its pictures are copied to
-    /// NV12 or P010 textures on `device`.
+    /// High, 8-bit 4:2:0, progressive), VP8, VP9 (profiles 0 to 3, 4:4:4
+    /// and 4:2:2 brought to 4:2:0) and MPEG-1/MPEG-2 (4:2:0 and 4:2:2, shown
+    /// as 4:2:0); for HEVC (Main and Main 10) and AV1 (Main), libde265 or
+    /// libdav1d where the program's folder or `PATH` has them
+    /// (`libde265.dll`, `dav1d.dll`, or their MinGW names), else the decoders
+    /// of Windows and the Store's video extensions, in software. Its pictures
+    /// are copied to NV12 or P010 textures on `device`.
     pub fn cpu(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
         let cpu = Box::new(Cpu::new(codec)?);
         Ok(Self { inner: Inner::Cpu(cpu), codec, device: device.clone(), record: Vec::new(), trial: None })

@@ -4,16 +4,9 @@
 pub(super) const BLOCK_8X8: u8 = 3;
 
 /// Intra modes, then the inter modes.
-pub(super) const DC_PRED: u8 = 0;
-pub(super) const V_PRED: u8 = 1;
-pub(super) const H_PRED: u8 = 2;
-pub(super) const D45_PRED: u8 = 3;
-pub(super) const D135_PRED: u8 = 4;
-pub(super) const D117_PRED: u8 = 5;
-pub(super) const D153_PRED: u8 = 6;
-pub(super) const D207_PRED: u8 = 7;
-pub(super) const D63_PRED: u8 = 8;
-pub(super) const TM_PRED: u8 = 9;
+pub(super) use crate::vp9::intra::{
+    D117_PRED, D135_PRED, D153_PRED, D207_PRED, D45_PRED, D63_PRED, DC_PRED, H_PRED, TM_PRED, V_PRED,
+};
 pub(super) const NEARESTMV: u8 = 10;
 pub(super) const NEARMV: u8 = 11;
 pub(super) const ZEROMV: u8 = 12;

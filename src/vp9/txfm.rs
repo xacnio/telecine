@@ -43,7 +43,7 @@ const SINPI_3_9: i64 = 13377;
 const SINPI_4_9: i64 = 15212;
 
 /// Transform types: DCT or ADST on the columns (bit 0) and rows (bit 1).
-pub(super) const DCT_DCT: u8 = 0;
+pub(crate) const DCT_DCT: u8 = 0;
 
 type Tx1d = fn(&[i64], &mut [i64]);
 
@@ -55,7 +55,7 @@ fn rs14(x: i64) -> i64 {
 /// Forward transform of an `n`x`n` residual, `n` = 4 << `tx`, rows first in
 /// both. Coefficients come out eight times the orthonormal transform's
 /// (four times for 32x32), as the quantizer expects.
-pub(super) fn forward(tx: usize, ty: u8, residual: &[i32], out: &mut [i32]) {
+pub(crate) fn forward(tx: usize, ty: u8, residual: &[i32], out: &mut [i32]) {
     let n = 4 << tx;
     let (col, row): (Tx1d, Tx1d) = match tx {
         0 => (if ty & 1 != 0 { fadst4 } else { fdct4 }, if ty & 2 != 0 { fadst4 } else { fdct4 }),
@@ -96,7 +96,7 @@ pub(super) fn forward(tx: usize, ty: u8, residual: &[i32], out: &mut [i32]) {
 
 /// Adds the inverse transform of dequantized coefficients (rows first) to
 /// the `n`x`n` block at `dst`. `eob` is how far in scan order they reach.
-pub(super) fn inverse_add(tx: usize, ty: u8, coef: &[i32], eob: usize, dst: &mut [u8], stride: usize) {
+pub(crate) fn inverse_add(tx: usize, ty: u8, coef: &[i32], eob: usize, dst: &mut [u8], stride: usize) {
     let n = 4 << tx;
     let shift = [4, 5, 6, 6][tx];
     if eob == 1 && ty == DCT_DCT {
@@ -136,6 +136,40 @@ pub(super) fn inverse_add(tx: usize, ty: u8, coef: &[i32], eob: usize, dst: &mut
         for j in 0..n {
             let p = &mut dst[j * stride + i];
             *p = (*p as i64 + ((b[j] + (1 << (shift - 1))) >> shift)).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// The residual of dequantized coefficients (rows first) into `out`, `n`
+/// by `n`. `dc_only` when no other coefficient is set.
+pub(crate) fn inverse<const N: usize>(ty: u8, coef: &[i32], dc_only: bool, out: &mut [[i32; N]; N]) {
+    let tx = N.trailing_zeros() as usize - 2;
+    let shift = [4, 5, 6, 6][tx];
+    let round = |v: i64| ((v + (1 << (shift - 1))) >> shift) as i32;
+    if dc_only && ty == DCT_DCT {
+        *out = [[round(rs14(rs14(coef[0] as i64 * COSPI_16_64) * COSPI_16_64)); N]; N];
+        return;
+    }
+    let (col, row): (Tx1d, Tx1d) = match tx {
+        0 => (if ty & 1 != 0 { iadst4 } else { idct4 }, if ty & 2 != 0 { iadst4 } else { idct4 }),
+        1 => (if ty & 1 != 0 { iadst8 } else { idct8 }, if ty & 2 != 0 { iadst8 } else { idct8 }),
+        2 => (if ty & 1 != 0 { iadst16 } else { idct16 }, if ty & 2 != 0 { iadst16 } else { idct16 }),
+        _ => (idct32, idct32),
+    };
+    let mut mid = [[0i64; N]; N];
+    for (src, mid) in coef.as_chunks::<N>().0.iter().zip(&mut mid) {
+        if src.iter().all(|&c| c == 0) {
+            continue;
+        }
+        let a: [i64; N] = std::array::from_fn(|j| src[j] as i64);
+        row(&a, mid);
+    }
+    let mut b = [0i64; N];
+    for i in 0..N {
+        let a: [i64; N] = std::array::from_fn(|j| mid[j][i]);
+        col(&a, &mut b);
+        for j in 0..N {
+            out[j][i] = round(b[j]);
         }
     }
 }

@@ -74,7 +74,7 @@ impl ModeCosts {
         for max in 1..4 {
             for ctx in 0..2 {
                 for t in 0..=max {
-                    c.tx[max][ctx][t] = tree(write::TX_TREES[max - 1], t as u8, probs::tx(max, ctx));
+                    c.tx[max][ctx][t] = tree(TX_TREES[max - 1], t as u8, probs::tx(max, ctx));
                 }
             }
         }
@@ -83,32 +83,32 @@ impl ModeCosts {
         }
         for ctx in 0..7 {
             for m in 0..4 {
-                c.inter_mode[ctx][m] = tree(&write::INTER_MODE_TREE, m as u8, probs::INTER_MODE + ctx * 3);
+                c.inter_mode[ctx][m] = tree(&INTER_MODE_TREE, m as u8, probs::INTER_MODE + ctx * 3);
             }
         }
         for m in 0..10u8 {
             for g in 0..4 {
-                c.y_mode[g][m as usize] = tree(&write::INTRA_MODE_TREE, m, probs::Y_MODE + g * 9);
+                c.y_mode[g][m as usize] = tree(&INTRA_MODE_TREE, m, probs::Y_MODE + g * 9);
             }
             for y in 0..10 {
-                c.uv_mode[y][m as usize] = tree(&write::INTRA_MODE_TREE, m, probs::UV_MODE + y * 9);
-                c.kf_uv[y][m as usize] = write::tree_cost(&write::INTRA_MODE_TREE, m, &KF_UV_MODE_PROBS[y]);
+                c.uv_mode[y][m as usize] = tree(&INTRA_MODE_TREE, m, probs::UV_MODE + y * 9);
+                c.kf_uv[y][m as usize] = write::tree_cost(&INTRA_MODE_TREE, m, &KF_UV_MODE_PROBS[y]);
                 for l in 0..10 {
-                    c.kf_y[y][l][m as usize] = write::tree_cost(&write::INTRA_MODE_TREE, m, &KF_Y_MODE_PROBS[y][l]);
+                    c.kf_y[y][l][m as usize] = write::tree_cost(&INTRA_MODE_TREE, m, &KF_Y_MODE_PROBS[y][l]);
                 }
             }
         }
         for ctx in 0..16 {
             for v in 0..4u8 {
                 c.partition[ctx][v as usize] = if key {
-                    write::tree_cost(&write::PARTITION_TREE, v, &KF_PARTITION_PROBS[ctx])
+                    write::tree_cost(&PARTITION_TREE, v, &KF_PARTITION_PROBS[ctx])
                 } else {
-                    tree(&write::PARTITION_TREE, v, probs::PARTITION + ctx * 3)
+                    tree(&PARTITION_TREE, v, probs::PARTITION + ctx * 3)
                 };
             }
         }
         for j in 0..4u8 {
-            c.mv_joint[j as usize] = tree(&write::MV_JOINT_TREE, j, probs::MV_JOINT);
+            c.mv_joint[j as usize] = tree(&MV_JOINT_TREE, j, probs::MV_JOINT);
         }
         for comp in 0..2 {
             for v in (-MV_MAX..=MV_MAX).filter(|v| v & 1 == 0 && *v != 0) {

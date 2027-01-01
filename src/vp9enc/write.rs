@@ -8,14 +8,6 @@ use super::probs::{self, Probs};
 use super::tables::*;
 use super::tokens;
 
-pub(super) const PARTITION_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
-pub(super) const INTRA_MODE_TREE: [i8; 18] = [0, 2, -9, 4, -1, 6, 8, 12, -2, 10, -4, -5, -3, 14, -8, 16, -6, -7];
-pub(super) const TX_TREES: [&[i8]; 3] = [&[0, -1], &[0, 2, -1, -2], &[0, 2, -1, 4, -2, -3]];
-pub(super) const INTER_MODE_TREE: [i8; 6] = [-2, 2, 0, 4, -1, -3];
-pub(super) const MV_JOINT_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
-pub(super) const MV_CLASS_TREE: [i8; 20] = [0, 2, -1, 4, 6, 8, -2, -3, 10, 12, -4, -5, -6, 14, 16, 18, -7, -8, -9, -10];
-pub(super) const MV_FR_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
-
 /// Calls `f(node, bit)` along the path of `value` in `tree`.
 pub(super) fn tree_path(tree: &[i8], value: u8, mut f: impl FnMut(usize, bool)) {
     fn find(tree: &[i8], n: usize, value: u8, path: &mut [(u8, bool); 16], depth: usize) -> Option<usize> {

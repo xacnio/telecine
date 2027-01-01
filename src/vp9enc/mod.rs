@@ -19,13 +19,12 @@ mod header;
 mod lf;
 mod mvref;
 mod predict;
-mod probs;
 mod rc;
 mod search;
-mod tables;
 mod tokens;
-mod txfm;
 mod write;
+
+use crate::vp9::{probs, tables, txfm};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -1,4 +1,4 @@
-//! HEVC, VP9 and AV1 on the CPU with the decoders Windows has, Media
+//! HEVC and AV1 on the CPU with the decoders Windows has, Media
 //! Foundation transforms: those built in and those the Store's video
 //! extensions add. Given no D3D device, they decode in software into memory.
 
@@ -13,7 +13,7 @@ use super::nal::{NalDecoder, Units};
 use super::{Backend, DecodedFrame};
 use crate::bitstream::Signal;
 use crate::error::{Context, Error, Result};
-use crate::{av1, hevc, vp9, VideoCodec};
+use crate::{av1, hevc, VideoCodec};
 
 /// A software decoder of the system's for `codec`.
 pub(super) fn new(codec: VideoCodec) -> Result<Box<dyn Backend>> {
@@ -27,7 +27,6 @@ pub(super) fn new(codec: VideoCodec) -> Result<Box<dyn Backend>> {
 fn subtype(codec: VideoCodec) -> Result<(GUID, &'static str)> {
     match codec {
         VideoCodec::Hevc => Ok((MFVideoFormat_HEVC, "the HEVC Video Extensions")),
-        VideoCodec::Vp9 => Ok((MFVideoFormat_VP90, "the VP9 Video Extensions")),
         VideoCodec::Av1 => Ok((MFVideoFormat_AV1, "the AV1 Video Extension")),
         _ => Err(Error::Unsupported(format!("no software decoder of the system's is used for {codec:?}"))),
     }
@@ -99,7 +98,6 @@ impl Mft {
         crate::mf::com_any();
         let missing = match codec {
             VideoCodec::Hevc => "Windows has no HEVC decoder",
-            VideoCodec::Vp9 => "Windows has no VP9 decoder",
             _ => "Windows has no AV1 decoder",
         };
         if decoders(subtype).is_empty() {
@@ -352,14 +350,6 @@ impl Mft {
         }
     }
 
-    /// A VP9 keyframe's format.
-    fn vp9_key(data: &[u8]) -> Option<Format> {
-        let header = vp9::frames(data).into_iter().find_map(|frame| vp9::Parser::default().parse(frame).filter(|h| h.key))?;
-        let matrix = super::vpx::matrix(header.color_space as i32);
-        let signal = Signal { full_range: header.full_range, matrix, ..Signal::default() };
-        Some(Format { width: header.width, height: header.height, depth: header.bit_depth.max(8), signal })
-    }
-
     /// Notes AV1 sequence headers; with a keyframe, its format.
     fn av1_key(&mut self, data: &[u8]) -> Option<Format> {
         let mut key = false;
@@ -398,10 +388,7 @@ impl Backend for Mft {
     }
 
     fn decode(&mut self, data: &[u8], time: i64) -> Result<()> {
-        let key = match self.codec {
-            VideoCodec::Vp9 => Self::vp9_key(data),
-            _ => self.av1_key(data),
-        };
+        let key = self.av1_key(data);
         let Some(format) = key.or(if self.waiting { None } else { self.format }) else { return Ok(()) };
         self.waiting = false;
         self.open(format)?;
@@ -506,13 +493,13 @@ impl Drop for Mft {
 mod tests {
     use super::*;
 
-    /// Lists the software decoders the system has for HEVC, VP9 and AV1.
+    /// Lists the software decoders the system has for HEVC and AV1.
     #[test]
     #[ignore = "lists what this machine has"]
     fn lists_decoders() {
         crate::mf::startup().unwrap();
         crate::mf::com_any();
-        for codec in [VideoCodec::Hevc, VideoCodec::Vp9, VideoCodec::Av1] {
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
             let (subtype, _) = subtype(codec).unwrap();
             for activate in decoders(subtype) {
                 // SAFETY: A string the activation object allocates, freed after.

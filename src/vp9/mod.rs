@@ -1,5 +1,11 @@
 //! VP9 frame headers: the uncompressed header a GPU decoder takes as
-//! picture parameters, and superframes split into their frames.
+//! picture parameters, and superframes split into their frames. The
+//! submodules hold what the encoder and the decoder share.
+
+pub(crate) mod intra;
+pub(crate) mod probs;
+pub(crate) mod tables;
+pub(crate) mod txfm;
 
 use crate::bitstream::Bits;
 
@@ -54,7 +60,10 @@ pub(crate) struct Header {
     pub interp_filter: u8,
     pub refresh_context: bool,
     pub parallel: bool,
+    /// The frame context to load, 0 after a reset.
     pub context: u8,
+    /// The frame context as coded, which a reset may save defaults into.
+    pub coded_context: u8,
     pub filter_level: u8,
     pub sharpness: u8,
     pub delta_enabled: bool,
@@ -102,6 +111,47 @@ impl Default for Parser {
             full_range: false,
             ref_sizes: [(0, 0); 8],
         }
+    }
+}
+
+/// A sample: 8 bits in a byte, more in two.
+pub(crate) trait Pixel: Copy + Default + PartialEq + Send + Sync + std::fmt::Debug + 'static {
+    fn get(self) -> i32;
+    /// From a value already in range.
+    fn new(v: i32) -> Self;
+}
+
+impl Pixel for u8 {
+    #[inline(always)]
+    fn get(self) -> i32 {
+        self as i32
+    }
+    #[inline(always)]
+    fn new(v: i32) -> Self {
+        v as u8
+    }
+}
+
+impl Pixel for u16 {
+    #[inline(always)]
+    fn get(self) -> i32 {
+        self as i32
+    }
+    #[inline(always)]
+    fn new(v: i32) -> Self {
+        v as u16
+    }
+}
+
+/// H.273 matrix numbers for VP9 colour spaces.
+pub(crate) fn matrix(color_space: u8) -> u8 {
+    match color_space {
+        1 | 3 => 6,
+        2 => 1,
+        4 => 7,
+        5 => 9,
+        7 => 0,
+        _ => 2,
     }
 }
 
@@ -213,6 +263,7 @@ impl Parser {
             h.parallel = b.bit()? == 1;
         }
         h.context = b.bits(2)? as u8;
+        h.coded_context = h.context;
         if h.key || h.intra_only || h.error_resilient {
             // Nothing carries over from earlier frames.
             self.ref_deltas = [1, 0, -1, -1];

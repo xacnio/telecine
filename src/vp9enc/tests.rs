@@ -134,6 +134,23 @@ fn quantizer_trades_size_for_quality() {
     assert!(last.1 > 40.0, "{:.2} dB", last.1);
 }
 
+/// This crate's VP9 decoder gives back the encoder's own reconstruction.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn decodes_to_the_reconstruction() {
+    for (w, h, rate) in [(528, 96, RateControl::Cbr { kbps: 600 }), (200, 120, RateControl::ConstantQp(40))] {
+        let frames = encode(settings(w, h, rate, 2), 9);
+        let mut decoder = crate::vp9dec::Vp9Decoder::new();
+        for (i, (frame, recon)) in frames.iter().enumerate() {
+            decoder.decode(&frame.data, i as i64).unwrap();
+            let f = decoder.receive().unwrap();
+            assert_eq!((f.width, f.height, f.stride()), (w, h, w as usize));
+            assert!(f.luma() == &recon[..(w * h) as usize], "frame {i}");
+            assert!(f.chroma() == &recon[(w * h) as usize..], "frame {i}");
+        }
+    }
+}
+
 /// Decodes a clip on the GPU and compares every frame with the encoder's
 /// own reconstruction.
 #[cfg(windows)]

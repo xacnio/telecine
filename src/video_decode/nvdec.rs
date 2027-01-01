@@ -685,7 +685,7 @@ impl Frames {
         } else {
             vp9::frames(data).into_iter().find_map(|frame| {
                 let header = vp9::Parser::default().parse(frame)?;
-                let matrix = super::vpx::matrix(header.color_space as c_int);
+                let matrix = crate::vp9::matrix(header.color_space);
                 header.key.then_some(Signal { full_range: header.full_range, matrix, ..Signal::default() })
             })
         };

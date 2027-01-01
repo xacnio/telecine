@@ -126,7 +126,7 @@ WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 
 
-== libvpx: transforms, probability updates and rate and filter formulas in src/vp9enc ==
+== libvpx: transforms in src/vp9, probability updates and rate and filter formulas in src/vp9enc, loop filter and adaptation formulas in src/vp9dec ==
 
 Copyright (c) 2010, The WebM Project authors. All rights reserved.
 

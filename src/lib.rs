@@ -70,6 +70,9 @@ mod vp9enc;
 mod mpeg2;
 mod mpeg2dec;
 mod deinterlace;
+// VP9 decoding on the CPU.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod vp9dec;
 #[cfg(feature = "hls")]
 mod hls;
 #[cfg(feature = "hls")]
