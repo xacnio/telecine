@@ -513,6 +513,28 @@ pub(crate) mod tests {
         assert_eq!(bgra, expected);
     }
 
+    /// MPEG-2 samples that split pictures give the frames whole ones do.
+    #[test]
+    fn cpu_gathers_mpeg2_pictures() {
+        let frames = |piece: usize| {
+            let (mut backend, _) = Backend::first(Backend::order(Decoder::D3d11va), None, VideoCodec::Mpeg2, (0, 0)).unwrap();
+            assert!(matches!(backend, Backend::Cpu(_)));
+            let mut out = Vec::new();
+            let clip = crate::mpeg2dec::tests::CLIP;
+            for (i, data) in clip.chunks(piece).chain([&[][..]]).enumerate() {
+                backend.send(data, i as i64 * 400_000, data.is_empty()).unwrap();
+                while let Some(f) = backend.receive() {
+                    out.push((f.width, f.height, f.data.to_vec()));
+                }
+            }
+            out
+        };
+        let whole = frames(usize::MAX);
+        assert_eq!(whole.len(), 16);
+        assert!(whole.iter().all(|f| (f.0, f.1) == (64, 48)));
+        assert!(frames(100) == whole);
+    }
+
     /// NV12 frames of `path` from Media Foundation, without row padding.
     fn mf_frames(path: &Path, wanted: &[usize]) -> Vec<(i64, Vec<u8>)> {
         let reader = Reader::open(path).unwrap();
