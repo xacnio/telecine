@@ -1815,6 +1815,31 @@ pub(crate) mod tests {
         assert_eq!(decoder.decoder(), Decoder::D3d11va);
     }
 
+    /// MPEG-2 on a GPU that decodes it: alone when asked to, its 4:2:2
+    /// sequence an error then and handed to the CPU by `Auto`. VP8 goes to
+    /// the GPU under `Auto` only where it decodes it alone.
+    #[test]
+    #[ignore = "needs a GPU that decodes MPEG-2"]
+    fn mpeg2_and_vp8_as_asked() {
+        let device = video_device().unwrap();
+        let clip = crate::mpeg2dec::tests::CLIP;
+        let second = (4..clip.len() - 4).find(|&i| clip[i..i + 4] == [0, 0, 1, crate::mpeg2::SEQUENCE]).unwrap();
+        let (first, second) = (vec![clip[..second].to_vec()], vec![clip[second..].to_vec()]);
+        let mut decoder = VideoDecoder::with_decoder(&device, VideoCodec::Mpeg2, Decoder::D3d11va).unwrap();
+        let got = frames(&mut decoder, &first, |f| (f.texture.is_some(), f.interlaced));
+        assert_eq!((decoder.decoder(), got), (Decoder::D3d11va, vec![(true, false); 8]));
+        let mut decoder = VideoDecoder::with_decoder(&device, VideoCodec::Mpeg2, Decoder::D3d11va).unwrap();
+        assert!(matches!(decoder.decode(&second[0], 0), Err(Error::Unsupported(_))));
+        let mut decoder = VideoDecoder::new(&device, VideoCodec::Mpeg2).unwrap();
+        assert_eq!(decoder.decoder(), Decoder::D3d11va);
+        let got = frames(&mut decoder, &second, |f| f.luma().is_some());
+        assert_eq!((decoder.decoder(), got), (Decoder::Cpu, vec![true; 8]));
+
+        let alone = VideoDecoder::with_decoder(&device, VideoCodec::Vp8, Decoder::D3d11va);
+        let auto = VideoDecoder::new(&device, VideoCodec::Vp8).unwrap();
+        assert_eq!(auto.decoder() == Decoder::D3d11va, alone.is_ok());
+    }
+
     fn drain(decoder: &mut VideoDecoder, out: &mut Vec<(i64, u32, u32)>) {
         while let Some(frame) = decoder.receive() {
             out.push((frame.time, frame.width, frame.height));
