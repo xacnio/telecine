@@ -1,6 +1,8 @@
-//! The parts of libva's `va.h`, `va_enc_h264.h`, `va_dec_hevc.h` and
-//! `va_dec_vp9.h` the H.264 encoder and the decoders use. Bit fields are
-//! packed by hand, first field in the lowest bits.
+//! The parts of libva's `va.h`, `va_enc_h264.h`, `va_enc_hevc.h`,
+//! `va_enc_av1.h`, `va_dec_hevc.h` and `va_dec_vp9.h` the encoders and the
+//! decoders use. Bit fields are packed by hand, first field in the lowest
+//! bits. The encoders' structures are the same from libva 2.14 (AV1's
+//! first) to 2.22.
 
 #![allow(non_snake_case, dead_code)]
 
@@ -19,6 +21,7 @@ pub const VA_STATUS_SUCCESS: VAStatus = 0;
 pub const VA_INVALID_ID: u32 = 0xffff_ffff;
 pub const VA_PADDING_LOW: usize = 4;
 pub const VA_PADDING_MEDIUM: usize = 8;
+pub const VA_PADDING_HIGH: usize = 16;
 
 pub const VA_PROFILE_H264_MAIN: c_int = 6;
 pub const VA_PROFILE_H264_HIGH: c_int = 7;
@@ -27,6 +30,7 @@ pub const VA_PROFILE_HEVC_MAIN: c_int = 17;
 pub const VA_PROFILE_HEVC_MAIN10: c_int = 18;
 pub const VA_PROFILE_VP9_PROFILE0: c_int = 19;
 pub const VA_PROFILE_VP9_PROFILE2: c_int = 21;
+pub const VA_PROFILE_AV1_PROFILE0: c_int = 32;
 pub const VA_ENTRYPOINT_VLD: c_int = 1;
 pub const VA_ENTRYPOINT_ENC_SLICE: c_int = 6;
 pub const VA_ENTRYPOINT_ENC_SLICE_LP: c_int = 8;
@@ -34,6 +38,11 @@ pub const VA_ENTRYPOINT_ENC_SLICE_LP: c_int = 8;
 pub const VA_CONFIG_ATTRIB_RT_FORMAT: c_int = 0;
 pub const VA_CONFIG_ATTRIB_RATE_CONTROL: c_int = 5;
 pub const VA_CONFIG_ATTRIB_ENC_PACKED_HEADERS: c_int = 10;
+pub const VA_CONFIG_ATTRIB_ENC_HEVC_FEATURES: c_int = 50;
+pub const VA_CONFIG_ATTRIB_ENC_HEVC_BLOCK_SIZES: c_int = 51;
+pub const VA_CONFIG_ATTRIB_ENC_AV1: c_int = 52;
+pub const VA_CONFIG_ATTRIB_ENC_AV1_EXT1: c_int = 53;
+pub const VA_CONFIG_ATTRIB_ENC_AV1_EXT2: c_int = 54;
 pub const VA_ATTRIB_NOT_SUPPORTED: u32 = 0x8000_0000;
 pub const VA_RT_FORMAT_YUV420: u32 = 1;
 pub const VA_RT_FORMAT_YUV420_10: u32 = 0x100;
@@ -42,6 +51,8 @@ pub const VA_RC_VBR: u32 = 4;
 pub const VA_RC_CQP: u32 = 0x10;
 pub const VA_ENC_PACKED_HEADER_SEQUENCE: u32 = 1;
 pub const VA_ENC_PACKED_HEADER_PICTURE: u32 = 2;
+pub const VA_ENC_PACKED_HEADER_SLICE: u32 = 4;
+pub const VA_FEATURE_REQUIRED: u32 = 2;
 pub const VA_PROGRESSIVE: c_int = 1;
 pub const VA_FOURCC_NV12: u32 = 0x3231_564E;
 pub const VA_FOURCC_P010: u32 = 0x3031_3050;
@@ -64,6 +75,7 @@ pub const VA_ENC_MISC_RATE_CONTROL: u32 = 1;
 pub const VA_ENC_MISC_HRD: u32 = 5;
 pub const VA_ENC_PACKED_HEADER_TYPE_SEQUENCE: u32 = 1;
 pub const VA_ENC_PACKED_HEADER_TYPE_PICTURE: u32 = 2;
+pub const VA_ENC_PACKED_HEADER_TYPE_SLICE: u32 = 3;
 
 pub const VA_PICTURE_H264_INVALID: u32 = 1;
 pub const VA_PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 8;
@@ -523,6 +535,252 @@ pub struct VASliceParameterBufferVP9 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAEncSequenceParameterBufferHEVC {
+    pub general_profile_idc: u8,
+    pub general_level_idc: u8,
+    pub general_tier_flag: u8,
+    pub intra_period: u32,
+    pub intra_idr_period: u32,
+    pub ip_period: u32,
+    pub bits_per_second: u32,
+    pub pic_width_in_luma_samples: u16,
+    pub pic_height_in_luma_samples: u16,
+    /// chroma_format_idc:2, separate_colour_plane_flag:1, bit_depth_luma_minus8:3,
+    /// bit_depth_chroma_minus8:3, scaling_list_enabled_flag:1,
+    /// strong_intra_smoothing_enabled_flag:1, amp_enabled_flag:1,
+    /// sample_adaptive_offset_enabled_flag:1, pcm_enabled_flag:1,
+    /// pcm_loop_filter_disabled_flag:1, sps_temporal_mvp_enabled_flag:1,
+    /// low_delay_seq:1, hierachical_flag:1.
+    pub seq_fields: u32,
+    pub log2_min_luma_coding_block_size_minus3: u8,
+    pub log2_diff_max_min_luma_coding_block_size: u8,
+    pub log2_min_transform_block_size_minus2: u8,
+    pub log2_diff_max_min_transform_block_size: u8,
+    pub max_transform_hierarchy_depth_inter: u8,
+    pub max_transform_hierarchy_depth_intra: u8,
+    pub pcm_sample_bit_depth_luma_minus1: u32,
+    pub pcm_sample_bit_depth_chroma_minus1: u32,
+    pub log2_min_pcm_luma_coding_block_size_minus3: u32,
+    pub log2_max_pcm_luma_coding_block_size_minus3: u32,
+    pub vui_parameters_present_flag: u8,
+    /// aspect_ratio_info_present_flag:1, neutral_chroma_indication_flag:1,
+    /// field_seq_flag:1, vui_timing_info_present_flag:1,
+    /// bitstream_restriction_flag:1, tiles_fixed_structure_flag:1,
+    /// motion_vectors_over_pic_boundaries_flag:1, restricted_ref_pic_lists_flag:1,
+    /// log2_max_mv_length_horizontal:5, log2_max_mv_length_vertical:5.
+    pub vui_fields: u32,
+    pub aspect_ratio_idc: u8,
+    pub sar_width: u32,
+    pub sar_height: u32,
+    pub vui_num_units_in_tick: u32,
+    pub vui_time_scale: u32,
+    pub min_spatial_segmentation_idc: u16,
+    pub max_bytes_per_pic_denom: u8,
+    pub max_bits_per_min_cu_denom: u8,
+    pub scc_fields: u32,
+    pub va_reserved: [u32; VA_PADDING_MEDIUM - 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAEncPictureParameterBufferHEVC {
+    pub decoded_curr_pic: VAPictureHEVC,
+    pub reference_frames: [VAPictureHEVC; 15],
+    pub coded_buf: VABufferID,
+    pub collocated_ref_pic_index: u8,
+    pub last_picture: u8,
+    pub pic_init_qp: u8,
+    pub diff_cu_qp_delta_depth: u8,
+    pub pps_cb_qp_offset: i8,
+    pub pps_cr_qp_offset: i8,
+    pub num_tile_columns_minus1: u8,
+    pub num_tile_rows_minus1: u8,
+    pub column_width_minus1: [u8; 19],
+    pub row_height_minus1: [u8; 21],
+    pub log2_parallel_merge_level_minus2: u8,
+    pub ctu_max_bitsize_allowed: u8,
+    pub num_ref_idx_l0_default_active_minus1: u8,
+    pub num_ref_idx_l1_default_active_minus1: u8,
+    pub slice_pic_parameter_set_id: u8,
+    pub nal_unit_type: u8,
+    /// idr_pic_flag:1, coding_type:3, reference_pic_flag:1,
+    /// dependent_slice_segments_enabled_flag:1, sign_data_hiding_enabled_flag:1,
+    /// constrained_intra_pred_flag:1, transform_skip_enabled_flag:1,
+    /// cu_qp_delta_enabled_flag:1, weighted_pred_flag:1, weighted_bipred_flag:1,
+    /// transquant_bypass_enabled_flag:1, tiles_enabled_flag:1,
+    /// entropy_coding_sync_enabled_flag:1, loop_filter_across_tiles_enabled_flag:1,
+    /// pps_loop_filter_across_slices_enabled_flag:1, scaling_list_data_present_flag:1, ...
+    pub pic_fields: u32,
+    pub hierarchical_level_plus1: u8,
+    pub va_byte_reserved: u8,
+    pub scc_fields: u16,
+    pub va_reserved: [u32; VA_PADDING_HIGH - 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAEncSliceParameterBufferHEVC {
+    pub slice_segment_address: u32,
+    pub num_ctu_in_slice: u32,
+    pub slice_type: u8,
+    pub slice_pic_parameter_set_id: u8,
+    pub num_ref_idx_l0_active_minus1: u8,
+    pub num_ref_idx_l1_active_minus1: u8,
+    pub ref_pic_list0: [VAPictureHEVC; 15],
+    pub ref_pic_list1: [VAPictureHEVC; 15],
+    pub luma_log2_weight_denom: u8,
+    pub delta_chroma_log2_weight_denom: i8,
+    pub delta_luma_weight_l0: [i8; 15],
+    pub luma_offset_l0: [i8; 15],
+    pub delta_chroma_weight_l0: [[i8; 2]; 15],
+    pub chroma_offset_l0: [[i8; 2]; 15],
+    pub delta_luma_weight_l1: [i8; 15],
+    pub luma_offset_l1: [i8; 15],
+    pub delta_chroma_weight_l1: [[i8; 2]; 15],
+    pub chroma_offset_l1: [[i8; 2]; 15],
+    pub max_num_merge_cand: u8,
+    pub slice_qp_delta: i8,
+    pub slice_cb_qp_offset: i8,
+    pub slice_cr_qp_offset: i8,
+    pub slice_beta_offset_div2: i8,
+    pub slice_tc_offset_div2: i8,
+    /// last_slice_of_pic_flag:1, dependent_slice_segment_flag:1, colour_plane_id:2,
+    /// slice_temporal_mvp_enabled_flag:1, slice_sao_luma_flag:1,
+    /// slice_sao_chroma_flag:1, num_ref_idx_active_override_flag:1,
+    /// mvd_l1_zero_flag:1, cabac_init_flag:1, slice_deblocking_filter_disabled_flag:2,
+    /// slice_loop_filter_across_slices_enabled_flag:1, collocated_from_l0_flag:1.
+    pub slice_fields: u32,
+    pub pred_weight_table_bit_offset: u32,
+    pub pred_weight_table_bit_length: u32,
+    pub va_reserved: [u32; VA_PADDING_MEDIUM - 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAEncSequenceParameterBufferAV1 {
+    pub seq_profile: u8,
+    pub seq_level_idx: u8,
+    pub seq_tier: u8,
+    pub hierarchical_flag: u8,
+    pub intra_period: u32,
+    pub ip_period: u32,
+    pub bits_per_second: u32,
+    /// still_picture:1, use_128x128_superblock:1, enable_filter_intra:1,
+    /// enable_intra_edge_filter:1, enable_interintra_compound:1,
+    /// enable_masked_compound:1, enable_warped_motion:1, enable_dual_filter:1,
+    /// enable_order_hint:1, enable_jnt_comp:1, enable_ref_frame_mvs:1,
+    /// enable_superres:1, enable_cdef:1, enable_restoration:1,
+    /// bit_depth_minus8:3, subsampling_x:1, subsampling_y:1, mono_chrome:1.
+    pub seq_fields: u32,
+    pub order_hint_bits_minus_1: u8,
+    pub va_reserved: [u32; VA_PADDING_HIGH],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAEncSegParamAV1 {
+    pub seg_flags: u8,
+    pub segment_number: u8,
+    pub feature_data: [[i16; 8]; 8],
+    pub feature_mask: [u8; 8],
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAEncWarpedMotionParamsAV1 {
+    pub wmtype: c_int,
+    pub wmmat: [i32; 8],
+    pub invalid: u8,
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAEncPictureParameterBufferAV1 {
+    pub frame_width_minus_1: u16,
+    pub frame_height_minus_1: u16,
+    pub reconstructed_frame: VASurfaceID,
+    pub coded_buf: VABufferID,
+    pub reference_frames: [VASurfaceID; 8],
+    pub ref_frame_idx: [u8; 7],
+    pub hierarchical_level_plus1: u8,
+    pub primary_ref_frame: u8,
+    pub order_hint: u8,
+    pub refresh_frame_flags: u8,
+    pub reserved8bits1: u8,
+    /// search_idx0:3 to search_idx6:3, each 1 + an index into `ref_frame_idx`.
+    pub ref_frame_ctrl_l0: u32,
+    pub ref_frame_ctrl_l1: u32,
+    /// frame_type:2, error_resilient_mode:1, disable_cdf_update:1, use_superres:1,
+    /// allow_high_precision_mv:1, use_ref_frame_mvs:1, disable_frame_end_update_cdf:1,
+    /// reduced_tx_set:1, enable_frame_obu:1, long_term_reference:1,
+    /// disable_frame_recon:1, allow_intrabc:1, palette_mode_enable:1,
+    /// allow_screen_content_tools:1, force_integer_mv:1.
+    pub picture_flags: u32,
+    pub seg_id_block_size: u8,
+    pub num_tile_groups_minus1: u8,
+    pub temporal_id: u8,
+    pub filter_level: [u8; 2],
+    pub filter_level_u: u8,
+    pub filter_level_v: u8,
+    /// sharpness_level:3, mode_ref_delta_enabled:1, mode_ref_delta_update:1.
+    pub loop_filter_flags: u8,
+    pub superres_scale_denominator: u8,
+    pub interpolation_filter: u8,
+    pub ref_deltas: [i8; 8],
+    pub mode_deltas: [i8; 2],
+    pub base_qindex: u8,
+    pub y_dc_delta_q: i8,
+    pub u_dc_delta_q: i8,
+    pub u_ac_delta_q: i8,
+    pub v_dc_delta_q: i8,
+    pub v_ac_delta_q: i8,
+    pub min_base_qindex: u8,
+    pub max_base_qindex: u8,
+    pub qmatrix_flags: u16,
+    pub reserved16bits1: u16,
+    /// delta_q_present:1, delta_q_res:2, delta_lf_present:1, delta_lf_res:2,
+    /// delta_lf_multi:1, tx_mode:2, reference_mode:2, skip_mode_present:1.
+    pub mode_control_flags: u32,
+    pub segments: VAEncSegParamAV1,
+    pub tile_cols: u8,
+    pub tile_rows: u8,
+    pub reserved16bits2: u16,
+    pub width_in_sbs_minus_1: [u16; 63],
+    pub height_in_sbs_minus_1: [u16; 63],
+    pub context_update_tile_id: u16,
+    pub cdef_damping_minus_3: u8,
+    pub cdef_bits: u8,
+    pub cdef_y_strengths: [u8; 8],
+    pub cdef_uv_strengths: [u8; 8],
+    pub loop_restoration_flags: u16,
+    pub wm: [VAEncWarpedMotionParamsAV1; 7],
+    pub bit_offset_qindex: u32,
+    pub bit_offset_segmentation: u32,
+    pub bit_offset_loopfilter_params: u32,
+    pub bit_offset_cdef_params: u32,
+    pub size_in_bits_cdef_params: u32,
+    pub byte_offset_frame_hdr_obu_size: u32,
+    pub size_in_bits_frame_hdr_obu: u32,
+    /// obu_extension_flag:1, obu_has_size_field:1, temporal_id:3, spatial_id:2.
+    pub tile_group_obu_hdr_info: u8,
+    pub number_skip_frames: u8,
+    pub reserved16bits3: u16,
+    pub skip_frames_reduced_size: i32,
+    pub va_reserved: [u32; VA_PADDING_HIGH],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAEncTileGroupBufferAV1 {
+    pub tg_start: u8,
+    pub tg_end: u8,
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct VAEncMiscParameterRateControl {
     pub bits_per_second: u32,
@@ -659,6 +917,62 @@ mod tests {
         assert_eq!(offset_of!(VAEncSliceParameterBufferH264, cabac_init_idc), SLICE_CABAC);
         assert_eq!(size_of::<VAEncMiscParameterRateControl>(), 60);
         assert_eq!(size_of::<VAEncPackedHeaderParameterBuffer>(), 28);
+        assert_eq!(size_of::<VAEncSequenceParameterBufferHEVC>(), 116);
+        assert_eq!(offset_of!(VAEncSequenceParameterBufferHEVC, pic_width_in_luma_samples), 20);
+        assert_eq!(offset_of!(VAEncSequenceParameterBufferHEVC, seq_fields), 24);
+        assert_eq!(offset_of!(VAEncSequenceParameterBufferHEVC, pcm_sample_bit_depth_luma_minus1), 36);
+        assert_eq!(offset_of!(VAEncSequenceParameterBufferHEVC, vui_fields), 56);
+        assert_eq!(offset_of!(VAEncSequenceParameterBufferHEVC, sar_width), 64);
+        assert_eq!(offset_of!(VAEncSequenceParameterBufferHEVC, vui_num_units_in_tick), 72);
+        assert_eq!(offset_of!(VAEncSequenceParameterBufferHEVC, max_bits_per_min_cu_denom), 83);
+        assert_eq!(offset_of!(VAEncSequenceParameterBufferHEVC, scc_fields), 84);
+        assert_eq!(size_of::<VAEncPictureParameterBufferHEVC>(), 576);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferHEVC, coded_buf), 448);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferHEVC, column_width_minus1), 460);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferHEVC, row_height_minus1), 479);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferHEVC, nal_unit_type), 505);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferHEVC, pic_fields), 508);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferHEVC, scc_fields), 514);
+        assert_eq!(size_of::<VAEncSliceParameterBufferHEVC>(), 1076);
+        assert_eq!(offset_of!(VAEncSliceParameterBufferHEVC, ref_pic_list0), 12);
+        assert_eq!(offset_of!(VAEncSliceParameterBufferHEVC, ref_pic_list1), 432);
+        assert_eq!(offset_of!(VAEncSliceParameterBufferHEVC, delta_luma_weight_l0), 854);
+        assert_eq!(offset_of!(VAEncSliceParameterBufferHEVC, chroma_offset_l1), 1004);
+        assert_eq!(offset_of!(VAEncSliceParameterBufferHEVC, max_num_merge_cand), 1034);
+        assert_eq!(offset_of!(VAEncSliceParameterBufferHEVC, slice_fields), 1040);
+        assert_eq!(offset_of!(VAEncSliceParameterBufferHEVC, pred_weight_table_bit_offset), 1044);
+        assert_eq!(size_of::<VAEncSequenceParameterBufferAV1>(), 88);
+        assert_eq!(offset_of!(VAEncSequenceParameterBufferAV1, seq_fields), 16);
+        assert_eq!(offset_of!(VAEncSequenceParameterBufferAV1, order_hint_bits_minus_1), 20);
+        assert_eq!(size_of::<VAEncSegParamAV1>(), 156);
+        assert_eq!(offset_of!(VAEncSegParamAV1, feature_mask), 130);
+        assert_eq!(size_of::<VAEncWarpedMotionParamsAV1>(), 56);
+        assert_eq!(offset_of!(VAEncWarpedMotionParamsAV1, invalid), 36);
+        assert_eq!(size_of::<VAEncPictureParameterBufferAV1>(), 1032);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, reference_frames), 12);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, ref_frame_idx), 44);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, primary_ref_frame), 52);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, refresh_frame_flags), 54);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, ref_frame_ctrl_l0), 56);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, picture_flags), 64);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, filter_level), 71);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, loop_filter_flags), 75);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, ref_deltas), 78);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, base_qindex), 88);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, qmatrix_flags), 96);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, mode_control_flags), 100);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, segments), 104);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, tile_cols), 260);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, height_in_sbs_minus_1), 390);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, context_update_tile_id), 516);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, cdef_y_strengths), 520);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, loop_restoration_flags), 536);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, wm), 540);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, bit_offset_qindex), 932);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, byte_offset_frame_hdr_obu_size), 952);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, tile_group_obu_hdr_info), 960);
+        assert_eq!(offset_of!(VAEncPictureParameterBufferAV1, skip_frames_reduced_size), 964);
+        assert_eq!(size_of::<VAEncTileGroupBufferAV1>(), 20);
         assert_eq!(size_of::<VAPictureParameterBufferH264>(), 672);
         assert_eq!(offset_of!(VAPictureParameterBufferH264, ReferenceFrames), 36);
         assert_eq!(offset_of!(VAPictureParameterBufferH264, num_ref_frames), 618);

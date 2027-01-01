@@ -48,6 +48,10 @@ mod h264;
 // Headers for VA-API, tested everywhere.
 #[cfg(any(target_os = "linux", test))]
 mod h264_write;
+#[cfg(any(target_os = "linux", test))]
+mod hevc_write;
+#[cfg(any(target_os = "linux", test))]
+mod av1_write;
 // libva's structures and the decoder's parameter buffers, checked on
 // every platform.
 #[cfg(all(test, not(target_os = "linux")))]

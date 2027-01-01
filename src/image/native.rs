@@ -127,11 +127,58 @@ pub(super) fn encode(picture: &Picture, format: Format, quality: u8) -> Result<V
     }
 }
 
-/// An AVIF or HEIC file through the CPU's encoders, SVT-AV1 or x265.
-#[cfg(all(not(windows), any(feature = "svt-av1", feature = "x265")))]
+/// An AVIF or HEIC file through the GPU's encoder on Linux (VA-API), else
+/// the CPU's, SVT-AV1 or x265.
+#[cfg(not(windows))]
 fn encode_heif(picture: &Picture, codec: VideoCodec, quality: u8) -> Result<Vec<u8>> {
     use crate::heif::{nv12, quantizer, MAX_SIDE, MIN_SIDE};
-    use crate::soft::Library;
+    let (w, h) = (picture.width, picture.height);
+    if w > MAX_SIDE || h > MAX_SIDE {
+        return Err(Error::Unsupported(format!("AVIF and HEIC pictures are at most {MAX_SIDE} pixels a side here")));
+    }
+    let coded = (w.next_multiple_of(2).max(MIN_SIDE), h.next_multiple_of(2).max(MIN_SIDE));
+    let qp = quantizer(codec, quality);
+    // The GPU until it fails, then the CPU.
+    let gpu_failed = std::cell::RefCell::new(None::<Error>);
+    let item = |alpha: bool, qp: u8| {
+        let planes = nv12(picture, coded, alpha);
+        #[cfg(target_os = "linux")]
+        if gpu_failed.borrow().is_none() {
+            match va(codec, &planes, coded, qp) {
+                Ok(item) => return Ok(item),
+                Err(err) => *gpu_failed.borrow_mut() = Some(err),
+            }
+        }
+        soft(codec, &planes, coded, qp).map_err(|err| match (gpu_failed.borrow().as_ref(), err) {
+            (Some(gpu), Error::Unsupported(cpu)) => {
+                Error::Unsupported(format!("{cpu}, and the GPU's encoder failed ({gpu})"))
+            }
+            (_, err) => err,
+        })
+    };
+    let color = item(false, qp)?;
+    // Alpha a little finer than colour: edges show its errors.
+    let alpha = (!picture.opaque()).then(|| item(true, qp.saturating_sub(qp / 6))).transpose()?;
+    Ok(crate::heif::write(codec, &color, alpha.as_ref(), (w, h)))
+}
+
+/// One NV12 frame through VA-API at a constant quantizer.
+#[cfg(target_os = "linux")]
+fn va(codec: VideoCodec, planes: &[u8], coded: (u32, u32), qp: u8) -> Result<crate::heif::Item> {
+    let rate = (crate::RateControl::ConstantQp(qp), 0);
+    let mut encoder = crate::linux::va::encode::VaVideo::open(codec, coded.0, coded.1, 30, 1, rate, false)?;
+    let (luma, chroma) = planes.split_at(coded.0 as usize * coded.1 as usize);
+    let mut packets = Vec::new();
+    // SAFETY: The planes hold `coded` luma and half as many chroma rows of
+    // `coded.0` bytes each, alive through the call.
+    unsafe { encoder.encode(luma.as_ptr(), coded.0 as usize, chroma.as_ptr(), coded.0 as usize, 0, &mut packets)? };
+    item_of(codec, encoder.name(), packets, coded)
+}
+
+/// One NV12 frame through a CPU encoder at a constant quantizer.
+#[cfg(all(not(windows), any(feature = "svt-av1", feature = "x265")))]
+fn soft(codec: VideoCodec, planes: &[u8], coded: (u32, u32), qp: u8) -> Result<crate::heif::Item> {
+    use crate::soft::{Library, Preset, SoftCodec};
     let library = match codec {
         #[cfg(feature = "svt-av1")]
         VideoCodec::Av1 => Library::Svt,
@@ -139,24 +186,6 @@ fn encode_heif(picture: &Picture, codec: VideoCodec, quality: u8) -> Result<Vec<
         VideoCodec::Hevc => Library::X265,
         _ => return Err(unbuilt(codec)),
     };
-    let (w, h) = (picture.width, picture.height);
-    if w > MAX_SIDE || h > MAX_SIDE {
-        return Err(Error::Unsupported(format!("AVIF and HEIC pictures are at most {MAX_SIDE} pixels a side here")));
-    }
-    let coded = (w.next_multiple_of(2).max(MIN_SIDE), h.next_multiple_of(2).max(MIN_SIDE));
-    let qp = quantizer(codec, quality);
-    let color = soft(library, codec, &nv12(picture, coded, false), coded, qp)?;
-    // Alpha a little finer than colour: edges show its errors.
-    let alpha = (!picture.opaque())
-        .then(|| soft(library, codec, &nv12(picture, coded, true), coded, qp.saturating_sub(qp / 6)))
-        .transpose()?;
-    Ok(crate::heif::write(codec, &color, alpha.as_ref(), (w, h)))
-}
-
-/// One NV12 frame through a CPU encoder at a constant quantizer.
-#[cfg(all(not(windows), any(feature = "svt-av1", feature = "x265")))]
-fn soft(library: crate::soft::Library, codec: VideoCodec, planes: &[u8], coded: (u32, u32), qp: u8) -> Result<crate::heif::Item> {
-    use crate::soft::{Preset, SoftCodec};
     let mut encoder = SoftCodec::new(library, coded.0, coded.1, 30, 1, Preset::Medium, (crate::RateControl::ConstantQp(qp), 0))?;
     let (luma, chroma) = planes.split_at(coded.0 as usize * coded.1 as usize);
     let mut packets = Vec::new();
@@ -166,8 +195,24 @@ fn soft(library: crate::soft::Library, codec: VideoCodec, planes: &[u8], coded: 
     while let Some(packet) = encoder.drain()? {
         packets.push(packet);
     }
-    let name = library.name();
-    let packet = packets.into_iter().next().ok_or_else(|| Error::Unsupported(format!("{name} made no picture")))?;
+    item_of(codec, library.name(), packets, coded)
+}
+
+#[cfg(all(not(windows), not(any(feature = "svt-av1", feature = "x265"))))]
+fn soft(codec: VideoCodec, _planes: &[u8], _coded: (u32, u32), _qp: u8) -> Result<crate::heif::Item> {
+    Err(unbuilt(codec))
+}
+
+/// The first picture an encoder gave, as an item with its configuration.
+#[cfg(any(target_os = "linux", all(not(windows), any(feature = "svt-av1", feature = "x265"))))]
+fn item_of(
+    codec: VideoCodec,
+    name: &str,
+    packets: Vec<crate::mux::Packet>,
+    coded: (u32, u32),
+) -> Result<crate::heif::Item> {
+    let packet =
+        packets.into_iter().next().ok_or_else(|| Error::Unsupported(format!("{name} made no picture")))?;
     let mut sets = crate::bitstream::ParameterSets { av1_size: Some(coded), ..Default::default() };
     let mut data = Vec::new();
     crate::bitstream::to_sample(codec, &packet.data, &mut sets, &mut data);
@@ -179,7 +224,7 @@ fn soft(library: crate::soft::Library, codec: VideoCodec, planes: &[u8], coded: 
     Ok(crate::heif::Item { config, data, coded })
 }
 
-#[cfg(not(all(not(windows), any(feature = "svt-av1", feature = "x265"))))]
+#[cfg(windows)]
 fn encode_heif(_picture: &Picture, codec: VideoCodec, _quality: u8) -> Result<Vec<u8>> {
     Err(unbuilt(codec))
 }
@@ -187,5 +232,6 @@ fn encode_heif(_picture: &Picture, codec: VideoCodec, _quality: u8) -> Result<Ve
 /// Why `codec` can't be saved: the feature its CPU encoder needs.
 fn unbuilt(codec: VideoCodec) -> Error {
     let (what, feature) = if codec == VideoCodec::Av1 { ("AVIF", "svt-av1") } else { ("HEIC", "x265") };
-    Error::Unsupported(format!("{what} pictures save here only when built with the {feature} feature"))
+    let gpu = if cfg!(target_os = "linux") { " or through a VA-API GPU" } else { "" };
+    Error::Unsupported(format!("{what} pictures save here only when built with the {feature} feature{gpu}"))
 }

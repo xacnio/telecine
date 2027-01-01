@@ -195,15 +195,29 @@ mod tests {
             (VideoCodec::Hevc, super::super::Format::Heif),
         ];
         for (codec, format) in codecs {
-            if !decodes(codec) {
-                continue;
-            }
-            let picture = pattern(301, 157);
-            let file = super::super::native::encode(&picture, format, 90).unwrap();
-            let got = open(&file).unwrap();
-            let (colour, alpha) = (psnr(&got, &opaque(picture.clone()), false), psnr(&got, &picture, true));
-            eprintln!("{codec:?}: {} bytes, colours {colour:.1} dB, alpha {alpha:.1} dB", file.len());
-            assert!(colour > 38. && alpha > 38., "{codec:?}");
+            saves_and_opens_as(codec, format);
         }
+    }
+
+    /// The same through a VA-API encoder: without the CPU encoders built,
+    /// nothing else saves these.
+    #[test]
+    #[cfg(all(target_os = "linux", not(any(feature = "svt-av1", feature = "x265"))))]
+    #[ignore = "needs a VA-API GPU"]
+    fn saves_and_opens_through_the_gpu() {
+        saves_and_opens_as(VideoCodec::Av1, super::super::Format::Avif);
+        saves_and_opens_as(VideoCodec::Hevc, super::super::Format::Heif);
+    }
+
+    fn saves_and_opens_as(codec: VideoCodec, format: super::super::Format) {
+        if !decodes(codec) {
+            return;
+        }
+        let picture = pattern(301, 157);
+        let file = super::super::native::encode(&picture, format, 90).unwrap();
+        let got = open(&file).unwrap();
+        let (colour, alpha) = (psnr(&got, &opaque(picture.clone()), false), psnr(&got, &picture, true));
+        eprintln!("{codec:?}: {} bytes, colours {colour:.1} dB, alpha {alpha:.1} dB", file.len());
+        assert!(colour > 38. && alpha > 38., "{codec:?}");
     }
 }

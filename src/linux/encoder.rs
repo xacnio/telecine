@@ -1,7 +1,8 @@
-//! The video encoders recording and exports share on Linux: H.264 on the GPU
-//! through VA-API, or x264, x265, SVT-AV1 or the crate's VP8 and VP9 on the CPU.
+//! The video encoders recording and exports share on Linux: H.264, HEVC and
+//! AV1 on the GPU through VA-API, or x264, x265, SVT-AV1 or the crate's VP8
+//! and VP9 on the CPU.
 
-use super::va::encode::VaH264;
+use super::va::encode::VaVideo;
 use crate::codec::{RateControl, VideoCodec};
 use crate::error::{Error, Result};
 use crate::mux::Packet;
@@ -17,7 +18,7 @@ pub(crate) struct EncoderSettings {
     pub keyint: u32,
     /// The rate, and the CBR buffer in milliseconds, 0 for the encoder's own.
     pub rate: (RateControl, u32),
-    /// Tries VA-API first, for H.264.
+    /// Tries VA-API first, for H.264, HEVC and AV1.
     pub gpu: bool,
     /// The CPU encoders' speed.
     pub preset: crate::soft::Preset,
@@ -25,17 +26,17 @@ pub(crate) struct EncoderSettings {
 
 /// The video encoder: VA-API, or one on the CPU.
 pub(crate) enum VideoEncoder {
-    Va(Box<VaH264>),
+    Va(Box<VaVideo>),
     Soft(SoftCodec),
 }
 
 impl VideoEncoder {
-    /// VA-API for H.264 when asked and a GPU takes it, else the CPU's for
+    /// VA-API when asked and a GPU encodes the codec, else the CPU's for
     /// the codec. Returns the encoder and its name.
     pub fn open(s: &EncoderSettings) -> Result<(Self, String)> {
         let mut why = None;
-        if s.gpu && s.codec == VideoCodec::H264 {
-            match VaH264::open(s.width, s.height, s.fps, s.keyint, s.rate) {
+        if s.gpu && matches!(s.codec, VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Av1) {
+            match VaVideo::open(s.codec, s.width, s.height, s.fps, s.keyint, s.rate, false) {
                 Ok(va) => {
                     let name = va.name().to_string();
                     return Ok((Self::Va(Box::new(va)), name));
@@ -59,12 +60,22 @@ impl VideoEncoder {
             let codec = SoftCodec::new(library, s.width, s.height, s.fps, s.keyint, s.preset, s.rate)?;
             return Ok((Self::Soft(codec), library.name().to_string()));
         }
-        Err(why.unwrap_or_else(|| {
-            let codec = s.codec;
-            Error::Unsupported(format!(
-                "no encoder for {codec:?}: VA-API encodes H.264, and the x264, x265 and svt-av1 features encode on the CPU"
-            ))
-        }))
+        let codec = s.codec;
+        let feature = match codec {
+            VideoCodec::H264 => "x264",
+            VideoCodec::Hevc => "x265",
+            VideoCodec::Av1 => "svt-av1",
+            _ => return Err(Error::Unsupported(format!("no encoder for {codec:?}"))),
+        };
+        Err(match why {
+            Some(Error::Unsupported(why)) => {
+                Error::Unsupported(format!("no encoder for {codec:?}: {why}, and the {feature} feature isn't built"))
+            }
+            Some(err) => err,
+            None => Error::Unsupported(format!(
+                "no encoder for {codec:?}: VA-API encodes it where the GPU does, else the {feature} feature on the CPU"
+            )),
+        })
     }
 
     /// Encodes one NV12 frame at `pts` (100 ns) and adds what came out to `out`.

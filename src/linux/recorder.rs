@@ -40,7 +40,7 @@ mod encoding {
     use crate::mux::{MuxMsg, Packet};
     use crate::session;
 
-    /// VA-API for H.264 when asked and a GPU takes it, else the CPU.
+    /// VA-API when asked and a GPU encodes the codec, else the CPU.
     /// Returns the encoder and its name.
     fn open_encoder(cfg: &RecorderBuilder, width: u32, height: u32) -> Result<(VideoEncoder, String)> {
         VideoEncoder::open(&EncoderSettings {
@@ -296,6 +296,34 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert!((50..=70).contains(&frames), "{frames} frames");
+    }
+
+    /// Records the X screen with each codec on the GPU's encoder: the file
+    /// keeps the codec and size, about the frames asked for, a key frame
+    /// first and the times in order.
+    #[test]
+    #[ignore = "needs an X display and a VA-API GPU"]
+    fn records_with_the_gpu() {
+        for codec in [crate::VideoCodec::H264, crate::VideoCodec::Av1, crate::VideoCodec::Hevc] {
+            let path = std::env::temp_dir().join(format!("telecine-gpu-{}.mp4", std::process::id()));
+            let builder = Recorder::builder(&path).container(Container::Mp4).codec(codec).fps(30).bitrate_kbps(2000);
+            let recorder = builder.system_audio(false).microphone(false).start().unwrap();
+            let info = recorder.info().clone();
+            std::thread::sleep(Duration::from_secs(2));
+            recorder.stop().unwrap();
+            let mut demuxer = Demuxer::open(std::fs::File::open(&path).unwrap()).unwrap();
+            let kind = demuxer.tracks()[0].kind.clone();
+            let mut packets = Vec::new();
+            while let Some(packet) = demuxer.read().unwrap() {
+                packets.push((packet.pts, packet.keyframe));
+            }
+            std::fs::remove_file(&path).unwrap();
+            eprintln!("{codec:?}: {}, {} frames", info.encoder, packets.len());
+            assert!(info.encoder.starts_with("VA-API"), "{}", info.encoder);
+            assert_eq!(kind, TrackKind::Video { codec, width: info.width, height: info.height });
+            assert!((50..=70).contains(&packets.len()), "{codec:?}: {} frames", packets.len());
+            assert!(packets[0].1 && packets.windows(2).all(|p| p[0].0 < p[1].0), "{codec:?}");
+        }
     }
 
     /// A window recorded with and without its frame, at the priority asked.

@@ -40,6 +40,11 @@ impl BitWriter {
         self.ue(if value > 0 { 2 * value as u32 - 1 } else { 2 * value.unsigned_abs() });
     }
 
+    /// Bits written so far.
+    pub fn len(&self) -> usize {
+        self.bits as usize
+    }
+
     /// The stop bit and zeros to the byte's end.
     pub fn trailing(mut self) -> Vec<u8> {
         self.bits(1, 1);
@@ -49,7 +54,12 @@ impl BitWriter {
 
 /// A NAL unit with a start code and emulation prevention bytes.
 pub(crate) fn nal(header: u8, rbsp: &[u8]) -> Vec<u8> {
-    let mut out = vec![0, 0, 0, 1, header];
+    nal_unit(&[header], rbsp)
+}
+
+/// A NAL unit with a header of any length.
+pub(crate) fn nal_unit(header: &[u8], rbsp: &[u8]) -> Vec<u8> {
+    let mut out = [&[0, 0, 0, 1], header].concat();
     let mut zeros = 0;
     for &byte in rbsp {
         if zeros >= 2 && byte <= 3 {

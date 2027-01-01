@@ -1,8 +1,10 @@
-//! VA-API, with libva loaded at run time: the H.264 encoder and the video
-//! decoder.
+//! VA-API, with libva loaded at run time: the H.264, HEVC and AV1 encoders
+//! and the video decoder.
 
 pub(crate) mod decode;
-pub(super) mod encode;
+pub(crate) mod encode;
+mod encode_av1;
+mod encode_hevc;
 mod params;
 
 use std::ffi::CStr;
