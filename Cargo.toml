@@ -1,6 +1,6 @@
 [package]
 name = "telecine"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Screen and audio recording, GPU video encoding and decoding, muxing, streaming, export and pictures for Windows, macOS and Linux"
@@ -31,8 +31,8 @@ all-features = true
 
 [dependencies]
 native-tls = { version = "0.2", optional = true }
-telecine-x264-sys = { version = "0.1.2", path = "crates/telecine-x264-sys", optional = true }
-telecine-x265-sys = { version = "0.1.2", path = "crates/telecine-x265-sys", optional = true }
+telecine-x264-sys = { version = "0.2.0", path = "crates/telecine-x264-sys", optional = true }
+telecine-x265-sys = { version = "0.2.0", path = "crates/telecine-x265-sys", optional = true }
 # RNNoise in Rust, for the microphone's noise suppression.
 nnnoiseless = { version = "0.5", default-features = false }
 
