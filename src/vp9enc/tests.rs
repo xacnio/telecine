@@ -149,14 +149,14 @@ fn gpu_decodes_the_reconstruction() {
     let mut decoded = Vec::new();
     for (i, (frame, _)) in frames.iter().enumerate() {
         decoder.send(&frame.data, i as i64, false).unwrap();
-        while let Some((_, dw, dh, data)) = decoder.receive() {
-            assert_eq!((dw, dh), (w, h));
-            decoded.push(data.to_vec());
+        while let Some(f) = decoder.receive() {
+            assert_eq!((f.width, f.height), (w, h));
+            decoded.push(f.data.to_vec());
         }
     }
     decoder.send(&[], 0, true).unwrap();
-    while let Some((_, _, _, data)) = decoder.receive() {
-        decoded.push(data.to_vec());
+    while let Some(f) = decoder.receive() {
+        decoded.push(f.data.to_vec());
     }
     assert_eq!(decoded.len(), frames.len());
     let differing = frames.iter().zip(&decoded).filter(|((_, recon), data)| recon != *data).count();
