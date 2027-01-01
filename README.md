@@ -99,10 +99,9 @@ none.
 - Decoded pictures are 4:2:0 (NV12 or P010): 4:2:2, 4:4:4 and 4:4:0 streams
   come out with their chroma averaged down, ProRes 4444 without its alpha and
   at 10 bits, Motion JPEG as full-range 8-bit.
-- HEVC: no screen content coding extensions (palette mode, intra block
-  copy, adaptive colour transform) and no separate colour planes; inter
-  prediction above 12 bits, which no profile has, isn't exact. A picture of
-  one slice and one tile without wavefronts decodes on one thread.
+- HEVC: inter prediction above 12 bits, which no profile has, isn't exact.
+  A picture of one slice and one tile without wavefronts decodes its CTBs one
+  after another, with the loop filters on a second thread.
 - AV1: profiles 0 to 2, no large scale tile streams; a stream of one tile
   uses few threads.
 - MPEG-1 and MPEG-2: no scalable streams or 4:4:4. On the GPU 4:2:0 only
@@ -240,7 +239,7 @@ needed:
 | Codec | What it takes | Checked against | 1080p frames a second |
 |---|---|---|---|
 | H.264 | Baseline, Extended, Main to High 4:4:4 Predictive, 8 to 14 bits, lossless, field pictures and MBAFF, slice groups, SP and SI slices, data partitioning | Bit-exact on all 135 AVCv1 conformance streams and the FRExt ones it takes | About 100 on one thread, 800 on 16 |
-| HEVC | Main, Main 10, Main Still Picture and the range extensions (4:0:0 to 4:4:4, up to 16 bits), tiles, wavefronts, PCM | Bit-exact on all 147 version 1 and 49 range extensions conformance streams | About 70 on one thread, 340 on 16 |
+| HEVC | Main, Main 10, Main Still Picture, the range extensions (4:0:0 to 4:4:4, up to 16 bits, separate colour planes) and screen content coding (palette, intra block copy, adaptive colour transform; GPUs refuse it), tiles, wavefronts, PCM | Bit-exact on all 147 version 1, 49 range extensions and 15 screen content conformance streams | About 70 on one thread, 340 on 16 |
 | VP8 | Everything | Bit-exact on RFC 6386's test vectors | About 200 on one thread |
 | VP9 | Profiles 0 to 3, 8 to 12 bits | Bit-exact on libvpx's test vectors | About 110 on one thread, 300 on 16 with four tile columns |
 | AV1 | Profiles 0 to 2, 8 to 12 bits and monochrome, superres, scaled references, film grain | Bit-exact on libaom's test vectors | 45 to 65 on one thread, about 80 on 16 |
