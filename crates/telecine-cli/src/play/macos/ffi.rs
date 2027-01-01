@@ -1,4 +1,4 @@
-//! The C parts of CoreGraphics, CoreFoundation, AudioToolbox and CoreAudio
+//! The C parts of CoreGraphics, CoreFoundation, CoreText, AudioToolbox and CoreAudio
 //! the player calls, and the frameworks whose classes it sends messages to.
 
 #![allow(non_snake_case, non_upper_case_globals)]
@@ -56,6 +56,25 @@ unsafe extern "C" {
     pub fn CGImageRelease(image: CGImageRef);
     pub fn CGColorCreateGenericRGB(red: CGFloat, green: CGFloat, blue: CGFloat, alpha: CGFloat) -> *mut CGColor;
     pub fn CGColorRelease(color: *mut CGColor);
+}
+
+#[repr(C)]
+pub struct CTParagraphStyleSetting {
+    pub spec: u32,
+    pub value_size: usize,
+    pub value: *const c_void,
+}
+
+pub const kCTParagraphStyleSpecifierAlignment: u32 = 0;
+pub const kCTTextAlignmentCenter: u8 = 2;
+
+#[link(name = "CoreText", kind = "framework")]
+unsafe extern "C" {
+    pub static kCTFontAttributeName: *const c_void;
+    pub static kCTParagraphStyleAttributeName: *const c_void;
+    pub static kCTStrokeWidthAttributeName: *const c_void;
+    pub static kCTStrokeColorAttributeName: *const c_void;
+    pub fn CTParagraphStyleCreate(settings: *const CTParagraphStyleSetting, count: usize) -> *const c_void;
 }
 
 // Classes only reached through the Objective-C runtime.

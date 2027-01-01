@@ -1,13 +1,14 @@
 //! Pictures in the window: turned to BGRA at the size they show, made a
 //! CGImage, and set as the contents of the view's layer on the main thread;
-//! subtitles go in a text layer over the picture's bottom, or in a layer of
-//! their own where a picture subtitle is placed.
+//! subtitles go in a text layer over the picture's bottom, over a layer with
+//! their black edge, or in a layer of their own where a picture subtitle is
+//! placed.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
 
 use dispatch2::DispatchQueue;
-use objc2::rc::{autoreleasepool, Retained};
+use objc2::rc::{autoreleasepool, Allocated, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
@@ -25,6 +26,8 @@ use crate::Result;
 pub struct Layers {
     video: *mut AnyObject,
     text: *mut AnyObject,
+    /// The text's letters stroked black, under `text`.
+    edge: *mut AnyObject,
     picture: *mut AnyObject,
 }
 
@@ -48,21 +51,20 @@ impl Layers {
             let _: () = msg_send![&*video, setBackgroundColor: black.cast_const()];
             let gravity = NSString::from_str("resizeAspect");
             let _: () = msg_send![&*video, setContentsGravity: &*gravity];
-            let text: Retained<AnyObject> = msg_send![class!(CATextLayer), layer];
-            let _: () = msg_send![&*text, setForegroundColor: white.cast_const()];
             let center = NSString::from_str("center");
-            let _: () = msg_send![&*text, setAlignmentMode: &*center];
-            let _: () = msg_send![&*text, setWrapped: true];
-            let _: () = msg_send![&*text, setContentsScale: scale];
-            // A black edge round the letters.
-            let _: () = msg_send![&*text, setShadowColor: black.cast_const()];
-            let _: () = msg_send![&*text, setShadowOpacity: 1.0f32];
-            let _: () = msg_send![&*text, setShadowRadius: 2.0 as CGFloat];
-            let _: () = msg_send![&*text, setShadowOffset: CGSize::new(0.0, 0.0)];
-            let _: () = msg_send![&*text, setHidden: true];
+            let [text, edge] = [(); 2].map(|_| {
+                let layer: Retained<AnyObject> = msg_send![class!(CATextLayer), layer];
+                let _: () = msg_send![&*layer, setAlignmentMode: &*center];
+                let _: () = msg_send![&*layer, setWrapped: true];
+                let _: () = msg_send![&*layer, setContentsScale: scale];
+                let _: () = msg_send![&*layer, setHidden: true];
+                layer
+            });
+            let _: () = msg_send![&*text, setForegroundColor: white.cast_const()];
             let picture: Retained<AnyObject> = msg_send![class!(CALayer), layer];
             let _: () = msg_send![&*picture, setHidden: true];
             let _: () = msg_send![&*video, addSublayer: &*picture];
+            let _: () = msg_send![&*video, addSublayer: &*edge];
             let _: () = msg_send![&*video, addSublayer: &*text];
             let _: () = msg_send![view, setLayer: &*video];
             let _: () = msg_send![view, setWantsLayer: true];
@@ -70,7 +72,12 @@ impl Layers {
             CGColorRelease(white);
             // The view holds them as long as the window lives, which is
             // as long as the player runs.
-            Self { video: Retained::into_raw(video), text: Retained::into_raw(text), picture: Retained::into_raw(picture) }
+            Self {
+                video: Retained::into_raw(video),
+                text: Retained::into_raw(text),
+                edge: Retained::into_raw(edge),
+                picture: Retained::into_raw(picture),
+            }
         }
     }
 }
@@ -208,12 +215,14 @@ fn show() {
         // the layers live, with the types their headers give.
         unsafe {
             let (video, text, layer) = (&*picture.layers.video, &*picture.layers.text, &*picture.layers.picture);
+            let edge = &*picture.layers.edge;
             let _: () = msg_send![class!(CATransaction), begin];
             let _: () = msg_send![class!(CATransaction), setDisableActions: true];
             let _: () = msg_send![video, setContents: picture.image.cast::<AnyObject>().cast_const()];
             match &picture.text {
                 None => {
                     let _: () = msg_send![text, setHidden: true];
+                    let _: () = msg_send![edge, setHidden: true];
                 }
                 Some(words) => {
                     let bounds: CGRect = msg_send![video, bounds];
@@ -238,6 +247,10 @@ fn show() {
                     let _: () = msg_send![text, setString: &*string];
                     let _: () = msg_send![text, setFrame: place];
                     let _: () = msg_send![text, setHidden: false];
+                    let stroked = stroked(&string, &font, size);
+                    let _: () = msg_send![edge, setString: &*stroked];
+                    let _: () = msg_send![edge, setFrame: place];
+                    let _: () = msg_send![edge, setHidden: false];
                 }
             }
             match picture.overlay {
@@ -261,6 +274,46 @@ fn show() {
             picture.release();
         }
     });
+}
+
+/// `string` in `font` as black strokes round the letters, as wide outside
+/// them as the Linux player's edge: a sixteenth of the size, 1 to 4 points.
+///
+/// # Safety
+/// On the main thread, with `font` an `NSFont`.
+unsafe fn stroked(string: &NSString, font: &AnyObject, size: CGFloat) -> Retained<AnyObject> {
+    // SAFETY: Foundation, CoreGraphics and CoreText calls with the types
+    // their headers give; the attributes hold what is released here.
+    unsafe {
+        let edge = (size / 16.0).clamp(1.0, 4.0);
+        // Percent of the font size, centred on the outline; positive strokes only.
+        let width: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithDouble: 200.0 * edge / size];
+        let black = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
+        // Centred lines like the text layer's, whether or not the layer
+        // aligns attributed strings itself.
+        let center = kCTTextAlignmentCenter;
+        let setting = CTParagraphStyleSetting {
+            spec: kCTParagraphStyleSpecifierAlignment,
+            value_size: 1,
+            value: (&raw const center).cast(),
+        };
+        let paragraph = CTParagraphStyleCreate(&setting, 1);
+        let attributes: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), dictionary];
+        let values: [(*const c_void, *const AnyObject); 4] = [
+            (kCTFontAttributeName, font),
+            (kCTStrokeWidthAttributeName, &*width),
+            (kCTStrokeColorAttributeName, black.cast::<AnyObject>().cast_const()),
+            (kCTParagraphStyleAttributeName, paragraph.cast()),
+        ];
+        for (key, value) in values {
+            let key = &*key.cast::<AnyObject>();
+            let _: () = msg_send![&*attributes, setObject: &*value, forKey: key];
+        }
+        CGColorRelease(black);
+        CFRelease(paragraph);
+        let stroked: Allocated<AnyObject> = msg_send![class!(NSAttributedString), alloc];
+        msg_send![stroked, initWithString: string, attributes: &*attributes]
+    }
 }
 
 /// Where a picture `size` big shows in a layer `bounds` big, fitted and

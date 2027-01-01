@@ -62,8 +62,7 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 - HEVC, VP9 and AV1 on the CPU need the system's libde265, libvpx or
   libdav1d installed (on macOS from Homebrew or MacPorts).
 - JPEG XR is not opened or saved. Linux does not open HEIC, AVIF or camera raw.
-- The player runs on Wayland only through XWayland. On macOS subtitles get a
-  soft shadow, not an outline.
+- The player runs on Wayland only through XWayland.
 
 **Not tested yet**
 
