@@ -47,7 +47,7 @@ unsafe extern "C" {
 pub enum Decoder {
     /// The crate's demuxer and [`VideoDecoder`](crate::VideoDecoder), as
     /// [`D3d11va`](Self::D3d11va); Media Foundation for files the demuxer
-    /// doesn't read, such as AVI and ASF, or video it has no decoder for,
+    /// doesn't read, such as ASF, or video it has no decoder for,
     /// then NVDEC, D3D11 and the CPU for what Media Foundation reads but
     /// doesn't decode.
     #[default]

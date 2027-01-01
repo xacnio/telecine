@@ -1,6 +1,6 @@
 //! Probing, thumbnails, animations and waveforms on Windows: the crate's
 //! own demuxer and decoders, as on macOS and Linux, then Media Foundation
-//! for files they don't read, such as AVI and ASF, or codecs they don't
+//! for files they don't read, such as ASF, or codecs they don't
 //! decode.
 
 use std::ops::Range;
