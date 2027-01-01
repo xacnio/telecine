@@ -39,6 +39,7 @@ use crate::video_reader::VideoReader;
 use crate::{DecodedFrame, FrameReader};
 
 pub(super) mod join;
+pub(super) mod stills;
 
 impl Export {
     pub(super) fn export(self, mut progress: impl FnMut(f64) -> bool) -> Result<ExportStats> {

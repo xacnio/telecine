@@ -7,12 +7,13 @@ use std::time::Duration;
 use crate::codec::{AudioCodec, RateControl, VideoCodec};
 use crate::error::{Error, Result};
 use crate::image::Picture;
-use crate::output::Container;
+use crate::output::{Container, FileTags};
 use crate::tuning::{Encoder, Tuning};
 use crate::Decoder;
 
 pub use bars::detect_crop;
 pub use join::{Join, JoinMethod, JoinStats};
+pub use slideshow::Slideshow;
 pub(crate) use sound::silent_packet;
 
 mod alone;
@@ -25,6 +26,7 @@ mod layout;
 mod portable;
 #[cfg(test)]
 mod round_trip;
+mod slideshow;
 mod sound;
 mod stretch;
 mod timeline;
@@ -78,6 +80,7 @@ pub struct Export {
     trim_silence: Option<(f64, Duration)>,
     metadata: Vec<(String, String)>,
     keep_metadata: bool,
+    cover: Option<Vec<u8>>,
     flip: (bool, bool),
     frame_rate: Option<(u32, u32)>,
     keyframe_secs: Option<f64>,
@@ -274,6 +277,7 @@ impl Export {
             trim_silence: None,
             metadata: Vec::new(),
             keep_metadata: true,
+            cover: None,
             flip: (false, false),
             frame_rate: None,
             keyframe_secs: None,
@@ -627,27 +631,42 @@ impl Export {
         self
     }
 
-    /// Leaves out the source's tags; those given with
-    /// [`metadata`](Self::metadata) are still written.
+    /// Leaves out the source's tags and cover picture; those given with
+    /// [`metadata`](Self::metadata) and [`cover`](Self::cover) are still
+    /// written.
     pub fn strip_metadata(mut self) -> Self {
         self.keep_metadata = false;
         self
     }
 
-    /// The tags the file gets: the source's unless stripped, then those given.
-    fn file_metadata(&self) -> Vec<(String, String)> {
-        let mut tags = Vec::new();
+    /// Puts `picture` (JPEG or PNG, as its file holds it) in the file as
+    /// its cover, in place of the source's: the `covr` item of MP4 and MOV,
+    /// an attachment named `cover.jpg` (or `.png`) in Matroska. The
+    /// source's cover is kept without one; see [`Demuxer::cover`]. WebM
+    /// and MPEG-TS have no place for one.
+    ///
+    /// [`Demuxer::cover`]: crate::Demuxer::cover
+    pub fn cover(mut self, picture: Vec<u8>) -> Self {
+        self.cover = (!picture.is_empty()).then_some(picture);
+        self
+    }
+
+    /// The tags and cover the file gets: the source's unless stripped, then
+    /// those given.
+    fn file_metadata(&self) -> FileTags {
+        let (mut tags, mut cover) = (Vec::new(), None);
         if self.keep_metadata
             && let Ok(demuxer) = crate::demuxer::open_demuxer(&self.source)
         {
             tags = demuxer.metadata().to_vec();
             // It named the source's encoder.
             tags.retain(|(key, _)| key != "encoder");
+            cover = demuxer.cover().map(<[u8]>::to_vec);
         }
         for (key, value) in &self.metadata {
             crate::metadata::set(&mut tags, key, value);
         }
-        tags
+        FileTags { tags, cover: self.cover.clone().or(cover) }
     }
 
     /// Exports, calling `progress` with the share done (0 to 1) as it goes.

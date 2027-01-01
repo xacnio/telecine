@@ -200,6 +200,8 @@ pub(super) struct Flac {
     /// Where the first frame starts.
     frames_at: u64,
     ended: bool,
+    /// The PICTURE block's picture, the front cover if there are several.
+    pub cover: Option<Vec<u8>>,
 }
 
 impl Flac {
@@ -213,6 +215,7 @@ impl Flac {
             buffer_at: 0,
             frames_at: 0,
             ended: false,
+            cover: None,
         }
     }
 
@@ -233,6 +236,16 @@ impl Flac {
                 config = vec![0u8; size as usize];
                 if size < 34 || !read_exact(input, &mut config)? {
                     return Err(bad("FLAC"));
+                }
+            } else if head[0] & 0x7f == 6 && size < 1 << 24 {
+                let mut body = vec![0u8; size as usize];
+                if !read_exact(input, &mut body)? {
+                    return Err(bad("FLAC"));
+                }
+                if let Some((kind, picture)) = crate::cover::from_flac_picture(&body)
+                    && (kind == 3 || self.cover.is_none())
+                {
+                    self.cover = Some(picture);
                 }
             } else if !input.go_to(input.position + size)? {
                 return Err(bad("FLAC"));

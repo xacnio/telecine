@@ -230,13 +230,20 @@ pub(super) struct Elementary {
     first: bool,
     /// What the Xing frame said: frame count, encoder delay and padding.
     vbr: Option<VbrInfo>,
+    /// The ID3v2 tag's cover picture.
+    pub cover: Option<Vec<u8>>,
+    /// The ID3v2 tag is still to read.
+    tag: bool,
 }
 
 impl Elementary {
     pub fn new(head: &[u8]) -> Self {
         // A WAV file of DTS frames is read from its samples on.
         let skip = tag_length(head).max(dts_in_wav(head).unwrap_or(0));
-        Self { changed: false, duration: None, skip, buffer: Vec::new(), kind: None, samples: 0, first: true, vbr: None }
+        let tag = tag_length(head) > 0;
+        let buffer = Vec::new();
+        let (kind, vbr, cover) = (None, None, None);
+        Self { changed: false, duration: None, skip, buffer, kind, samples: 0, first: true, vbr, cover, tag }
     }
 
     /// Reads until `buffer` holds `n` bytes; false if the stream ends first.
@@ -257,7 +264,14 @@ impl Elementary {
     pub fn step<R: Read>(&mut self, input: &mut Input<R>, tracks: &mut Vec<Track>, queue: &mut VecDeque<Packet>) -> Result<bool> {
         if self.skip > 0 {
             let skip = std::mem::take(&mut self.skip);
-            if !input.go_to(input.position + skip)? {
+            // A tag of a sensible size is read for its cover.
+            if std::mem::take(&mut self.tag) && skip < 1 << 25 && input.position == 0 {
+                if !self.fill(input, skip as usize)? {
+                    return Ok(false);
+                }
+                self.cover = crate::cover::from_id3(&self.buffer);
+                self.buffer.clear();
+            } else if !input.go_to(input.position + skip)? {
                 return Ok(false);
             }
         }

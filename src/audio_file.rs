@@ -44,8 +44,26 @@ fn end_of<R: std::io::Read>(demuxer: &Demuxer<R>, id: u32) -> Option<i64> {
 /// or encoded again: as FLAC, 16-bit from 16-bit or smaller samples and
 /// 24-bit from anything else (lossy codecs, float and deeper PCM), or as AAC
 /// or MP3 at 192 kbit/s, 44.1 or 48 kHz and at most two channels.
+///
+/// The source's cover picture ([`Demuxer::cover`]) goes into MP3, in an
+/// ID3v2.3 tag, and into FLAC, as its PICTURE block.
 pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Path>) -> Result<AudioStats> {
-    let target = target.as_ref();
+    save(source.as_ref(), track, target.as_ref(), None)
+}
+
+/// [`save_audio`] with `cover` (JPEG or PNG) as the cover picture of MP3
+/// and FLAC output in place of the source's; none with `None`.
+pub fn save_audio_with_cover(
+    source: impl AsRef<Path>,
+    track: usize,
+    target: impl AsRef<Path>,
+    cover: Option<&[u8]>,
+) -> Result<AudioStats> {
+    save(source.as_ref(), track, target.as_ref(), Some(cover))
+}
+
+/// `cover`: the one given, or without one the source's.
+fn save(source: &Path, track: usize, target: &Path, cover: Option<Option<&[u8]>>) -> Result<AudioStats> {
     let (format, flac) = match target.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
         Some("wav") => (AudioCodec::Pcm, false),
         Some("flac") => (AudioCodec::Flac, true),
@@ -53,16 +71,24 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
         Some("mp3") => (AudioCodec::Mp3, false),
         _ => return Err(Error::Unsupported(format!("no audio format for {}; use .wav, .flac, .aac or .mp3", target.display()))),
     };
-    let mut demuxer = Demuxer::open(BufReader::new(File::open(source.as_ref()).map_err(Error::Io)?))?;
+    let mut demuxer = Demuxer::open(BufReader::new(File::open(source).map_err(Error::Io)?))?;
+    let cover: Option<Vec<u8>> = match cover {
+        Some(given) => given.map(<[u8]>::to_vec),
+        None => demuxer.cover().map(<[u8]>::to_vec),
+    };
+    let cover = cover.as_deref();
     let audio: Vec<_> = demuxer.tracks().iter().filter(|t| matches!(t.kind, TrackKind::Audio { .. })).cloned().collect();
     let info = audio.get(track).ok_or_else(|| Error::Unsupported(format!("no audio track {}: the file has {}", track + 1, audio.len())))?.clone();
     let TrackKind::Audio { codec, sample_rate, channels } = info.kind else { unreachable!() };
     let result = (|| {
         let mut out = BufWriter::new(File::create(target).map_err(Error::Io)?);
+        if let Some(cover) = cover.filter(|_| format == AudioCodec::Mp3) {
+            out.write_all(&crate::cover::id3_tag(cover)).map_err(Error::Io)?;
+        }
         let mut stats = AudioStats { sample_rate, channels, ..Default::default() };
         match (codec, flac) {
             (AudioCodec::Flac, true) => {
-                let header = FlacHeader::write(&mut out, &info.config)?;
+                let header = FlacHeader::write(&mut out, &info.config, cover)?;
                 let block = header.info.min_block;
                 while let Some(packet) = demuxer.read()? {
                     if packet.track == info.id {
@@ -193,7 +219,7 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
                 let mut sink = if flac {
                     let depth = source_bits(codec, &info.config);
                     let encoder = SoundEncoder::with_bits(AudioCodec::Flac, rate, count as u32, 0, depth)?;
-                    let header = FlacHeader::write(&mut out, &encoder.config())?;
+                    let header = FlacHeader::write(&mut out, &encoder.config(), cover)?;
                     Sink::Flac { encoder: Box::new(encoder), header, packets: Vec::new(), fed: 0 }
                 } else {
                     Sink::Wav { header: WavHeader::write(&mut out, rate, count, bits, false)?, bytes: 0, buffer: Vec::new() }
@@ -353,6 +379,8 @@ impl WavHeader {
 /// padding that gapless playback leaves out. Filled in at the end.
 struct Mp3Header {
     frame: Vec<u8>,
+    /// Where it is in the file, after a tag.
+    start: u64,
     /// Where the Xing fields start in `frame`.
     at: usize,
     samples: u64,
@@ -400,9 +428,11 @@ impl Mp3Header {
         };
         let mut frame = vec![0; length(index)];
         frame[..4].copy_from_slice(&[0xff, first[1] | 1, (index as u8) << 4 | (rate_index as u8) << 2, first[3] & 0xcf]);
+        let start = out.stream_position().map_err(Error::Io)?;
         out.write_all(&frame).map_err(Error::Io)?;
         let samples = if v1 { 1152 } else { 576 };
-        Ok(Some(Self { frame, at, samples, offsets: Vec::new(), bytes: 0, crc: 0, bitrate: Some(first[2] >> 4) }))
+        let bitrate = Some(first[2] >> 4);
+        Ok(Some(Self { frame, start, at, samples, offsets: Vec::new(), bytes: 0, crc: 0, bitrate }))
     }
 
     /// Counts the frames of a packet written after this one.
@@ -450,7 +480,7 @@ impl Mp3Header {
             let crc = crc16_arc(0, &self.frame[..end]);
             self.frame[end..end + 2].copy_from_slice(&crc.to_be_bytes());
         }
-        patch(out, 0, &self.frame)
+        patch(out, self.start, &self.frame)
     }
 }
 
@@ -472,16 +502,26 @@ struct FlacHeader {
 }
 
 impl FlacHeader {
-    fn write(out: &mut BufWriter<File>, config: &[u8]) -> Result<Self> {
+    /// With `cover` as a PICTURE block after the STREAMINFO.
+    fn write(out: &mut BufWriter<File>, config: &[u8], cover: Option<&[u8]>) -> Result<Self> {
         let info = StreamInfo::parse(config).ok_or(Error::Unsupported("FLAC without its STREAMINFO".into()))?;
         let body = match config.strip_prefix(b"fLaC") {
             Some(blocks) => blocks[4..38].to_vec(),
             None => config[..34].to_vec(),
         };
         out.write_all(b"fLaC").map_err(Error::Io)?;
-        // The last metadata block, and the only one.
-        out.write_all(&(0x8000_0000u32 | 34).to_be_bytes()).map_err(Error::Io)?;
+        // The last metadata block unless a picture follows.
+        let last = if cover.is_some() { 0 } else { 0x8000_0000u32 };
+        out.write_all(&(last | 34).to_be_bytes()).map_err(Error::Io)?;
         out.write_all(&body).map_err(Error::Io)?;
+        if let Some(cover) = cover {
+            let picture = crate::cover::flac_picture(cover);
+            if picture.len() >= 1 << 24 {
+                return Err(Error::Unsupported("a cover picture too large for FLAC".into()));
+            }
+            out.write_all(&(0x8600_0000u32 | picture.len() as u32).to_be_bytes()).map_err(Error::Io)?;
+            out.write_all(&picture).map_err(Error::Io)?;
+        }
         Ok(Self { info, body })
     }
 

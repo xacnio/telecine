@@ -22,6 +22,7 @@ use crate::video_decode::DecodedFrame;
 use crate::video_reader::VideoReader;
 
 pub(super) mod join;
+pub(super) mod stills;
 
 impl Export {
     pub(super) fn export(self, mut progress: impl FnMut(f64) -> bool) -> Result<ExportStats> {

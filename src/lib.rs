@@ -37,6 +37,7 @@ mod bitstream;
 mod bmp;
 mod clock;
 mod codec;
+mod cover;
 mod demux;
 mod demuxer;
 mod error;
@@ -231,7 +232,7 @@ pub use audio::audio_devices;
 pub use linux::audio_devices;
 #[cfg(target_os = "macos")]
 pub use macos::audio_devices;
-pub use audio_file::{save_audio, AudioStats};
+pub use audio_file::{save_audio, save_audio_with_cover, AudioStats};
 #[cfg(windows)]
 pub use capture::Source;
 #[cfg(windows)]
@@ -245,7 +246,8 @@ pub use encode::soft::Preset;
 pub use detect::{Detect, Detection, SceneChange};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use export::{
-    detect_crop, Corner, Export, ExportStats, FitMode, Flip, Join, JoinMethod, JoinStats, Rotation, Watermark,
+    detect_crop, Corner, Export, ExportStats, FitMode, Flip, Join, JoinMethod, JoinStats, Rotation, Slideshow,
+    Watermark,
 };
 #[cfg(windows)]
 pub use gpu::GpuPriority;

@@ -336,6 +336,12 @@ impl Picture {
         native::save(self, path, quality)
     }
 
+    /// Fails unless [`save`](Self::save) writes the format `path`'s
+    /// extension names.
+    pub(crate) fn format_of(path: &Path) -> Result<()> {
+        Format::of(path).map(|_| ())
+    }
+
     /// Converts the colours from an ICC profile's to sRGB.
     pub(crate) fn convert_profile(&mut self, icc: &[u8]) -> Result<()> {
         #[cfg(windows)]

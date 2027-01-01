@@ -23,6 +23,7 @@ const INFO: u32 = 0x1549_A966;
 const TRACKS: u32 = 0x1654_AE6B;
 const CLUSTER: u32 = 0x1F43_B675;
 const CUES: u32 = 0x1C53_BB6B;
+const ATTACHMENTS: u32 = 0x1941_A469;
 const VOID: u32 = 0xEC;
 const DURATION: u32 = 0x4489;
 
@@ -215,6 +216,25 @@ fn tags_element(metadata: &[(String, String)]) -> Vec<u8> {
     out
 }
 
+/// The cover picture as an attachment named `cover.jpg` (or `.png`), as
+/// players look for it; nothing without one.
+fn attachments_element(cover: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let Some(cover) = cover else { return out };
+    let mime = crate::metadata::image_mime(cover);
+    let mut file = Vec::new();
+    text(&mut file, 0x466E, &format!("cover.{}", crate::metadata::image_extension(mime)));
+    text(&mut file, 0x4660, mime);
+    element(&mut file, 0x465C, cover);
+    // Any number but 0 names it; this one stays the same for the same picture.
+    let uid = cover.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    uint(&mut file, 0x46AE, uid.max(1));
+    let mut attached = Vec::new();
+    element(&mut attached, 0x61A7, &file);
+    element(&mut out, ATTACHMENTS, &attached);
+    out
+}
+
 /// A Matroska file being written.
 pub(crate) struct MkvSink {
     out: BufWriter<File>,
@@ -285,6 +305,10 @@ impl MkvSink {
         let tracks_at = head.len() as u64;
         head.extend_from_slice(&tracks_element(&tracks)?);
         head.extend_from_slice(&tags_element(&metadata));
+        // WebM has no attachments.
+        if !webm {
+            head.extend_from_slice(&attachments_element(crate::metadata::cover_from_init(init).as_deref()));
+        }
 
         let mut out = BufWriter::with_capacity(4 << 20, File::create(path)?);
         out.write_all(&head)?;

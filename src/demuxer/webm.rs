@@ -18,6 +18,8 @@ const TIMECODE_SCALE: u32 = 0x2A_D7B1;
 const DURATION: u32 = 0x4489;
 const TITLE: u32 = 0x7BA9;
 const TAGS: u32 = 0x1254_C367;
+const ATTACHMENTS: u32 = 0x1941_A469;
+const ATTACHED_FILE: u32 = 0x61A7;
 const TAG: u32 = 0x7373;
 const TARGETS: u32 = 0x63C0;
 const TARGET_TYPE_VALUE: u32 = 0x68CA;
@@ -114,6 +116,8 @@ pub(super) struct Mkv {
     pub in_cluster: bool,
     /// The file's title and its tags for the whole file.
     pub metadata: Vec<(String, String)>,
+    /// The attached cover picture.
+    pub cover: Option<Vec<u8>>,
 }
 
 /// An EBML number read from the stream, with whether all its value bits are
@@ -228,7 +232,7 @@ impl Mkv {
             // Nothing else is read with an unknown size; its children come next.
             return Ok(true);
         }
-        let wanted = matches!(id, INFO | TRACKS | TAGS | CLUSTER_TIME | SIMPLE_BLOCK | BLOCK_GROUP);
+        let wanted = matches!(id, INFO | TRACKS | TAGS | ATTACHMENTS | CLUSTER_TIME | SIMPLE_BLOCK | BLOCK_GROUP);
         if !wanted || size > MAX_ELEMENT {
             let mut left = size;
             while left > 0 {
@@ -249,6 +253,7 @@ impl Mkv {
                 _ => {}
             }),
             TAGS => self.tags(&body),
+            ATTACHMENTS => self.attachments(&body),
             TRACKS => self.tracks(&body, tracks),
             CLUSTER_TIME => self.cluster_time = uint(&body) as i64,
             SIMPLE_BLOCK => self.block(&body, None, None, 0, tracks, queue),
@@ -268,6 +273,32 @@ impl Mkv {
             _ => {}
         }
         Ok(true)
+    }
+
+    /// The cover among the attached files: the picture named `cover`, else
+    /// the first picture.
+    fn attachments(&mut self, body: &[u8]) {
+        let mut first = None;
+        children(body, |id, file| {
+            if id != ATTACHED_FILE {
+                return;
+            }
+            let (mut name, mut mime, mut data) = ("", "", None);
+            children(file, |id, b| match id {
+                0x466E => name = std::str::from_utf8(b).unwrap_or(""),
+                0x4660 => mime = std::str::from_utf8(b).unwrap_or(""),
+                0x465C => data = Some(b),
+                _ => {}
+            });
+            let Some(data) = data.filter(|_| mime.starts_with("image/")) else { return };
+            if name.to_ascii_lowercase().starts_with("cover") && self.cover.is_none() {
+                self.cover = Some(data.to_vec());
+            }
+            first.get_or_insert(data);
+        });
+        if self.cover.is_none() {
+            self.cover = first.map(<[u8]>::to_vec);
+        }
     }
 
     /// The simple tags of the `Tags` whose target is the whole file, as

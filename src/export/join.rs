@@ -411,7 +411,7 @@ fn video_id(path: &Path) -> Result<u32> {
 }
 
 /// Whether `a` and `b` name the same file.
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,

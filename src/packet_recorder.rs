@@ -14,7 +14,7 @@ use crate::demuxer::{config_units, Packet, Track, TrackKind};
 use crate::codec::AudioCodec;
 use crate::error::{Error, Result};
 use crate::mux::{self, AudioTrack, MuxConfig, MuxMsg, MuxStats};
-use crate::output::{self, Container, Outputs};
+use crate::output::{self, Container, FileTags, Outputs};
 use crate::stream::{Stream, StreamStats};
 use crate::VideoCodec;
 
@@ -36,6 +36,7 @@ pub struct PacketRecorderBuilder {
     fps: u32,
     trim: i64,
     metadata: Vec<(String, String)>,
+    cover: Option<Vec<u8>>,
 }
 
 impl PacketRecorderBuilder {
@@ -105,6 +106,14 @@ impl PacketRecorderBuilder {
         self
     }
 
+    /// Puts `picture` (JPEG or PNG) in the file as its cover: the `covr`
+    /// item of MP4 and MOV, an attachment named `cover.jpg` (or `.png`) in
+    /// Matroska. WebM and MPEG-TS have no place for one.
+    pub fn cover(mut self, picture: &[u8]) -> Self {
+        self.cover = (!picture.is_empty()).then(|| picture.to_vec());
+        self
+    }
+
     /// Starts the writer.
     pub fn start(self) -> Result<PacketRecorder> {
         if self.path.is_none() && self.replay_secs.is_none() && self.stream.is_none() {
@@ -146,7 +155,7 @@ impl PacketRecorderBuilder {
             return Err(Error::Unsupported(format!("no audio track {track} to stream")));
         }
         let mut outputs = Outputs::new(self.path.clone(), self.container, self.replay_secs, self.replay_dir.as_deref())?
-            .with_metadata(self.metadata.clone());
+            .with_metadata(FileTags { tags: self.metadata.clone(), cover: self.cover.clone() });
         if let Some(url) = &self.stream {
             outputs.start_stream(Stream::connect(url, codec, self.fps, self.stream_tracks.clone(), self.stream_attempts)?)?;
         }
@@ -301,6 +310,7 @@ impl PacketRecorder {
             fps: 60,
             trim: 0,
             metadata: Vec::new(),
+            cover: None,
         }
     }
 
@@ -544,7 +554,7 @@ impl Drop for PacketRecorder {
 }
 
 /// How the writer describes a copied audio track.
-fn copied(track: &Track, name: String) -> Result<AudioTrack> {
+pub(crate) fn copied(track: &Track, name: String) -> Result<AudioTrack> {
     let TrackKind::Audio { codec, sample_rate, channels } = track.kind else {
         return Err(Error::Unsupported(format!("track {} isn't audio", track.id)));
     };
@@ -598,7 +608,7 @@ fn copied(track: &Track, name: String) -> Result<AudioTrack> {
 /// The frames of an MPEG audio, AC-3, E-AC-3 or DTS packet; other packets
 /// whole. An E-AC-3 frame keeps the dependent frames after it, a DTS frame
 /// its extension substream.
-fn split(codec: AudioCodec, data: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn split(codec: AudioCodec, data: &[u8]) -> Vec<&[u8]> {
     let length = |rest: &[u8]| -> Option<usize> {
         match codec {
             AudioCodec::Mp3 => crate::demuxer::mpeg_length(rest),
@@ -658,7 +668,7 @@ impl Reorder {
 }
 
 /// Samples per channel in each packet of a track.
-struct Sizes {
+pub(crate) struct Sizes {
     codec: AudioCodec,
     rate: u32,
     frame: u32,
@@ -669,7 +679,7 @@ struct Sizes {
 }
 
 impl Sizes {
-    fn new(track: &AudioTrack) -> Self {
+    pub(crate) fn new(track: &AudioTrack) -> Self {
         let pcm = crate::demuxer::pcm_format(&track.config).map_or(0, |(bits, _)| bits.div_ceil(8) * track.channels);
         let vorbis = (track.codec == AudioCodec::Vorbis)
             .then(|| crate::vorbis::Setup::parse(&track.config))
@@ -686,7 +696,7 @@ impl Sizes {
     }
 
     /// Samples in the packet `data`, `duration` long if its stream says.
-    fn samples(&mut self, data: &[u8], duration: i64) -> u32 {
+    pub(crate) fn samples(&mut self, data: &[u8], duration: i64) -> u32 {
         let counted = match self.codec {
             AudioCodec::Mp3 => crate::mpeg_audio::Header::parse(data).ok().map(|h| match (h.layer, h.lsf) {
                 (1, _) => 384,

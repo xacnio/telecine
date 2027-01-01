@@ -137,6 +137,7 @@ impl Split {
         let fps = frame_rate(&mut demuxer, video.id).unwrap_or(60);
         let mut demuxer = open_demuxer(&self.source)?;
         let mut tags = if self.keep_metadata { demuxer.metadata().to_vec() } else { Vec::new() };
+        let cover = demuxer.cover().filter(|_| self.keep_metadata).map(<[u8]>::to_vec);
         for (key, value) in &self.metadata {
             crate::metadata::set(&mut tags, key, value);
         }
@@ -150,6 +151,7 @@ impl Split {
             video: &video,
             audio: &audio,
             tags: &tags,
+            cover: cover.as_deref(),
             recorder: None,
             written: Vec::new(),
             bytes: 0,
@@ -239,6 +241,7 @@ struct Writer<'a> {
     video: &'a crate::Track,
     audio: &'a [crate::Track],
     tags: &'a [(String, String)],
+    cover: Option<&'a [u8]>,
     recorder: Option<PacketRecorder>,
     written: Vec<SplitPart>,
     /// Bytes of the part being written.
@@ -286,6 +289,9 @@ impl Writer<'_> {
                 .fps(self.fps);
             for (key, value) in self.tags {
                 builder = builder.metadata(key, value);
+            }
+            if let Some(cover) = self.cover {
+                builder = builder.cover(cover);
             }
             self.recorder = Some(builder.start()?);
             self.bytes = 0;

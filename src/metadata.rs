@@ -1,6 +1,7 @@
 //! File tags such as the title, artist and comment: read from MP4, MOV and
 //! Matroska, written into MP4 and MOV (`udta`/`meta`/`ilst`, as players read
-//! them) and Matroska (the segment's title and its `Tags`).
+//! them) and Matroska (the segment's title and its `Tags`). A cover picture
+//! goes with them as the `covr` item.
 //!
 //! Keys are lowercase: `title`, `artist`, `album_artist`, `album`,
 //! `comment`, `date`, `genre`, `composer`, `encoder`, `description`,
@@ -51,8 +52,8 @@ pub(crate) fn set(tags: &mut Vec<(String, String)>, key: &str, value: &str) {
     }
 }
 
-/// A `udta` box holding `tags` as an iTunes-style `meta`/`ilst`.
-fn udta(tags: &[(String, String)]) -> Vec<u8> {
+/// A `udta` box holding `tags` and `cover` as an iTunes-style `meta`/`ilst`.
+fn udta(tags: &[(String, String)], cover: Option<&[u8]>) -> Vec<u8> {
     let mut b = Boxes::default();
     let udta = b.open(b"udta");
     let meta = b.full(b"meta", 0, 0);
@@ -84,10 +85,69 @@ fn udta(tags: &[(String, String)]) -> Vec<u8> {
             }
         }
     }
+    if let Some(cover) = cover {
+        let item = b.open(b"covr");
+        let data = b.open(b"data");
+        b.u32(match image_mime(cover) {
+            "image/jpeg" => 13,
+            "image/png" => 14,
+            "image/bmp" => 27,
+            _ => 0,
+        });
+        b.u32(0);
+        b.raw(cover);
+        b.close(data);
+        b.close(item);
+    }
     b.close(ilst);
     b.close(meta);
     b.close(udta);
     b.data
+}
+
+/// The MIME type of a picture by its first bytes: JPEG, PNG, BMP, GIF or
+/// WebP, else `application/octet-stream`.
+pub(crate) fn image_mime(data: &[u8]) -> &'static str {
+    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if data.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if data.starts_with(b"BM") {
+        "image/bmp"
+    } else if data.starts_with(b"GIF8") {
+        "image/gif"
+    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// The file name extension for a picture's MIME type.
+pub(crate) fn image_extension(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/bmp" => "bmp",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "jpg",
+    }
+}
+
+/// The cover picture of an MP4 or MOV `moov` body: the first `covr` item.
+pub(crate) fn cover_from_moov(moov: &[u8]) -> Option<Vec<u8>> {
+    let udta = find(moov, b"udta")?;
+    let meta = find(&udta[8..], b"meta")?;
+    let body = if meta.get(16..20) == Some(b"hdlr") { &meta[12..] } else { &meta[8..] };
+    let ilst = find(body, b"ilst")?;
+    let covr = find(&ilst[8..], b"covr")?;
+    let data = find(&covr[8..], b"data")?;
+    data.get(16..).filter(|d| !d.is_empty()).map(<[u8]>::to_vec)
+}
+
+/// The cover picture an init segment carries.
+pub(crate) fn cover_from_init(init: &[u8]) -> Option<Vec<u8>> {
+    find(init, b"moov").and_then(|moov| cover_from_moov(&moov[8..]))
 }
 
 /// A `data` box of UTF-8 text.
@@ -100,8 +160,14 @@ fn data(b: &mut Boxes, value: &str) {
 }
 
 /// `init` (`ftyp` + `moov`) with `tags` in a `udta` at the end of its
-/// `moov`, in place of one it had; with none, without a `udta`.
+/// `moov`, in place of one it had, keeping the cover picture it had; with
+/// neither, without a `udta`.
 pub(crate) fn with_tags(init: &[u8], tags: &[(String, String)]) -> Vec<u8> {
+    with_tags_and_cover(init, tags, cover_from_init(init).as_deref())
+}
+
+/// `init` with `tags` and `cover` in a `udta`, in place of one it had.
+pub(crate) fn with_tags_and_cover(init: &[u8], tags: &[(String, String)], cover: Option<&[u8]>) -> Vec<u8> {
     let mut out = Vec::with_capacity(init.len() + 256);
     for (kind, _, item) in children(init) {
         if &kind != b"moov" {
@@ -114,8 +180,8 @@ pub(crate) fn with_tags(init: &[u8], tags: &[(String, String)]) -> Vec<u8> {
                 body.extend_from_slice(child);
             }
         }
-        if !tags.is_empty() {
-            body.extend_from_slice(&udta(tags));
+        if !tags.is_empty() || cover.is_some() {
+            body.extend_from_slice(&udta(tags, cover));
         }
         out.extend_from_slice(&(body.len() as u32 + 8).to_be_bytes());
         out.extend_from_slice(b"moov");
@@ -252,5 +318,15 @@ mod tests {
         assert_eq!(children(&moov[8..]).filter(|(k, ..)| k == b"udta").count(), 1);
         assert!(from_init(&with_tags(&init, &[])).is_empty());
         assert_eq!(with_tags(&init, &[]).len(), b.data.len() - 8);
+
+        // A cover goes with the tags, and stays when the tags change.
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 0xff, 0xd9];
+        let covered = with_tags_and_cover(&init, &tags, Some(&jpeg));
+        assert_eq!(from_init(&covered), from_init(&init));
+        assert_eq!(cover_from_init(&covered).as_deref(), Some(&jpeg[..]));
+        let retagged = with_tags(&covered, &[("title".into(), "B".into())]);
+        assert_eq!(cover_from_init(&retagged).as_deref(), Some(&jpeg[..]));
+        assert_eq!(from_init(&retagged), [("title".to_string(), "B".to_string())]);
+        assert_eq!(cover_from_init(&with_tags_and_cover(&retagged, &[], None)), None);
     }
 }

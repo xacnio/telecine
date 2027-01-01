@@ -1,4 +1,5 @@
-//! What a media file holds, thumbnails, animations and audio waveforms.
+//! What a media file holds, thumbnails, frames as pictures, animations and
+//! audio waveforms.
 
 use std::io::Read;
 use std::path::Path;
@@ -8,9 +9,13 @@ use crate::clock::HNS_PER_SEC;
 use crate::error::{Error, Result};
 use crate::image::Picture;
 
+mod frames;
 mod portable;
 #[cfg(windows)]
 mod windows;
+
+pub use frames::{Frames, FramesStats};
+pub(crate) use frames::Pattern;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use portable::{animation, probe, thumbnail, thumbnail_sheet, waveform};
@@ -66,6 +71,12 @@ pub struct AudioInfo {
     pub bitrate: u64,
     /// The track's title, when the file has one.
     pub name: Option<String>,
+}
+
+/// The cover picture of `path` as the file holds it, JPEG or PNG: see
+/// [`Demuxer::cover`](crate::Demuxer::cover). `None` when it has none.
+pub fn cover(path: impl AsRef<Path>) -> Result<Option<Vec<u8>>> {
+    Ok(crate::demuxer::open_demuxer(path.as_ref())?.cover().map(<[u8]>::to_vec))
 }
 
 /// Tiles `columns` x `rows` frames from evenly through `duration` (100 ns)

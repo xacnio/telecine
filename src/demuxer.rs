@@ -340,6 +340,21 @@ impl<R: Read> Demuxer<R> {
         }
     }
 
+    /// The file's cover picture, as its bytes (JPEG or PNG, as the file
+    /// holds it): the `covr` item of MP4 and MOV, the picture attached to
+    /// Matroska (the one named `cover`, else the first picture), the
+    /// `APIC` of an MP3's ID3v2 tag or the PICTURE block of FLAC, the front
+    /// cover where there are several. `None` for other formats.
+    pub fn cover(&self) -> Option<&[u8]> {
+        match &self.format {
+            Format::Mp4(mp4) => mp4.cover.as_deref(),
+            Format::Mkv(mkv) => mkv.cover.as_deref(),
+            Format::Audio(audio) => audio.cover.as_deref(),
+            Format::Flac(flac) => flac.cover.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Goes up whenever [`tracks`](Self::tracks) changes: a new PMT or
     /// `moov`, or a size or format learned from the stream.
     pub fn tracks_version(&self) -> u32 {
@@ -1890,6 +1905,7 @@ struct Mp4 {
     duration: Option<i64>,
     /// The file's tags.
     metadata: Vec<(String, String)>,
+    cover: Option<Vec<u8>>,
 }
 
 impl Mp4 {
@@ -2045,6 +2061,7 @@ impl Mp4 {
         self.cursor = 0;
         self.duration = movie_duration(body);
         self.metadata = crate::metadata::from_moov(body);
+        self.cover = crate::metadata::cover_from_moov(body);
         let mut defaults = HashMap::new();
         if let Some(mvex) = find(body, b"mvex") {
             for (_, _, trex) in children(&mvex[8..]).filter(|(kind, ..)| kind == b"trex") {

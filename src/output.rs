@@ -127,6 +127,20 @@ impl Container {
     }
 }
 
+/// What a file holds besides its tracks: its tags and a cover picture.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FileTags {
+    pub tags: Vec<(String, String)>,
+    /// JPEG or PNG.
+    pub cover: Option<Vec<u8>>,
+}
+
+impl From<Vec<(String, String)>> for FileTags {
+    fn from(tags: Vec<(String, String)>) -> Self {
+        Self { tags, cover: None }
+    }
+}
+
 /// A file being written, in any container.
 pub(crate) enum FileSink {
     Mp4(Mp4File),
@@ -425,6 +439,8 @@ pub(crate) struct Outputs {
     pub ended_stream: Option<StreamStats>,
     /// Tags written into files.
     metadata: Vec<(String, String)>,
+    /// A cover picture written into files.
+    cover: Option<Vec<u8>>,
 }
 
 impl Outputs {
@@ -449,17 +465,22 @@ impl Outputs {
             stream_info: None,
             ended_stream: None,
             metadata: Vec::new(),
+            cover: None,
         })
     }
 
-    /// Tags for the files, in the init segment's `moov`.
-    pub fn with_metadata(mut self, metadata: Vec<(String, String)>) -> Self {
-        self.metadata = metadata;
+    /// Tags for the files, and a cover picture, in the init segment's `moov`.
+    pub fn with_metadata(mut self, metadata: impl Into<FileTags>) -> Self {
+        let FileTags { tags, cover } = metadata.into();
+        (self.metadata, self.cover) = (tags, cover);
         self
     }
 
     pub fn init(&mut self, data: Vec<u8>) -> Result<()> {
-        let data = if self.metadata.is_empty() { data } else { crate::metadata::with_tags(&data, &self.metadata) };
+        let data = match (self.metadata.is_empty(), &self.cover) {
+            (true, None) => data,
+            (_, cover) => crate::metadata::with_tags_and_cover(&data, &self.metadata, cover.as_deref()),
+        };
         self.init = Some(Arc::new(data));
         if let Some(path) = self.pending.take() {
             self.open(&path)?;
