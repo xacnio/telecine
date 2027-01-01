@@ -31,7 +31,7 @@ impl Default for Shown {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Layout {
     pub codec: VideoCodec,
-    /// 8, or 10.
+    /// 8, or 10; up to 14 for H.264 on the CPU.
     pub bit_depth: u8,
     /// Coded size.
     pub width: u32,
@@ -48,6 +48,10 @@ pub(crate) trait Accel {
 
     /// Whether it takes monochrome (4:0:0) H.264 as well as 4:2:0.
     const MONOCHROME: bool = false;
+
+    /// Whether it takes H.264 of every bit depth and chroma format, not
+    /// only 8-bit 4:2:0.
+    const HIGH: bool = false;
 
     /// Whether gaps in H.264 `frame_num` become reference frames that were
     /// never decoded (8.2.5.2), in slot `usize::MAX`.

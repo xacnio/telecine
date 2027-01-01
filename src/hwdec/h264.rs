@@ -119,6 +119,8 @@ struct Pending {
 pub(crate) struct State {
     sps: Vec<Option<Sps>>,
     pps: Vec<Option<Pps>>,
+    /// Each PPS as sent: 4:4:4 sequences read more scaling lists from it.
+    pps_nals: Vec<Vec<u8>>,
     /// PPS ids last sent with slice groups (FMO), which aren't decoded.
     fmo: Vec<bool>,
     dpb: Vec<Frame>,
@@ -145,6 +147,7 @@ impl Default for State {
         Self {
             sps: vec![None; 32],
             pps: vec![None; 256],
+            pps_nals: vec![Vec::new(); 256],
             fmo: vec![false; 256],
             dpb: Vec::new(),
             pending: None,
@@ -181,11 +184,12 @@ impl State {
                 }
             }
             h264::PPS => {
-                if let Some((id, pps)) = h264::pps(nal)
+                if let Some((id, pps)) = h264::pps(nal).or_else(|| h264::pps_for(nal, 3))
                     && let Some(slot) = self.pps.get_mut(id as usize)
                 {
                     *slot = Some(pps);
                     self.fmo[id as usize] = false;
+                    self.pps_nals[id as usize] = nal.to_vec();
                 } else if let Some(id) = h264::fmo_pps(nal)
                     && let Some(slot) = self.pps.get_mut(id as usize)
                 {
@@ -198,10 +202,13 @@ impl State {
                 self.fresh = true;
             }
             kind if h264::is_slice(kind) => {
-                let Some((first_mb, _, _)) = h264::slice_start(nal) else {
+                let Some((first_mb, _, pps_id)) = h264::slice_start(nal) else {
                     return Ok(());
                 };
-                if first_mb == 0 {
+                // Colour planes coded apart each start from macroblock 0.
+                let sps = self.pps.get(pps_id as usize).and_then(|p| p.as_ref()).and_then(|p| self.sps.get(p.sps as usize)?.as_ref());
+                let later_plane = sps.is_some_and(|s| s.separate_planes) && h264::colour_plane(nal).is_some_and(|c| c > 0);
+                if first_mb == 0 && !later_plane {
                     self.finish(accel)?;
                     self.start(accel, nal, time)?;
                 }
@@ -238,15 +245,21 @@ impl State {
         let Some(sps) = self.sps.get(pps.sps as usize).and_then(Clone::clone) else {
             return Ok(());
         };
+        let pps = if sps.chroma_format == 3 {
+            h264::pps_for(&self.pps_nals[pps_id as usize], 3).map_or(pps, |p| p.1)
+        } else {
+            pps
+        };
         let intra = slice_type == h264::I || slice_type == h264::SI;
         if self.fresh && !idr && !intra {
             // Waits for a frame decoding can start from.
             return Ok(());
         }
         let chroma = sps.chroma_format == 1 || (A::MONOCHROME && sps.chroma_format == 0);
-        if !chroma || sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 {
+        if !A::HIGH && (!chroma || sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8) {
             return Err(Error::Unsupported("only 8-bit 4:2:0 H.264 is decoded here".into()));
         }
+        let bit_depth = if A::HIGH { sps.bit_depth_luma.max(sps.bit_depth_chroma) as u8 } else { 8 };
         let Some(header) = h264::slice(nal, &sps, &pps) else {
             return Ok(());
         };
@@ -256,7 +269,7 @@ impl State {
         let dpb_frames = sps.dpb_frames() as usize;
         let layout = Layout {
             codec: VideoCodec::H264,
-            bit_depth: 8,
+            bit_depth,
             width: sps.width(),
             height: sps.height(),
             count: (dpb_frames + 4).clamp(6, 24),
@@ -292,7 +305,7 @@ impl State {
                 transfer: sps.transfer,
                 matrix: sps.matrix,
             },
-            bit_depth: 8,
+            bit_depth,
         };
 
         let max_frame_num = 1u32 << sps.log2_max_frame_num;

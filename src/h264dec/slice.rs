@@ -10,105 +10,120 @@ use super::deblock::{self, SliceFilter};
 use super::inter::{self, Weighting};
 use super::intra::{self, Edges};
 use super::picture::*;
-use super::tables::{qp_chroma, NORM4, NORM8, ZIGZAG4, ZIGZAG8};
+use super::tables::{qp_chroma, FIELD4, FIELD8, NORM4, NORM8, ZIGZAG4, ZIGZAG8};
 use super::{idct, Error};
 use crate::h264::{self, Matrices, Pps, Slice, Sps};
 
 /// A reference picture as a slice sees it.
-#[derive(Clone)]
-pub(super) struct RefPic {
-    pub pic: Arc<Picture>,
+pub(super) struct RefPic<T> {
+    pub pic: Arc<Picture<T>>,
     pub id: u32,
     pub poc: i32,
     pub long: bool,
 }
 
+impl<T> Clone for RefPic<T> {
+    fn clone(&self) -> Self {
+        Self { pic: self.pic.clone(), id: self.id, poc: self.poc, long: self.long }
+    }
+}
+
 /// One slice to decode.
-pub(super) struct SliceJob {
+pub(super) struct SliceJob<T> {
     pub header: Slice,
     /// The NAL unit without emulation prevention, [`PADDING`] zeros after it.
     pub data: Vec<u8>,
-    pub lists: [Vec<RefPic>; 2],
+    pub lists: [Vec<RefPic<T>>; 2],
 }
 
 /// One picture to decode.
-pub(super) struct PictureJob {
-    pub pic: Arc<Picture>,
+pub(super) struct PictureJob<T> {
+    pub pic: Arc<Picture<T>>,
     pub sps: Arc<Sps>,
     pub pps: Arc<Pps>,
     pub poc: i32,
-    pub slices: Vec<SliceJob>,
+    pub slices: Vec<SliceJob<T>>,
     pub filters: Vec<SliceFilter>,
     /// What macroblocks no slice covers are copied from.
-    pub fallback: Option<Arc<Picture>>,
+    pub fallback: Option<Arc<Picture<T>>>,
 }
 
 /// Dequantisation factors: LevelScale shifted by qP / 6 for each list,
 /// qP and raster position.
 pub(super) struct Scales {
-    pub s4: [[[i32; 16]; 52]; 6],
-    pub s8: [[[i32; 64]; 52]; 2],
+    pub s4: [Vec<[i32; 16]>; 6],
+    pub s8: [Vec<[i32; 64]>; 6],
 }
 
 impl Scales {
-    pub fn new(m: &Matrices) -> Box<Self> {
-        let mut s = Box::new(Self { s4: [[[0; 16]; 52]; 6], s8: [[[0; 64]; 52]; 2] });
+    /// Factors for qP below `qps`.
+    pub fn new(m: &Matrices, qps: usize) -> Box<Self> {
+        let mut s = Box::new(Self { s4: Default::default(), s8: Default::default() });
         for list in 0..6 {
             let mut weight = [0i32; 16];
             for (k, &pos) in ZIGZAG4.iter().enumerate() {
                 weight[pos as usize] = m.l4[list][k] as i32;
             }
-            for qp in 0..52 {
-                for pos in 0..16 {
-                    let (i, j) = (pos / 4, pos % 4);
-                    let class = if i % 2 == 0 && j % 2 == 0 {
-                        0
-                    } else if i % 2 == 1 && j % 2 == 1 {
-                        1
-                    } else {
-                        2
-                    };
-                    s.s4[list][qp][pos] = (weight[pos] * NORM4[qp % 6][class] as i32) << (qp / 6);
-                }
-            }
+            s.s4[list] = (0..qps)
+                .map(|qp| {
+                    std::array::from_fn(|pos| {
+                        let (i, j) = (pos / 4, pos % 4);
+                        let class = if i % 2 == 0 && j % 2 == 0 {
+                            0
+                        } else if i % 2 == 1 && j % 2 == 1 {
+                            1
+                        } else {
+                            2
+                        };
+                        (weight[pos] * NORM4[qp % 6][class] as i32) << (qp / 6)
+                    })
+                })
+                .collect();
         }
-        for list in 0..2 {
+        for list in 0..6 {
             let mut weight = [0i32; 64];
             for (k, &pos) in ZIGZAG8.iter().enumerate() {
                 weight[pos as usize] = m.l8[list][k] as i32;
             }
-            for qp in 0..52 {
-                for pos in 0..64 {
-                    let (i, j) = (pos / 8, pos % 8);
-                    let class = if i % 4 == 0 && j % 4 == 0 {
-                        0
-                    } else if i % 2 == 1 && j % 2 == 1 {
-                        1
-                    } else if i % 4 == 2 && j % 4 == 2 {
-                        2
-                    } else if (i % 4 == 0 && j % 2 == 1) || (i % 2 == 1 && j % 4 == 0) {
-                        3
-                    } else if (i % 4 == 0 && j % 4 == 2) || (i % 4 == 2 && j % 4 == 0) {
-                        4
-                    } else {
-                        5
-                    };
-                    s.s8[list][qp][pos] = (weight[pos] * NORM8[qp % 6][class] as i32) << (qp / 6);
-                }
-            }
+            s.s8[list] = (0..qps)
+                .map(|qp| {
+                    std::array::from_fn(|pos| {
+                        let (i, j) = (pos / 8, pos % 8);
+                        let class = if i % 4 == 0 && j % 4 == 0 {
+                            0
+                        } else if i % 2 == 1 && j % 2 == 1 {
+                            1
+                        } else if i % 4 == 2 && j % 4 == 2 {
+                            2
+                        } else if (i % 4 == 0 && j % 2 == 1) || (i % 2 == 1 && j % 4 == 0) {
+                            3
+                        } else if (i % 4 == 0 && j % 4 == 2) || (i % 4 == 2 && j % 4 == 0) {
+                            4
+                        } else {
+                            5
+                        };
+                        (weight[pos] * NORM8[qp % 6][class] as i32) << (qp / 6)
+                    })
+                })
+                .collect();
         }
         s
     }
 }
 
 /// Per thread buffers kept from picture to picture.
-#[derive(Default)]
-pub(super) struct Scratch {
+pub(super) struct Scratch<T> {
     /// The bottom line of the macroblock row above, before deblocking.
-    top: [Vec<u8>; 3],
+    top: [Vec<T>; 3],
     /// CABAC mvd magnitudes of the whole picture's macroblocks.
     pub mvd: Vec<[[[u8; 2]; 16]; 2]>,
-    scales: Option<(Matrices, Box<Scales>)>,
+    scales: Option<(Matrices, usize, Box<Scales>)>,
+}
+
+impl<T> Default for Scratch<T> {
+    fn default() -> Self {
+        Self { top: Default::default(), mvd: Vec::new(), scales: None }
+    }
 }
 
 /// The macroblock as parsed.
@@ -143,7 +158,23 @@ pub(super) const L0: u8 = 1;
 pub(super) const L1: u8 = 2;
 pub(super) const BI: u8 = 3;
 
-pub(super) struct Mb {
+/// Dequantised coefficients of one colour plane in raster order: 4x4
+/// blocks by raster index (chroma blocks two to a row below 4:4:4), or
+/// 8x8 blocks, with the blocks that have any.
+pub(super) struct Res<C> {
+    pub b4: [[C; 16]; 16],
+    pub b8: [[C; 64]; 4],
+    pub coded: u16,
+    pub coded8: u8,
+}
+
+impl<C: Coef> Default for Res<C> {
+    fn default() -> Self {
+        Self { b4: [[C::default(); 16]; 16], b8: [[C::default(); 64]; 4], coded: 0, coded8: 0 }
+    }
+}
+
+pub(super) struct Mb<C> {
     pub kind: Kind,
     pub shape: u8,
     /// Lists each partition, or each 8x8 of P8X8, predicts from.
@@ -160,22 +191,16 @@ pub(super) struct Mb {
     /// Motion vector differences by partition and sub-partition (4 * 8x8 + sub).
     pub mvd: [[[i32; 2]; 16]; 2],
     pub cbp: u8,
-    /// Dequantised coefficients in raster order: luma 4x4 blocks by raster
-    /// index, or 8x8 blocks, and chroma blocks.
-    pub luma: [[i16; 16]; 16],
-    pub luma8: [[i16; 64]; 4],
-    pub chroma: [[[i16; 16]; 4]; 2],
-    /// Blocks with coefficients: luma 4x4 by raster index, luma 8x8,
-    /// chroma by plane.
-    pub coded: u16,
-    pub coded8: u8,
-    pub coded_c: [u8; 2],
+    /// Luma (or the colour plane coded), Cb, Cr.
+    pub res: [Res<C>; 3],
     pub pcm: Option<usize>,
     /// P_8x8ref0.
     pub ref0: bool,
+    /// TransformBypassModeFlag: levels are the residual.
+    pub bypass: bool,
 }
 
-impl Default for Mb {
+impl<C: Coef> Default for Mb<C> {
     fn default() -> Self {
         Self {
             kind: Kind::default(),
@@ -189,14 +214,10 @@ impl Default for Mb {
             refs: [[0; 4]; 2],
             mvd: [[[0; 2]; 16]; 2],
             cbp: 0,
-            luma: [[0; 16]; 16],
-            luma8: [[0; 64]; 4],
-            chroma: [[[0; 16]; 4]; 2],
-            coded: 0,
-            coded8: 0,
-            coded_c: [0; 2],
+            res: Default::default(),
             pcm: None,
             ref0: false,
+            bypass: false,
         }
     }
 }
@@ -221,17 +242,16 @@ pub(super) fn bad<T>() -> Result<T> {
 type Explicit = ([Vec<[(i32, i32); 3]>; 2], u32, u32);
 
 /// What a slice's decoding keeps for its whole length.
-pub(super) struct SliceState<'a> {
+pub(super) struct SliceState<'a, T> {
     pub header: &'a Slice,
     pub index: u32,
     pub kind: u32,
-    pub lists: &'a [Vec<RefPic>; 2],
+    pub lists: &'a [Vec<RefPic<T>>; 2],
     pub direct_spatial: bool,
     pub direct_8x8: bool,
     pub constrained_intra: bool,
     pub transform_8x8_mode: bool,
     pub chroma_offset: [i32; 2],
-    pub chroma: bool,
     pub explicit: Option<Explicit>,
     /// Implicit bi-prediction weights by reference pair.
     pub implicit: Option<Vec<[i32; 2]>>,
@@ -242,16 +262,37 @@ pub(super) struct SliceState<'a> {
 }
 
 /// The picture-wide side of decoding, and the macroblock being decoded.
-pub(super) struct Decoder<'a> {
-    pub job: &'a PictureJob,
-    pub pic: &'a Picture,
+pub(super) struct Decoder<'a, T: Sample> {
+    pub job: &'a PictureJob<T>,
+    pub pic: &'a Picture<T>,
     pub width: usize,
     pub height: usize,
+    /// Samples a line in luma and in chroma.
     pub stride: usize,
-    pub scratch: &'a mut Scratch,
+    pub cstride: usize,
+    pub scratch: &'a mut Scratch<T>,
     pub scales: *const Scales,
     /// Rows deblocked and published.
     pub finished: usize,
+    /// ChromaArrayType.
+    pub cat: u8,
+    /// Chroma subsampling shifts, and MbWidthC and MbHeightC.
+    pub sx: u32,
+    pub sy: u32,
+    pub cw: usize,
+    pub ch: usize,
+    /// Largest sample and QpBdOffset of luma and of chroma.
+    pub max: [i32; 2],
+    pub qp_off: [i32; 2],
+    /// The colour plane decoded when they are coded apart, else 0, and
+    /// where its macroblocks start.
+    pub colour: usize,
+    mb_base: usize,
+    /// qpprime_y_zero_transform_bypass_flag.
+    pub lossless: bool,
+    /// The macroblock is a field macroblock: coefficients come in field
+    /// scan order, CABAC takes field contexts.
+    pub field: bool,
     // The macroblock being decoded.
     pub addr: usize,
     pub mbx: usize,
@@ -263,7 +304,8 @@ pub(super) struct Decoder<'a> {
     pub mvd_cur: [[[u8; 2]; 16]; 2],
     /// Raster 4x4 blocks of the current macroblock whose motion is known.
     pub done: u16,
-    pub mb: Box<Mb>,
+    pub mb: Box<Mb<T::Coef>>,
+    /// QPY, below 0 only above 8 bits.
     pub qp: i32,
     pub last_dqp: bool,
 }
@@ -274,39 +316,56 @@ pub(super) const C: usize = 2;
 pub(super) const D: usize = 3;
 
 /// Decodes a whole picture; every row ends published, whatever happens.
-pub(super) fn decode_picture(job: &PictureJob, scratch: &mut Scratch) {
+pub(super) fn decode_picture<T: Sample>(job: &PictureJob<T>, scratch: &mut Scratch<T>) {
     let pic = &*job.pic;
     let (width, height) = (pic.width_mbs, pic.height_mbs);
-    let stride = width * 16;
+    let format = pic.format;
+    let (stride, cstride) = pic.strides();
     for (t, top) in scratch.top.iter_mut().enumerate() {
-        top.resize(if t == 0 { stride } else { stride / 2 }, 0);
+        top.resize(if t == 0 { stride } else { cstride }, T::default());
     }
     scratch.mvd.resize(width * height, Default::default());
+    let qp_off = format.depth.map(|d| 6 * (d as i32 - 8));
+    // qP reaches 51 + QpBdOffset, and 3 more for 4:2:2 chroma DC.
+    let qps = 55 + qp_off[0].max(qp_off[1]) as usize;
     let matrices = job.pps.matrices(&job.sps);
     let fresh = match &scratch.scales {
-        Some((m, _)) => m.l4 != matrices.l4 || m.l8 != matrices.l8,
+        Some((m, n, _)) => m.l4 != matrices.l4 || m.l8 != matrices.l8 || *n != qps,
         None => true,
     };
     if fresh {
-        let s = Scales::new(&matrices);
-        scratch.scales = Some((matrices, s));
+        let s = Scales::new(&matrices, qps);
+        scratch.scales = Some((matrices, qps, s));
     }
-    let scales: *const Scales = &*scratch.scales.as_ref().unwrap().1;
+    let scales: *const Scales = &*scratch.scales.as_ref().unwrap().2;
     // SAFETY: The picture is new to this thread and no one reads it yet.
     unsafe {
-        for m in pic.mbs.write(0..width * height) {
+        for m in pic.mbs.write(0..pic.mbs.len()) {
             m.slice = NONE;
         }
     }
+    let (sx, sy) = format.shift();
     let mut d = Decoder {
         job,
         pic,
         width,
         height,
         stride,
+        cstride,
         scratch,
         scales,
         finished: 0,
+        cat: format.array_type(),
+        sx,
+        sy,
+        cw: 16 >> sx,
+        ch: 16 >> sy,
+        max: format.depth.map(|d| (1 << d) - 1),
+        qp_off,
+        colour: 0,
+        mb_base: 0,
+        lossless: job.sps.transform_bypass,
+        field: false,
         addr: 0,
         mbx: 0,
         mby: 0,
@@ -318,37 +377,103 @@ pub(super) fn decode_picture(job: &PictureJob, scratch: &mut Scratch) {
         qp: 0,
         last_dqp: false,
     };
-    for (index, slice) in job.slices.iter().enumerate() {
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.slice(index as u32, slice)));
-        if run.is_err() {
+    for colour in 0..format.planes() {
+        d.colour = colour;
+        d.mb_base = colour * width * height;
+        d.finished = 0;
+        for (index, slice) in job.slices.iter().enumerate() {
+            if format.separate && slice.header.colour_plane as usize != colour {
+                continue;
+            }
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.slice(index as u32, slice)));
+            if run.is_err() {
+                break;
+            }
+        }
+        let rest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.finish_rows(height)));
+        if rest.is_err() {
             break;
         }
     }
-    let rest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.finish_rows(height)));
-    if rest.is_err() {
-        pic.publish(height);
-    }
+    pic.publish(height);
 }
 
-impl<'a> Decoder<'a> {
+impl<'a, T: Sample> Decoder<'a, T> {
     pub fn mbinfo(&self, addr: usize) -> &MbInfo {
+        let at = self.mb_base + addr;
         // SAFETY: Macroblocks of this picture are only written by this
         // thread, in `store`, never while a reference from here lives.
-        unsafe { &self.pic.mbs.read(addr..addr + 1)[0] }
+        unsafe { &self.pic.mbs.read(at..at + 1)[0] }
+    }
+
+    fn set_mbinfo(&self, addr: usize, m: MbInfo) {
+        let at = self.mb_base + addr;
+        // SAFETY: This thread alone writes the picture's macroblocks; no
+        // reference into them lives here.
+        unsafe { self.pic.mbs.write(at..at + 1)[0] = m };
     }
 
     pub fn nb(&self, n: usize) -> Option<&MbInfo> {
         self.nbs[n].map(|a| self.mbinfo(a))
     }
 
-    pub fn scales(&self) -> &Scales {
+    pub fn scales(&self) -> &'a Scales {
         // SAFETY: Points into `scratch`, unchanged while the picture decodes.
         unsafe { &*self.scales }
     }
 
-    fn slice(&mut self, index: u32, job: &'a SliceJob) {
+    /// Whether macroblocks code chroma apart from luma: 4:2:0 and 4:2:2.
+    #[inline(always)]
+    pub fn chroma(&self) -> bool {
+        self.cat == 1 || self.cat == 2
+    }
+
+    /// Colour planes coded like luma: three for 4:4:4, else one.
+    #[inline(always)]
+    pub fn luma_planes(&self) -> usize {
+        if self.cat == 3 { 3 } else { 1 }
+    }
+
+    /// Samples of decoding plane `p`: 0 luma or the colour plane coded
+    /// apart, 1 Cb, 2 Cr.
+    fn shared(&self, p: usize) -> &'a Shared<T> {
+        let pic: &'a Picture<T> = self.pic;
+        match if p == 0 { self.colour } else { p } {
+            0 => &pic.luma,
+            1 => &pic.cb,
+            _ => &pic.cr,
+        }
+    }
+
+    /// Macroblock width and height and the line stride of plane `p`.
+    #[inline(always)]
+    fn geometry(&self, p: usize) -> (usize, usize, usize) {
+        if p == 0 { (16, 16, self.stride) } else { (self.cw, self.ch, self.cstride) }
+    }
+
+    /// The current macroblock row of plane `p`, and where the macroblock
+    /// starts across it.
+    ///
+    /// # Safety
+    ///
+    /// No other slice of the row lives while this one does.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn row_mut(&self, p: usize) -> (&'a mut [T], usize) {
+        let (mw, mh, st) = self.geometry(p);
+        // SAFETY: The current row is not published; the caller keeps other
+        // slices of it away.
+        let rows = unsafe { self.shared(p).write(self.mby * mh * st..(self.mby + 1) * mh * st) };
+        (rows, self.mbx * mw)
+    }
+
+    /// Largest sample of plane `p`.
+    #[inline(always)]
+    fn max_of(&self, p: usize) -> i32 {
+        self.max[(p > 0) as usize]
+    }
+
+    fn slice(&mut self, index: u32, job: &'a SliceJob<T>) {
         let h = &job.header;
-        let sps = &*self.job.sps;
         let pps = &*self.job.pps;
         let total = self.width * self.height;
         let mut addr = h.first_mb as usize;
@@ -359,7 +484,7 @@ impl<'a> Decoder<'a> {
             return;
         };
         let qp = 26 + pps.init_qp_minus26 + h.qp_delta;
-        if !(0..=51).contains(&qp) {
+        if !(-self.qp_off[0]..=51).contains(&qp) {
             return;
         }
         self.qp = qp;
@@ -417,10 +542,10 @@ impl<'a> Decoder<'a> {
                 }
             }
         };
-        let _ = (result, sps);
+        let _ = result;
     }
 
-    fn slice_state(&self, index: u32, job: &'a SliceJob) -> Option<SliceState<'a>> {
+    fn slice_state(&self, index: u32, job: &'a SliceJob<T>) -> Option<SliceState<'a, T>> {
         let h = &job.header;
         let sps = &*self.job.sps;
         let pps = &*self.job.pps;
@@ -439,7 +564,6 @@ impl<'a> Decoder<'a> {
             constrained_intra: pps.constrained_intra_pred,
             transform_8x8_mode: pps.transform_8x8,
             chroma_offset: [pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset],
-            chroma: sps.chroma_format != 0,
             explicit: None,
             implicit: None,
             dist_scale: Vec::new(),
@@ -452,12 +576,15 @@ impl<'a> Decoder<'a> {
             }
         }
         if let Some(w) = &h.weights {
+            // Offsets count in 8-bit steps (8-449 to 8-451 with the High
+            // profiles' scaling).
+            let (ly, lc) = (self.qp_off[0] / 6, self.qp_off[1] / 6);
             let mut e: [Vec<[(i32, i32); 3]>; 2] = Default::default();
             for l in 0..lists_used {
                 for i in 0..lists[l].len() {
                     let luma = w.luma[l].get(i).copied().flatten().unwrap_or((1 << w.luma_log2_denom, 0));
                     let c = w.chroma[l].get(i).copied().flatten().unwrap_or([(1 << w.chroma_log2_denom, 0); 2]);
-                    e[l].push([luma, c[0], c[1]]);
+                    e[l].push([(luma.0, luma.1 << ly), (c[0].0, c[0].1 << lc), (c[1].0, c[1].1 << lc)]);
                 }
             }
             s.explicit = Some((e, w.luma_log2_denom, w.chroma_log2_denom));
@@ -492,7 +619,7 @@ impl<'a> Decoder<'a> {
 
     /// Sets up the macroblock at `addr`: neighbours, and the rows above
     /// finished.
-    fn start_mb(&mut self, s: &SliceState, addr: usize) -> Result<()> {
+    fn start_mb(&mut self, s: &SliceState<T>, addr: usize) -> Result<()> {
         let (x, y) = (addr % self.width, addr / self.width);
         self.finish_rows(y);
         if self.mbinfo(addr).slice != NONE {
@@ -513,17 +640,19 @@ impl<'a> Decoder<'a> {
         self.mvd_cur = Default::default();
         self.done = 0;
         let mb = &mut *self.mb;
-        mb.coded = 0;
-        mb.coded8 = 0;
-        mb.coded_c = [0; 2];
+        for r in &mut mb.res {
+            r.coded = 0;
+            r.coded8 = 0;
+        }
         mb.transform8 = false;
         mb.cbp = 0;
         mb.pcm = None;
+        mb.bypass = false;
         Ok(())
     }
 
     /// After parsing: motion, reconstruction, and the macroblock's data kept.
-    fn finish_mb(&mut self, s: &SliceState) -> Result<()> {
+    fn finish_mb(&mut self, s: &SliceState<T>) -> Result<()> {
         let kind = self.mb.kind;
         let intra = matches!(kind, Kind::INxN | Kind::I16 | Kind::Pcm);
         if !intra {
@@ -545,11 +674,11 @@ impl<'a> Decoder<'a> {
         if kind == Kind::Pcm {
             self.cur.qp = 0;
             self.cur.cbp = 0x2f;
-            self.cur.cbf = u32::MAX;
-            self.cur.totals = [16; 24];
+            self.cur.cbf = u64::MAX;
+            self.cur.totals = [16; 48];
             self.cur.nonzero = 0xffff;
         } else {
-            self.cur.qp = self.qp as u8;
+            self.cur.qp = self.qp as i8;
             self.cur.cbp = self.mb.cbp;
         }
         if intra {
@@ -558,9 +687,7 @@ impl<'a> Decoder<'a> {
         self.reconstruct(s)?;
         let addr = self.addr;
         self.scratch.mvd[addr] = self.mvd_cur;
-        // SAFETY: This thread alone writes the picture's macroblocks; no
-        // reference into them lives here.
-        unsafe { self.pic.mbs.write(addr..addr + 1)[0] = self.cur };
+        self.set_mbinfo(addr, self.cur);
         Ok(())
     }
 
@@ -568,39 +695,43 @@ impl<'a> Decoder<'a> {
     /// covered, keeps the bottom line for intra prediction, deblocks, and
     /// publishes the rows that are now final.
     pub fn finish_rows(&mut self, row: usize) {
+        let planes = if self.cat == 0 { 1 } else { 3 };
         while self.finished < row {
             let r = self.finished;
             self.conceal_row(r);
-            let stride = self.stride;
-            let cs = stride / 2;
-            // SAFETY: Rows from `r - 1` on are not published yet.
-            unsafe {
-                let line = (r * 16 + 15) * stride;
-                self.scratch.top[0].copy_from_slice(self.pic.luma.read(line..line + stride));
-                let cline = (r * 8 + 7) * cs;
-                self.scratch.top[1].copy_from_slice(self.pic.cb.read(cline..cline + cs));
-                self.scratch.top[2].copy_from_slice(self.pic.cr.read(cline..cline + cs));
+            for p in 0..planes {
+                let (_, mh, st) = self.geometry(p);
+                let line = (r * mh + mh - 1) * st;
+                // SAFETY: Rows from `r - 1` on are not published yet.
+                let src = unsafe { self.shared(p).read(line..line + st) };
+                self.scratch.top[p].copy_from_slice(src);
             }
+            let (stride, cs, ch) = (self.stride, self.cstride, self.ch);
             let first = (r * 16).saturating_sub(4);
-            let cfirst = (r * 8).saturating_sub(4);
+            let cfirst = (r * ch).saturating_sub(4);
+            let w = self.width;
+            let base = self.mb_base;
             // SAFETY: As above; nothing else of these rows is borrowed.
             unsafe {
-                let w = self.width;
-                let row = self.pic.mbs.read(r * w..(r + 1) * w);
-                let above = (r > 0).then(|| self.pic.mbs.read((r - 1) * w..r * w));
+                let row = self.pic.mbs.read(base + r * w..base + (r + 1) * w);
+                let above = (r > 0).then(|| self.pic.mbs.read(base + (r - 1) * w..base + r * w));
+                let chroma = |p: usize| {
+                    if planes == 3 { self.shared(p).write(cfirst * cs..(r + 1) * ch * cs) } else { Default::default() }
+                };
                 let mut rows = deblock::Rows {
-                    luma: self.pic.luma.write(first * stride..(r + 1) * 16 * stride),
-                    cb: self.pic.cb.write(cfirst * cs..(r + 1) * 8 * cs),
-                    cr: self.pic.cr.write(cfirst * cs..(r + 1) * 8 * cs),
-                    luma_top: r * 16 - first,
-                    chroma_top: r * 8 - cfirst,
-                    stride,
-                    chroma: self.job.sps.chroma_format != 0,
+                    planes: [self.shared(0).write(first * stride..(r + 1) * 16 * stride), chroma(1), chroma(2)],
+                    top: [r * 16 - first, r * ch - cfirst],
+                    stride: [stride, cs],
+                    chroma: self.cat,
+                    shift: (self.sx, self.sy),
+                    depth: self.pic.format.depth,
                 };
                 deblock::filter_row(&mut rows, w, row, above, &self.job.filters);
             }
             self.finished = r + 1;
-            self.pic.publish(if self.finished == self.height { self.height } else { r });
+            if !self.pic.format.separate {
+                self.pic.publish(if self.finished == self.height { self.height } else { r });
+            }
         }
     }
 
@@ -608,7 +739,7 @@ impl<'a> Decoder<'a> {
     /// picture, or grey.
     fn conceal_row(&mut self, r: usize) {
         let w = self.width;
-        let stride = self.stride;
+        let planes = if self.cat == 0 { 1 } else { 3 };
         for x in 0..w {
             let addr = r * w + x;
             if self.mbinfo(addr).slice != NONE {
@@ -618,29 +749,24 @@ impl<'a> Decoder<'a> {
             if let Some(f) = fallback {
                 f.wait(r + 1);
             }
-            // SAFETY: Row `r` is not published; the fallback's row is final.
-            unsafe {
-                let luma = self.pic.luma.write(r * 16 * stride..(r + 1) * 16 * stride);
-                for line in 0..16 {
-                    let at = line * stride + x * 16;
-                    match fallback {
-                        Some(f) => luma[at..at + 16].copy_from_slice(f.luma.read((r * 16 + line) * stride + x * 16..(r * 16 + line) * stride + x * 16 + 16)),
-                        None => luma[at..at + 16].fill(128),
-                    }
-                }
-                let cs = stride / 2;
-                for (plane, src) in [(&self.pic.cb, fallback.map(|f| &f.cb)), (&self.pic.cr, fallback.map(|f| &f.cr))] {
-                    let c = plane.write(r * 8 * cs..(r + 1) * 8 * cs);
-                    for line in 0..8 {
-                        let at = line * cs + x * 8;
+            for p in 0..planes {
+                let (mw, mh, st) = self.geometry(p);
+                let grey = T::of((self.max_of(p) + 1) >> 1);
+                let plane = if p == 0 { self.colour } else { p };
+                // SAFETY: Row `r` is not published; the fallback's row is final.
+                unsafe {
+                    let dst = self.shared(p).write(r * mh * st..(r + 1) * mh * st);
+                    let src = fallback.map(|f| f.plane(plane).read(r * mh * st..(r + 1) * mh * st));
+                    for line in 0..mh {
+                        let at = line * st + x * mw;
                         match src {
-                            Some(s) => c[at..at + 8].copy_from_slice(s.read((r * 8 + line) * cs + x * 8..(r * 8 + line) * cs + x * 8 + 8)),
-                            None => c[at..at + 8].fill(128),
+                            Some(s) => dst[at..at + mw].copy_from_slice(&s[at..at + mw]),
+                            None => dst[at..at + mw].fill(grey),
                         }
                     }
                 }
-                self.pic.mbs.write(addr..addr + 1)[0] = MbInfo { slice: NONE - 1, flags: INTRA | CONCEALED, ..MbInfo::default() };
             }
+            self.set_mbinfo(addr, MbInfo { slice: NONE - 1, flags: INTRA | CONCEALED, ..MbInfo::default() });
         }
     }
 
@@ -739,7 +865,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// 8.4.1: motion vectors and reference indices of the macroblock.
-    fn motion(&mut self, s: &SliceState) -> Result<()> {
+    fn motion(&mut self, s: &SliceState<T>) -> Result<()> {
         let kind = self.mb.kind;
         match kind {
             Kind::PSkip => {
@@ -757,13 +883,12 @@ impl<'a> Decoder<'a> {
             }
             _ => {
                 let shape = self.mb.shape;
-                let parts: &[(usize, usize, usize, usize)] = match shape {
-                    P16X16 => &[(0, 0, 4, 4)],
-                    P16X8 => &[(0, 0, 4, 2), (0, 2, 4, 2)],
-                    P8X16 => &[(0, 0, 2, 4), (2, 0, 2, 4)],
-                    _ => &[(0, 0, 2, 2), (2, 0, 2, 2), (0, 2, 2, 2), (2, 2, 2, 2)],
+                let parts = PARTS[shape as usize];
+                let spatial = if shape == P8X8 && self.mb.subs.contains(&SDIRECT) && s.direct_spatial {
+                    self.spatial_refs(s)
+                } else {
+                    None
                 };
-                let spatial = if shape == P8X8 && self.mb.subs.contains(&SDIRECT) && s.direct_spatial { self.spatial_refs(s) } else { None };
                 for (p, &(x, y, w, h)) in parts.iter().enumerate() {
                     if shape == P8X8 {
                         let sub = self.mb.subs[p];
@@ -771,15 +896,9 @@ impl<'a> Decoder<'a> {
                             self.direct(s, p, spatial)?;
                             continue;
                         }
-                        let subparts: &[(usize, usize, usize, usize)] = match sub {
-                            S8X8 => &[(0, 0, 2, 2)],
-                            S8X4 => &[(0, 0, 2, 1), (0, 1, 2, 1)],
-                            S4X8 => &[(0, 0, 1, 2), (1, 0, 1, 2)],
-                            _ => &[(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)],
-                        };
                         let pred = self.mb.preds[p];
                         let refs = [0, 1].map(|l| if pred & (1 << l) != 0 { self.mb.refs[l][p] } else { -1 });
-                        for (k, &(sx, sy, sw, sh)) in subparts.iter().enumerate() {
+                        for (k, &(sx, sy, sw, sh)) in SUB_PARTS[sub as usize].iter().enumerate() {
                             let mut mvs = [[0i16; 2]; 2];
                             for l in 0..2 {
                                 if refs[l] >= 0 {
@@ -814,7 +933,7 @@ impl<'a> Decoder<'a> {
 
     /// 8.4.1.2.2: the reference indices and predictors of spatial direct
     /// prediction, for the whole macroblock; `None` in temporal mode.
-    fn spatial_refs(&self, s: &SliceState) -> Option<([i8; 2], [[i16; 2]; 2])> {
+    fn spatial_refs(&self, s: &SliceState<T>) -> Option<([i8; 2], [[i16; 2]; 2])> {
         if !s.direct_spatial {
             return None;
         }
@@ -839,7 +958,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Direct prediction of the 8x8 `q`: spatial with `spatial`, else temporal.
-    fn direct(&mut self, s: &SliceState, q: usize, spatial: Option<([i8; 2], [[i16; 2]; 2])>) -> Result<()> {
+    fn direct(&mut self, s: &SliceState<T>, q: usize, spatial: Option<([i8; 2], [[i16; 2]; 2])>) -> Result<()> {
         let col = &s.lists[1].first().ok_or(Error::Bad)?.pic;
         let (qx, qy) = ((q & 1) * 2, (q >> 1) * 2);
         // Spatial prediction looks at the co-located block only to zero
@@ -850,7 +969,7 @@ impl<'a> Decoder<'a> {
         };
         let col_mb = if col_needed {
             col.wait(self.mby + 1);
-            Some(*col.mb(self.addr))
+            Some(*col.mb(self.colour, self.addr))
         } else {
             None
         };
@@ -911,61 +1030,87 @@ impl<'a> Decoder<'a> {
 
     // ---- Reconstruction ----
 
-    fn reconstruct(&mut self, s: &SliceState) -> Result<()> {
-        let (x, y) = (self.mbx, self.mby);
-        let stride = self.stride;
-        let cs = stride / 2;
+    fn reconstruct(&mut self, s: &SliceState<T>) -> Result<()> {
         let kind = self.mb.kind;
         if kind == Kind::Pcm {
-            let at = self.mb.pcm.ok_or(Error::Bad)?;
-            let job = self.job.slices.get(self.cur.slice as usize).ok_or(Error::Bad)?;
-            let data = &job.data[1..];
-            let need = if s.chroma { 384 } else { 256 };
-            let src = data.get(at..at + need).ok_or(Error::Bad)?;
-            // SAFETY: The current row is not published.
-            unsafe {
-                let luma = self.pic.luma.write(y * 16 * stride..(y + 1) * 16 * stride);
-                for r in 0..16 {
-                    luma[r * stride + x * 16..r * stride + x * 16 + 16].copy_from_slice(&src[r * 16..r * 16 + 16]);
-                }
-                for (p, plane) in [&self.pic.cb, &self.pic.cr].into_iter().enumerate() {
-                    let c = plane.write(y * 8 * cs..(y + 1) * 8 * cs);
-                    for r in 0..8 {
-                        let row = &mut c[r * cs + x * 8..r * cs + x * 8 + 8];
-                        if s.chroma {
-                            row.copy_from_slice(&src[256 + p * 64 + r * 8..256 + p * 64 + r * 8 + 8]);
-                        } else {
-                            row.fill(128);
-                        }
-                    }
-                }
-            }
-            return Ok(());
+            return self.pcm();
         }
         let intra = matches!(kind, Kind::INxN | Kind::I16);
         if intra {
-            self.intra_luma(s)?;
-            self.intra_chroma(s);
+            for p in 0..self.luma_planes() {
+                self.intra_luma(s, p)?;
+            }
+            if self.chroma() {
+                self.intra_chroma(s);
+            }
         } else {
             self.inter_pred(s);
-            self.residual_luma();
-            self.residual_chroma(s);
+            for p in 0..self.luma_planes() {
+                self.residual_luma(p);
+            }
+            if self.chroma() {
+                self.residual_chroma(None);
+            }
         }
         Ok(())
     }
 
+    /// I_PCM samples, read at the bit depth of each plane.
+    fn pcm(&mut self) -> Result<()> {
+        let at = self.mb.pcm.ok_or(Error::Bad)?;
+        let job = self.job.slices.get(self.cur.slice as usize).ok_or(Error::Bad)?;
+        let data = &job.data[1..];
+        let depth = self.pic.format.depth.map(|d| d as usize);
+        let planes = if self.cat == 0 { 1 } else { 3 };
+        let need = self.pcm_bytes();
+        let src = data.get(at..at + need).ok_or(Error::Bad)?;
+        let mut bit = 0usize;
+        for p in 0..planes {
+            let (mw, mh, st) = self.geometry(p);
+            let bits = if p == 0 { depth[0] } else { depth[1] };
+            // SAFETY: The current row is not published and nothing else borrows it.
+            let (rows, x) = unsafe { self.row_mut(p) };
+            for r in 0..mh {
+                for (i, v) in rows[r * st + x..r * st + x + mw].iter_mut().enumerate() {
+                    *v = if bits == 8 {
+                        T::of(src[bit / 8 + i] as i32)
+                    } else {
+                        T::of(read_bits(src, bit + i * bits, bits) as i32)
+                    };
+                }
+                bit += mw * bits;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bytes of I_PCM samples.
+    pub fn pcm_bytes(&self) -> usize {
+        let d = self.pic.format.depth.map(|d| d as usize);
+        (256 * d[0] + if self.cat == 0 { 0 } else { 2 * self.cw * self.ch * d[1] }) / 8
+    }
+
     /// Whether a neighbouring macroblock's samples may be used for intra
     /// prediction.
-    fn intra_ok(&self, s: &SliceState, n: usize) -> bool {
+    fn intra_ok(&self, s: &SliceState<T>, n: usize) -> bool {
         match self.nb(n) {
             Some(m) => !s.constrained_intra || m.intra(),
             None => false,
         }
     }
 
-    /// The edge samples of a luma block at sample (`bx`, `by`) in the
-    /// macroblock, `N` wide.
-    fn luma_edges<const N: usize, const N2: usize>(&self, s: &SliceState, luma: &[u8], bx: usize, by: usize, right_ok: bool) -> Edges<N, N2> {
+    /// The edge samples of a block of plane `p` at sample (`bx`, `by`) in
+    /// the macroblock, `N` wide, from the macroblock row `rows`.
+    #[allow(clippy::too_many_arguments)]
+    fn luma_edges<const N: usize, const N2: usize>(
+        &self,
+        s: &SliceState<T>,
+        p: usize,
+        rows: &[T],
+        bx: usize,
+        by: usize,
+        right_ok: bool,
+    ) -> Edges<T, N, N2> {
         let stride = self.stride;
         let x0 = self.mbx * 16 + bx;
         let has_left = bx > 0 || self.intra_ok(s, A);
@@ -976,24 +1121,21 @@ impl<'a> Decoder<'a> {
             (true, false) => self.intra_ok(s, B),
             (false, false) => self.intra_ok(s, D),
         };
-        let mut e = Edges { top: [0; N2], left: [0; N], corner: 0, has_top, has_left, has_corner };
-        let top_row = |x: usize| if by == 0 { self.scratch.top[0][x] } else { luma[(by - 1) * stride + x] };
+        let mut e = Edges { top: [T::default(); N2], left: [T::default(); N], corner: T::default(), has_top, has_left, has_corner };
+        let top = &self.scratch.top[p];
+        let top_row = |x: usize| if by == 0 { top[x] } else { rows[(by - 1) * stride + x] };
         if has_top {
             for (i, t) in e.top[..N].iter_mut().enumerate() {
                 *t = top_row(x0 + i);
             }
-            let has_right = if by == 0 && bx + N == 16 {
-                self.intra_ok(s, C)
-            } else {
-                right_ok
-            };
+            let has_right = if by == 0 && bx + N == 16 { self.intra_ok(s, C) } else { right_ok };
             for i in N..N2 {
                 e.top[i] = if has_right { top_row(x0 + i) } else { e.top[N - 1] };
             }
         }
         if has_left {
             for i in 0..N {
-                e.left[i] = luma[(by + i) * stride + x0 - 1];
+                e.left[i] = rows[(by + i) * stride + x0 - 1];
             }
         }
         if has_corner {
@@ -1002,22 +1144,29 @@ impl<'a> Decoder<'a> {
         e
     }
 
-    fn intra_luma(&mut self, s: &SliceState) -> Result<()> {
-        let (x, y) = (self.mbx, self.mby);
+    /// Intra prediction and residual of plane `p` coded as luma.
+    fn intra_luma(&mut self, s: &SliceState<T>, p: usize) -> Result<()> {
         let stride = self.stride;
+        let max = self.max_of(p);
         // SAFETY: The current row is not published and nothing else borrows it.
-        let luma = unsafe { self.pic.luma.write(y * 16 * stride..(y + 1) * 16 * stride) };
+        let (rows, x) = unsafe { self.row_mut(p) };
         match self.mb.kind {
             Kind::I16 => {
-                let e = self.luma_edges::<16, 16>(s, luma, 0, 0, false);
-                if self.mb.i16_mode == 3 && !(e.has_top && e.has_left && e.has_corner) || matches!(self.mb.i16_mode, 0) && !e.has_top || self.mb.i16_mode == 1 && !e.has_left {
+                let e = self.luma_edges::<16, 16>(s, p, rows, 0, 0, false);
+                let mode = self.mb.i16_mode;
+                if mode == 3 && !(e.has_top && e.has_left && e.has_corner) || mode == 0 && !e.has_top || mode == 1 && !e.has_left {
                     return bad();
                 }
-                intra::luma16(self.mb.i16_mode, &e, &mut luma[x * 16..], stride);
+                intra::luma16(mode, &e, &mut rows[x..], stride, max);
+                if self.mb.bypass {
+                    self.bypass_mb(p, &mut rows[x..], stride, 16, 16, (mode < 2).then_some(mode), max);
+                    return Ok(());
+                }
+                let res = &mut self.mb.res[p];
                 for blk in 0..16 {
-                    let at = (blk / 4) * 4 * stride + x * 16 + (blk % 4) * 4;
-                    if self.mb.coded & (1 << blk) != 0 {
-                        idct::add4x4(&mut luma[at..], stride, &mut self.mb.luma[blk]);
+                    if res.coded & (1 << blk) != 0 {
+                        let at = (blk / 4) * 4 * stride + x + (blk % 4) * 4;
+                        idct::add4x4(&mut rows[at..], stride, &mut res.b4[blk], max);
                     }
                 }
             }
@@ -1027,17 +1176,15 @@ impl<'a> Decoder<'a> {
                     // The 8x8 above right is decoded unless it is in this
                     // macroblock's right column or below.
                     let right_ok = by == 0 || q == 2;
-                    let e = self.luma_edges::<8, 16>(s, luma, bx, by, right_ok && !(q == 3));
+                    let e = self.luma_edges::<8, 16>(s, p, rows, bx, by, right_ok && q != 3);
                     let mode = self.cur.intra_modes[(by / 4) * 4 + bx / 4];
                     if !mode_ok(mode, &e) {
                         return bad();
                     }
                     let f = intra::filter8(&e);
-                    let at = by * stride + x * 16 + bx;
-                    intra::directional::<8, 16>(mode, &f, &mut luma[at..], stride);
-                    if self.mb.coded8 & (1 << q) != 0 {
-                        idct::add8x8(&mut luma[at..], stride, &mut self.mb.luma8[q]);
-                    }
+                    let at = by * stride + x + bx;
+                    intra::directional::<T, 8, 16>(mode, &f, &mut rows[at..], stride, (max + 1) >> 1);
+                    self.add8(p, q, &mut rows[at..], stride, mode, max);
                 }
             }
             _ => {
@@ -1045,122 +1192,165 @@ impl<'a> Decoder<'a> {
                     let (bx, by) = ((blk % 4) * 4, (blk / 4) * 4);
                     // Blocks whose above right neighbour comes later.
                     let right_ok = !matches!(blk, 5 | 7 | 11 | 13 | 15);
-                    let e = self.luma_edges::<4, 8>(s, luma, bx, by, right_ok);
+                    let e = self.luma_edges::<4, 8>(s, p, rows, bx, by, right_ok);
                     let mode = self.cur.intra_modes[blk];
                     if !mode_ok(mode, &e) {
                         return bad();
                     }
-                    let at = by * stride + x * 16 + bx;
-                    intra::directional::<4, 8>(mode, &e, &mut luma[at..], stride);
-                    if self.mb.coded & (1 << blk) != 0 {
-                        idct::add4x4(&mut luma[at..], stride, &mut self.mb.luma[blk]);
-                    }
+                    let at = by * stride + x + bx;
+                    intra::directional::<T, 4, 8>(mode, &e, &mut rows[at..], stride, (max + 1) >> 1);
+                    self.add4(p, blk, &mut rows[at..], stride, mode, max);
                 }
             }
         }
         Ok(())
     }
 
-    fn intra_chroma(&mut self, s: &SliceState) {
-        if !s.chroma {
-            self.grey_chroma();
+    /// Adds the residual of 4x4 block `blk` of plane `p`; `mode` is the
+    /// intra mode lossless blocks follow, above 1 for none.
+    #[inline(always)]
+    fn add4(&mut self, p: usize, blk: usize, dst: &mut [T], stride: usize, mode: u8, max: i32) {
+        let res = &mut self.mb.res[p];
+        if res.coded & (1 << blk) == 0 {
             return;
         }
-        let (x, y) = (self.mbx, self.mby);
-        let cs = self.stride / 2;
+        if self.mb.bypass {
+            let mut r: [i32; 16] = res.b4[blk].map(|c| c.get());
+            res.b4[blk] = Default::default();
+            idct::bypass(dst, stride, &mut r, 4, 4, (mode < 2).then_some(mode), max);
+        } else {
+            idct::add4x4(dst, stride, &mut res.b4[blk], max);
+        }
+    }
+
+    /// [`add4`](Self::add4) for 8x8 block `q`.
+    #[inline(always)]
+    fn add8(&mut self, p: usize, q: usize, dst: &mut [T], stride: usize, mode: u8, max: i32) {
+        let res = &mut self.mb.res[p];
+        if res.coded8 & (1 << q) == 0 {
+            return;
+        }
+        if self.mb.bypass {
+            let mut r: [i32; 64] = res.b8[q].map(|c| c.get());
+            res.b8[q] = [T::Coef::default(); 64];
+            idct::bypass(dst, stride, &mut r, 8, 8, (mode < 2).then_some(mode), max);
+        } else {
+            idct::add8x8(dst, stride, &mut res.b8[q], max);
+        }
+    }
+
+    /// A lossless residual of plane `p` over a whole `w` x `h` macroblock
+    /// of 4x4 blocks, for the modes that predict across it.
+    #[allow(clippy::too_many_arguments)]
+    fn bypass_mb(&mut self, p: usize, dst: &mut [T], stride: usize, w: usize, h: usize, dpcm: Option<u8>, max: i32) {
+        let res = &mut self.mb.res[p];
+        let mut r = [0i32; 256];
+        let across = w / 4;
+        for blk in 0..across * (h / 4) {
+            if res.coded & (1 << blk) == 0 {
+                continue;
+            }
+            let (bx, by) = ((blk % across) * 4, (blk / across) * 4);
+            for (k, c) in res.b4[blk].iter_mut().enumerate() {
+                r[(by + k / 4) * w + bx + k % 4] = c.get();
+                *c = T::Coef::default();
+            }
+        }
+        idct::bypass(dst, stride, &mut r[..w * h], w, h, dpcm, max);
+    }
+
+    /// Chroma prediction of 4:2:0 and 4:2:2, then the residual.
+    fn intra_chroma(&mut self, s: &SliceState<T>) {
+        if self.ch == 16 {
+            self.intra_chroma_sized::<16>(s);
+        } else {
+            self.intra_chroma_sized::<8>(s);
+        }
+    }
+
+    fn intra_chroma_sized<const H: usize>(&mut self, s: &SliceState<T>) {
+        let cs = self.cstride;
         let has_left = self.intra_ok(s, A);
         let has_top = self.intra_ok(s, B);
         let has_corner = self.intra_ok(s, D);
-        for p in 0..2 {
-            let plane = if p == 0 { &self.pic.cb } else { &self.pic.cr };
+        let max = self.max[1];
+        for p in 1..3 {
             // SAFETY: As in `intra_luma`.
-            let c = unsafe { plane.write(y * 8 * cs..(y + 1) * 8 * cs) };
-            let top = &self.scratch.top[1 + p];
-            let mut e = Edges { top: [0u8; 8], left: [0u8; 8], corner: 0, has_top, has_left, has_corner };
+            let (rows, x) = unsafe { self.row_mut(p) };
+            let top = &self.scratch.top[p];
+            let mut e = Edges { top: [T::default(); 8], left: [T::default(); H], corner: T::default(), has_top, has_left, has_corner };
             if has_top {
-                e.top.copy_from_slice(&top[x * 8..x * 8 + 8]);
+                e.top.copy_from_slice(&top[x..x + 8]);
             }
             if has_left {
-                for r in 0..8 {
-                    e.left[r] = c[r * cs + x * 8 - 1];
+                for (r, l) in e.left.iter_mut().enumerate() {
+                    *l = rows[r * cs + x - 1];
                 }
             }
             if has_corner {
-                e.corner = top[x * 8 - 1];
+                e.corner = top[x - 1];
             }
-            intra::chroma8(self.mb.chroma_mode, &e, &mut c[x * 8..], cs);
-            for blk in 0..4 {
-                if self.mb.coded_c[p] & (1 << blk) != 0 {
-                    let at = (blk / 2) * 4 * cs + x * 8 + (blk % 2) * 4;
-                    idct::add4x4(&mut c[at..], cs, &mut self.mb.chroma[p][blk]);
-                }
-            }
+            intra::chroma::<T, H, 8>(self.mb.chroma_mode, &e, &mut rows[x..], cs, max);
         }
+        let mode = self.mb.chroma_mode;
+        self.residual_chroma((mode == 1 || mode == 2).then(|| 2 - mode));
     }
 
-    fn grey_chroma(&mut self) {
-        let (x, y) = (self.mbx, self.mby);
-        let cs = self.stride / 2;
-        for plane in [&self.pic.cb, &self.pic.cr] {
-            // SAFETY: As in `intra_luma`.
-            let c = unsafe { plane.write(y * 8 * cs..(y + 1) * 8 * cs) };
-            for r in 0..8 {
-                c[r * cs + x * 8..r * cs + x * 8 + 8].fill(128);
-            }
-        }
-    }
-
-    fn residual_luma(&mut self) {
-        let (x, y) = (self.mbx, self.mby);
+    fn residual_luma(&mut self, p: usize) {
         let stride = self.stride;
+        let max = self.max_of(p);
+        let res = &self.mb.res[p];
+        if res.coded == 0 && res.coded8 == 0 {
+            return;
+        }
         // SAFETY: As in `intra_luma`.
-        let luma = unsafe { self.pic.luma.write(y * 16 * stride..(y + 1) * 16 * stride) };
+        let (rows, x) = unsafe { self.row_mut(p) };
         if self.mb.transform8 {
             for q in 0..4 {
-                if self.mb.coded8 & (1 << q) != 0 {
-                    let at = (q >> 1) * 8 * stride + x * 16 + (q & 1) * 8;
-                    idct::add8x8(&mut luma[at..], stride, &mut self.mb.luma8[q]);
-                }
+                let at = (q >> 1) * 8 * stride + x + (q & 1) * 8;
+                self.add8(p, q, &mut rows[at..], stride, 2, max);
             }
         } else {
             for blk in 0..16 {
-                if self.mb.coded & (1 << blk) != 0 {
-                    let at = (blk / 4) * 4 * stride + x * 16 + (blk % 4) * 4;
-                    idct::add4x4(&mut luma[at..], stride, &mut self.mb.luma[blk]);
-                }
+                let at = (blk / 4) * 4 * stride + x + (blk % 4) * 4;
+                self.add4(p, blk, &mut rows[at..], stride, 2, max);
             }
         }
     }
 
-    fn residual_chroma(&mut self, s: &SliceState) {
-        if !s.chroma {
-            self.grey_chroma();
-            return;
-        }
-        let (x, y) = (self.mbx, self.mby);
-        let cs = self.stride / 2;
-        for p in 0..2 {
-            if self.mb.coded_c[p] == 0 {
+    /// The residual of 4:2:0 and 4:2:2 chroma; `dpcm` is the direction
+    /// lossless intra blocks are summed in.
+    fn residual_chroma(&mut self, dpcm: Option<u8>) {
+        let cs = self.cstride;
+        let (cw, ch) = (self.cw, self.ch);
+        let max = self.max[1];
+        for p in 1..3 {
+            if self.mb.res[p].coded == 0 {
                 continue;
             }
-            let plane = if p == 0 { &self.pic.cb } else { &self.pic.cr };
             // SAFETY: As in `intra_luma`.
-            let c = unsafe { plane.write(y * 8 * cs..(y + 1) * 8 * cs) };
-            for blk in 0..4 {
-                if self.mb.coded_c[p] & (1 << blk) != 0 {
-                    let at = (blk / 2) * 4 * cs + x * 8 + (blk % 2) * 4;
-                    idct::add4x4(&mut c[at..], cs, &mut self.mb.chroma[p][blk]);
+            let (rows, x) = unsafe { self.row_mut(p) };
+            if self.mb.bypass {
+                self.bypass_mb(p, &mut rows[x..], cs, cw, ch, dpcm, max);
+                continue;
+            }
+            let res = &mut self.mb.res[p];
+            for blk in 0..ch / 2 {
+                if res.coded & (1 << blk) != 0 {
+                    let at = (blk / 2) * 4 * cs + x + (blk % 2) * 4;
+                    idct::add4x4(&mut rows[at..], cs, &mut res.b4[blk], max);
                 }
             }
         }
     }
 
     /// The weighting of a block predicted with references `refs`.
-    fn weighting(&self, s: &SliceState, refs: [i8; 2], plane: usize) -> Weighting {
+    fn weighting(&self, s: &SliceState<T>, refs: [i8; 2], plane: usize) -> Weighting {
         let (log_wd, w, o) = if let Some((e, luma_log, chroma_log)) = &s.explicit {
-            let get = |l: usize| if refs[l] >= 0 { e[l][refs[l] as usize][plane] } else { (1 << if plane == 0 { *luma_log } else { *chroma_log }, 0) };
+            let log = if plane == 0 { *luma_log } else { *chroma_log };
+            let get = |l: usize| if refs[l] >= 0 { e[l][refs[l] as usize][plane] } else { (1 << log, 0) };
             let (w0, w1) = (get(0), get(1));
-            (if plane == 0 { *luma_log } else { *chroma_log }, [w0.0, w1.0], [w0.1, w1.1])
+            (log, [w0.0, w1.0], [w0.1, w1.1])
         } else if let Some(t) = &s.implicit
             && refs[0] >= 0
             && refs[1] >= 0
@@ -1178,11 +1368,14 @@ impl<'a> Decoder<'a> {
 
     /// Inter prediction of the macroblock from the motion in `cur`, by the
     /// largest blocks sharing motion.
-    fn inter_pred(&mut self, s: &SliceState) {
+    fn inter_pred(&mut self, s: &SliceState<T>) {
         let mut blocks: [(usize, usize, usize, usize); 16] = [(0, 0, 0, 0); 16];
         let mut n = 0;
         let same = |c: &MbInfo, a: usize, b: usize| {
-            c.mv[0][a] == c.mv[0][b] && c.mv[1][a] == c.mv[1][b] && c.ref_idx[0][b8(a)] == c.ref_idx[0][b8(b)] && c.ref_idx[1][b8(a)] == c.ref_idx[1][b8(b)]
+            c.mv[0][a] == c.mv[0][b]
+                && c.mv[1][a] == c.mv[1][b]
+                && c.ref_idx[0][b8(a)] == c.ref_idx[0][b8(b)]
+                && c.ref_idx[1][b8(a)] == c.ref_idx[1][b8(b)]
         };
         let c = &self.cur;
         if (1..16).all(|b| same(c, 0, b)) {
@@ -1208,142 +1401,205 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn predict_block(&mut self, s: &SliceState, bx: usize, by: usize, w4: usize, h4: usize) {
+    fn predict_block(&mut self, s: &SliceState<T>, bx: usize, by: usize, w4: usize, h4: usize) {
         let blk = bx + 4 * by;
         let refs = [self.cur.ref_idx[0][b8(blk)], self.cur.ref_idx[1][b8(blk)]];
         let mvs = [self.cur.mv[0][blk], self.cur.mv[1][blk]];
         let (x, y) = (self.mbx * 16 + bx * 4, self.mby * 16 + by * 4);
         let (w, h) = (w4 * 4, h4 * 4);
-        let mut pred = [[0u8; 256]; 2];
-        let mut cpred = [[[0u8; 256]; 2]; 2];
+        let (sx, sy) = (self.sx, self.sy);
+        let mut pred = [[T::default(); 256]; 2];
+        let mut cpred = [[[T::default(); 256]; 2]; 2];
         let (pw, ph) = (self.width * 16, self.height * 16);
+        let cat = self.cat;
         for l in 0..2 {
             if refs[l] < 0 {
                 continue;
             }
             let r = &s.lists[l][refs[l] as usize];
             let mv = mvs[l];
-            // Rows the 6-tap filter reaches, as macroblock rows.
-            let bottom = (y as i32 + (mv[1] as i32 >> 2) + h as i32 + 3).clamp(0, ph as i32 - 1) as usize;
-            let bottom_c = ((y / 2) as i32 + (mv[1] as i32 >> 3) + (h / 2) as i32 + 1).clamp(0, ph as i32 / 2 - 1) as usize;
-            r.pic.wait((bottom / 16).max(bottom_c / 8) + 1);
-            let plane = inter::Plane { data: r.pic.luma_rows(), stride: self.stride, width: pw, height: ph };
-            inter::luma(&plane, x as i32, y as i32, mv, w, h, &mut pred[l]);
-            if s.chroma {
-                for (p, cpred) in cpred.iter_mut().enumerate() {
-                    let plane = inter::Plane { data: r.pic.chroma_rows(p), stride: self.stride / 2, width: pw / 2, height: ph / 2 };
-                    inter::chroma(&plane, (x / 2) as i32, (y / 2) as i32, mv, w / 2, h / 2, &mut cpred[l]);
+            let my = mv[1] as i32;
+            // Rows the 6-tap filter reaches, and chroma's, as macroblock rows.
+            let bottom = (y as i32 + (my >> 2) + h as i32 + 3).clamp(0, ph as i32 - 1) as usize / 16;
+            let cbottom = match cat {
+                1 => ((y / 2) as i32 + (my >> 3) + (h / 2) as i32 + 1).clamp(0, ph as i32 / 2 - 1) as usize / 8,
+                2 => (y as i32 + (my >> 2) + h as i32 + 1).clamp(0, ph as i32 - 1) as usize / 16,
+                _ => 0,
+            };
+            r.pic.wait(bottom.max(cbottom) + 1);
+            let plane = |p: usize| {
+                let (w, h, st) = if p == 0 { (pw, ph, self.stride) } else { (pw >> sx, ph >> sy, self.cstride) };
+                inter::Plane { data: r.pic.plane_rows(if p == 0 { self.colour } else { p }), stride: st, width: w, height: h }
+            };
+            inter::luma(&plane(0), x as i32, y as i32, mv, w, h, &mut pred[l], self.max[0]);
+            match cat {
+                3 => {
+                    for (p, cpred) in cpred.iter_mut().enumerate() {
+                        inter::luma(&plane(1 + p), x as i32, y as i32, mv, w, h, &mut cpred[l], self.max[1]);
+                    }
                 }
+                1 | 2 => {
+                    let mx = mv[0] as i32;
+                    let (ix, fx) = ((x / 2) as i32 + (mx >> 3), (mx & 7) as u32);
+                    let (iy, fy) = if sy == 1 {
+                        ((y / 2) as i32 + (my >> 3), (my & 7) as u32)
+                    } else {
+                        (y as i32 + (my >> 2), ((my & 3) << 1) as u32)
+                    };
+                    for (p, cpred) in cpred.iter_mut().enumerate() {
+                        inter::chroma(&plane(1 + p), ix, iy, fx, fy, w / 2, h >> sy, &mut cpred[l]);
+                    }
+                }
+                _ => {}
             }
         }
-        let stride = self.stride;
-        fn pick(p: &[[u8; 256]; 2], refs: [i8; 2], l: usize) -> Option<&[u8; 256]> {
+        fn pick<T>(p: &[[T; 256]; 2], refs: [i8; 2], l: usize) -> Option<&[T; 256]> {
             (refs[l] >= 0).then_some(&p[l])
         }
+        let stride = self.stride;
         // SAFETY: As in `intra_luma`.
-        unsafe {
-            let luma = self.pic.luma.write(self.mby * 16 * stride..(self.mby + 1) * 16 * stride);
-            let wt = self.weighting(s, refs, 0);
-            inter::combine(pick(&pred, refs, 0), pick(&pred, refs, 1), wt, w, h, &mut luma[by * 4 * stride + x..], stride);
-            if s.chroma {
-                let cs = stride / 2;
-                for (p, cpred) in cpred.iter().enumerate() {
-                    let plane = if p == 0 { &self.pic.cb } else { &self.pic.cr };
-                    let c = plane.write(self.mby * 8 * cs..(self.mby + 1) * 8 * cs);
-                    let wt = self.weighting(s, refs, 1 + p);
-                    inter::combine(pick(cpred, refs, 0), pick(cpred, refs, 1), wt, w / 2, h / 2, &mut c[by * 2 * cs + x / 2..], cs);
-                }
+        let (rows, _) = unsafe { self.row_mut(0) };
+        let wt = self.weighting(s, refs, 0);
+        inter::combine(pick(&pred, refs, 0), pick(&pred, refs, 1), wt, w, h, &mut rows[by * 4 * stride + x..], stride, self.max[0]);
+        if cat != 0 {
+            let cs = self.cstride;
+            let (cw, ch) = (w >> sx, h >> sy);
+            let at = ((by * 4) >> sy) * cs + (x >> sx);
+            for (p, cpred) in cpred.iter().enumerate() {
+                // SAFETY: As in `intra_luma`.
+                let (rows, _) = unsafe { self.row_mut(1 + p) };
+                let wt = self.weighting(s, refs, 1 + p);
+                inter::combine(pick(cpred, refs, 0), pick(cpred, refs, 1), wt, cw, ch, &mut rows[at..], cs, self.max[1]);
             }
         }
     }
 
     // ---- Residual helpers shared by both entropy coders ----
 
-    /// Chroma QP of plane `p` for the current QP.
-    pub fn qpc(&self, s: &SliceState, p: usize) -> usize {
-        qp_chroma((self.qp + s.chroma_offset[p]).clamp(0, 51)) as usize
+    /// QP'Y, the luma scale index.
+    #[inline(always)]
+    pub fn qp_luma(&self) -> usize {
+        (self.qp + self.qp_off[0]) as usize
+    }
+
+    /// QP'C of chroma plane `p` (0 Cb, 1 Cr) for the current QP.
+    pub fn qpc(&self, s: &SliceState<T>, p: usize) -> usize {
+        let off = self.qp_off[1];
+        (qp_chroma((self.qp + s.chroma_offset[p]).clamp(-off, 51)) + off) as usize
+    }
+
+    /// The scale index of plane `p` coded as luma.
+    pub fn qp_plane(&self, s: &SliceState<T>, p: usize) -> usize {
+        if p == 0 { self.qp_luma() } else { self.qpc(s, p - 1) }
     }
 
     /// Places a 4x4 block's levels, given in scanning order from scan
-    /// position `first`, dequantised with list `list`.
-    pub fn place4(&mut self, levels: &[i32], first: usize, list: usize, qp: usize, target: Target) {
+    /// position `first`, dequantised with list `list`, as block `blk` of
+    /// plane `p`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place4(&mut self, levels: &[i32], first: usize, list: usize, qp: usize, p: usize, blk: usize) {
+        let bypass = self.mb.bypass;
         let scale = &self.scales().s4[list][qp];
-        let mut out = [0i16; 16];
+        let scan = if self.field { &FIELD4 } else { &ZIGZAG4 };
+        let dst = &mut self.mb.res[p].b4[blk];
         for (k, &v) in levels.iter().enumerate() {
             if v != 0 {
-                let pos = ZIGZAG4[first + k] as usize;
-                out[pos] = (v.wrapping_mul(scale[pos]).wrapping_add(8) >> 4) as i16;
+                let pos = scan[first + k] as usize;
+                dst[pos] = T::Coef::set(if bypass { v } else { v.wrapping_mul(scale[pos]).wrapping_add(8) >> 4 });
             }
         }
-        match target {
-            Target::Luma(blk) => {
-                let dst = &mut self.mb.luma[blk];
-                for (d, o) in dst.iter_mut().zip(out).skip(first) {
-                    *d = o;
-                }
-                self.mb.coded |= 1 << blk;
-            }
-            Target::Chroma(p, blk) => {
-                let dst = &mut self.mb.chroma[p][blk];
-                for (d, o) in dst.iter_mut().zip(out).skip(first) {
-                    *d = o;
-                }
-                self.mb.coded_c[p] |= 1 << blk;
-            }
-        }
+        self.mb.res[p].coded |= 1 << blk;
     }
 
-    /// Places an 8x8 block's levels, in scanning order.
-    pub fn place8(&mut self, levels: &[i32; 64], q: usize, list: usize, qp: usize) {
+    /// Places an 8x8 block's levels, in scanning order, as block `q` of
+    /// plane `p`.
+    pub fn place8(&mut self, levels: &[i32; 64], q: usize, list: usize, qp: usize, p: usize) {
+        let bypass = self.mb.bypass;
         let scale = &self.scales().s8[list][qp];
-        let mut out = [0i16; 64];
+        let scan = if self.field { &FIELD8 } else { &ZIGZAG8 };
+        let dst = &mut self.mb.res[p].b8[q];
         for (k, &v) in levels.iter().enumerate() {
             if v != 0 {
-                let pos = ZIGZAG8[k] as usize;
-                out[pos] = (v.wrapping_mul(scale[pos]).wrapping_add(32) >> 6) as i16;
+                let pos = scan[k] as usize;
+                dst[pos] = T::Coef::set(if bypass { v } else { v.wrapping_mul(scale[pos]).wrapping_add(32) >> 6 });
             }
         }
-        self.mb.luma8[q] = out;
-        self.mb.coded8 |= 1 << q;
+        self.mb.res[p].coded8 |= 1 << q;
     }
 
-    /// The Intra_16x16 DC levels in scanning order, transformed into the
-    /// blocks.
-    pub fn place_luma_dc(&mut self, levels: &[i32; 16]) {
+    /// The Intra_16x16 DC levels of plane `p` in scanning order,
+    /// transformed into its blocks.
+    pub fn place_luma_dc(&mut self, s: &SliceState<T>, levels: &[i32; 16], p: usize) {
         let mut c = [0i32; 16];
+        let scan = if self.field { &FIELD4 } else { &ZIGZAG4 };
         for (k, &v) in levels.iter().enumerate() {
-            c[ZIGZAG4[k] as usize] = v;
+            c[scan[k] as usize] = v;
         }
-        let qp = self.qp as usize;
-        let scale = self.scales().s4[0][qp][0];
-        idct::luma_dc(&c, scale, &mut self.mb.luma);
+        let qp = self.qp_plane(s, p);
+        let scale = self.scales().s4[self.list4(p)][qp][0];
+        let res = &mut self.mb.res[p];
+        if self.mb.bypass {
+            for (b, &v) in res.b4.iter_mut().zip(&c) {
+                b[0] = T::Coef::set(v);
+            }
+        } else {
+            idct::luma_dc(&c, scale, &mut res.b4);
+        }
         for blk in 0..16 {
-            if self.mb.luma[blk][0] != 0 {
-                self.mb.coded |= 1 << blk;
+            if res.b4[blk][0] != T::Coef::default() {
+                res.coded |= 1 << blk;
             }
         }
     }
 
-    /// The chroma DC levels of plane `p`, transformed into its blocks.
-    pub fn place_chroma_dc(&mut self, s: &SliceState, levels: &[i32; 4], p: usize, intra: bool) {
+    /// The chroma DC levels of plane `p` (0 Cb, 1 Cr), 4 or 8 of them,
+    /// transformed into its blocks.
+    pub fn place_chroma_dc(&mut self, s: &SliceState<T>, levels: &[i32; 8], p: usize) {
         let qp = self.qpc(s, p);
-        let scale = self.scales().s4[if intra { 1 + p } else { 4 + p }][qp][0];
-        idct::chroma_dc(levels, scale, &mut self.mb.chroma[p]);
-        for blk in 0..4 {
-            if self.mb.chroma[p][blk][0] != 0 {
-                self.mb.coded_c[p] |= 1 << blk;
+        let list = self.list4(1 + p);
+        let scales = self.scales();
+        let (wide, bypass) = (self.ch == 16, self.mb.bypass);
+        let res = &mut self.mb.res[1 + p];
+        let blocks = &mut res.b4[..];
+        if bypass {
+            // c as it is: 2x2, or 4x2 from the levels by 8-330.
+            let c = if !wide {
+                [levels[0], levels[1], levels[2], levels[3], 0, 0, 0, 0]
+            } else {
+                [levels[0], levels[2], levels[1], levels[5], levels[3], levels[6], levels[4], levels[7]]
+            };
+            for (b, v) in blocks.iter_mut().zip(c) {
+                b[0] = T::Coef::set(v);
+            }
+        } else if !wide {
+            idct::chroma_dc(levels, scales.s4[list][qp][0], blocks);
+        } else {
+            idct::chroma_dc422(levels, scales.s4[list][qp + 3][0], blocks);
+        }
+        for blk in 0..4 << wide as usize {
+            if res.b4[blk][0] != T::Coef::default() {
+                res.coded |= 1 << blk;
             }
         }
     }
 
-    /// The 4x4 dequantisation list for luma or chroma plane `p` (0 luma).
-    pub fn list4(&self, plane: usize) -> usize {
+    /// The 4x4 dequantisation list for plane `p` (0 luma).
+    pub fn list4(&self, p: usize) -> usize {
         let intra = matches!(self.mb.kind, Kind::INxN | Kind::I16);
-        plane + if intra { 0 } else { 3 }
+        // Colour planes coded apart take the lists of their colour.
+        let p = if p == 0 { self.colour } else { p };
+        p + if intra { 0 } else { 3 }
+    }
+
+    /// The 8x8 dequantisation list for plane `p`.
+    pub fn list8(&self, p: usize) -> usize {
+        let intra = self.mb.kind == Kind::INxN;
+        let p = if p == 0 { self.colour } else { p };
+        2 * p + !intra as usize
     }
 
     /// Intra 4x4 and 8x8 prediction modes from the parsed flags (8.3.1.1, 8.3.2.1).
-    pub fn intra_modes(&mut self, s: &SliceState) -> Result<()> {
+    pub fn intra_modes(&mut self, s: &SliceState<T>) -> Result<()> {
         let t8 = self.mb.transform8;
         let count = if t8 { 4 } else { 16 };
         for i in 0..count {
@@ -1389,11 +1645,20 @@ impl<'a> Decoder<'a> {
     }
 }
 
+/// `n` bits at bit `at` of `data`, most significant first.
+fn read_bits(data: &[u8], at: usize, n: usize) -> u32 {
+    let mut v = 0u32;
+    for i in at..at + n {
+        v = v << 1 | (data[i / 8] >> (7 - i % 8)) as u32 & 1;
+    }
+    v
+}
+
 /// The syntax elements of inter prediction that the two entropy coders
 /// read differently. Positions are the partition's top left 4x4 block.
-pub(super) trait Elements {
-    fn ref_idx(&mut self, d: &Decoder, list: usize, bx: usize, by: usize, max: u32) -> Result<i8>;
-    fn mvd(&mut self, d: &Decoder, list: usize, bx: usize, by: usize) -> Result<[i32; 2]>;
+pub(super) trait Elements<T: Sample> {
+    fn ref_idx(&mut self, d: &Decoder<T>, list: usize, bx: usize, by: usize, max: u32) -> Result<i8>;
+    fn mvd(&mut self, d: &Decoder<T>, list: usize, bx: usize, by: usize) -> Result<[i32; 2]>;
 }
 
 /// Partitions of each shape in 4x4 blocks: x, y, width, height.
@@ -1415,9 +1680,9 @@ const SUB_PARTS: [&[(usize, usize, usize, usize)]; 4] = [
 /// Prediction lists of the two partitions of B 16x8 and 8x16 types.
 const B_PAIRS: [(u8, u8); 9] = [(L0, L0), (L1, L1), (L0, L1), (L1, L0), (L0, BI), (L1, BI), (BI, L0), (BI, L1), (BI, BI)];
 
-impl Decoder<'_> {
+impl<T: Sample> Decoder<'_, T> {
     /// Sets the macroblock up from mb_type `t` (Tables 7-11, 7-13, 7-14).
-    pub fn set_type(&mut self, s: &SliceState, t: u32) -> Result<()> {
+    pub fn set_type(&mut self, s: &SliceState<T>, t: u32) -> Result<()> {
         let mb = &mut *self.mb;
         mb.ref0 = false;
         let intra = match s.kind {
@@ -1468,7 +1733,7 @@ impl Decoder<'_> {
     }
 
     /// Sets 8x8 `q` up from sub_mb_type `t` (Tables 7-17, 7-18).
-    pub fn set_sub(&mut self, s: &SliceState, q: usize, t: u32) -> Result<()> {
+    pub fn set_sub(&mut self, s: &SliceState<T>, q: usize, t: u32) -> Result<()> {
         let mb = &mut *self.mb;
         let (sub, pred) = if s.kind == h264::P {
             if t > 3 {
@@ -1491,7 +1756,7 @@ impl Decoder<'_> {
 
     /// ref_idx and mvd of every partition (mb_pred and sub_mb_pred after
     /// the types).
-    pub fn inter_syntax<E: Elements>(&mut self, s: &SliceState, e: &mut E) -> Result<()> {
+    pub fn inter_syntax<E: Elements<T>>(&mut self, s: &SliceState<T>, e: &mut E) -> Result<()> {
         let shape = self.mb.shape;
         let split = shape == P8X8;
         let parts = PARTS[shape as usize];
@@ -1518,7 +1783,8 @@ impl Decoder<'_> {
                 if !used(self, p, l) {
                     continue;
                 }
-                let subs: &[(usize, usize, usize, usize)] = if split { SUB_PARTS[self.mb.subs[p] as usize] } else { &[(0, 0, w, h)] };
+                let subs: &[(usize, usize, usize, usize)] =
+                    if split { SUB_PARTS[self.mb.subs[p] as usize] } else { &[(0, 0, w, h)] };
                 for (k, &(sx, sy, sw, sh)) in subs.iter().enumerate() {
                     let (bx, by) = (x + sx, y + sy);
                     let mvd = e.mvd(self, l, bx, by)?;
@@ -1535,17 +1801,26 @@ impl Decoder<'_> {
         Ok(())
     }
 
-    pub fn apply_qp_delta(&mut self, dqp: i32) {
-        self.qp = (self.qp + dqp + 52) % 52;
+    /// mb_qp_delta: the new QPY (7-37), and whether the macroblock is
+    /// lossless.
+    pub fn apply_qp_delta(&mut self, dqp: i32) -> Result<()> {
+        let off = self.qp_off[0];
+        if dqp < -(26 + off / 2) || dqp > 25 + off / 2 {
+            return bad();
+        }
+        self.qp = (self.qp + dqp + 52 + 2 * off) % (52 + off) - off;
         self.last_dqp = dqp != 0;
+        self.mb.bypass = self.lossless && self.qp + off == 0;
+        Ok(())
     }
 
     /// Luma blocks with coefficients, for deblocking.
     pub fn finish_residual(&mut self) {
-        let mut nonzero = self.mb.coded;
+        let res = &self.mb.res[0];
+        let mut nonzero = res.coded;
         if self.mb.transform8 {
             for q in 0..4 {
-                if self.mb.coded8 & (1 << q) != 0 {
+                if res.coded8 & (1 << q) != 0 {
                     let first = (q & 1) * 2 + (q >> 1) * 8;
                     nonzero |= 0x33 << first;
                 }
@@ -1553,13 +1828,6 @@ impl Decoder<'_> {
         }
         self.cur.nonzero = nonzero;
     }
-}
-
-/// Where a 4x4 block's coefficients go.
-#[derive(Clone, Copy)]
-pub(super) enum Target {
-    Luma(usize),
-    Chroma(usize, usize),
 }
 
 fn add_mvd(mvp: [i16; 2], mvd: [i32; 2]) -> Result<[i16; 2]> {
@@ -1572,7 +1840,7 @@ fn add_mvd(mvp: [i16; 2], mvd: [i32; 2]) -> Result<[i16; 2]> {
 }
 
 /// Whether a 4x4 or 8x8 prediction mode has the samples it needs.
-fn mode_ok<const N: usize, const N2: usize>(mode: u8, e: &Edges<N, N2>) -> bool {
+fn mode_ok<T, const N: usize, const N2: usize>(mode: u8, e: &Edges<T, N, N2>) -> bool {
     match mode {
         0 | 3 | 7 => e.has_top,
         1 | 8 => e.has_left,
@@ -1582,7 +1850,7 @@ fn mode_ok<const N: usize, const N2: usize>(mode: u8, e: &Edges<N, N2>) -> bool 
 }
 
 /// 8.4.2.3.1: implicit weights of a reference pair.
-fn implicit_weights(poc: i32, r0: &RefPic, r1: &RefPic) -> [i32; 2] {
+fn implicit_weights<T>(poc: i32, r0: &RefPic<T>, r1: &RefPic<T>) -> [i32; 2] {
     let tb = (poc - r0.poc).clamp(-128, 127);
     let td = (r1.poc - r0.poc).clamp(-128, 127);
     if r0.long || r1.long || td == 0 {

@@ -123,6 +123,7 @@ fn nv12(d: &Decoded) -> Frame {
         height: h as u32,
         time: d.time,
         signal: d.signal,
+        bit_depth: 8,
         interlaced: d.interlaced,
         top_field_first: d.top_field_first,
     }
@@ -145,6 +146,7 @@ fn progressive(cur: &Frame, prev: Option<&Frame>, top_field_first: bool) -> Fram
         height: cur.height,
         time: cur.time,
         signal: cur.signal,
+        bit_depth: 8,
         interlaced: false,
         top_field_first: cur.top_field_first,
     }

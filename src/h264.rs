@@ -103,6 +103,8 @@ pub(crate) struct Sps {
     pub level: u8,
     pub chroma_format: u32,
     pub separate_planes: bool,
+    /// qpprime_y_zero_transform_bypass_flag: QP'Y 0 codes lossless.
+    pub transform_bypass: bool,
     pub bit_depth_luma: u32,
     pub bit_depth_chroma: u32,
     /// Lists after rule A; `None` when the SPS has none (flat).
@@ -229,6 +231,7 @@ pub(crate) fn sps(nal: &[u8]) -> Option<(u32, Sps)> {
     let level = b.bits(8)? as u8;
     let id = b.ue()?;
     let (mut chroma_format, mut separate_planes, mut bit_depth_luma, mut bit_depth_chroma) = (1, false, 8, 8);
+    let mut transform_bypass = false;
     let mut scaling = None;
     if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
         chroma_format = b.ue()?;
@@ -237,7 +240,7 @@ pub(crate) fn sps(nal: &[u8]) -> Option<(u32, Sps)> {
         }
         bit_depth_luma = b.ue_max(6)? + 8;
         bit_depth_chroma = b.ue_max(6)? + 8;
-        b.skip(1);
+        transform_bypass = b.bit()? == 1;
         if b.bit()? == 1 {
             let count = if chroma_format == 3 { 12 } else { 8 };
             let mut coded = Vec::with_capacity(count);
@@ -293,6 +296,7 @@ pub(crate) fn sps(nal: &[u8]) -> Option<(u32, Sps)> {
         level,
         chroma_format,
         separate_planes,
+        transform_bypass,
         bit_depth_luma,
         bit_depth_chroma,
         scaling,
@@ -382,6 +386,12 @@ pub(crate) fn fmo_pps(nal: &[u8]) -> Option<u32> {
 
 /// `(id, set)` of a PPS NAL unit. FMO (slice groups) is refused.
 pub(crate) fn pps(nal: &[u8]) -> Option<(u32, Pps)> {
+    pps_for(nal, 1)
+}
+
+/// [`pps`] for a sequence of chroma_format_idc `chroma_format`, which
+/// decides how many 8x8 scaling lists the PPS codes.
+pub(crate) fn pps_for(nal: &[u8], chroma_format: u32) -> Option<(u32, Pps)> {
     let data = rbsp(nal.get(1..)?);
     let b = &mut Bits::new(&data);
     let id = b.ue()?;
@@ -422,8 +432,7 @@ pub(crate) fn pps(nal: &[u8]) -> Option<(u32, Pps)> {
     if more_data(b, &data) {
         pps.transform_8x8 = b.bit()? == 1;
         if b.bit()? == 1 {
-            // 4:4:4 would code six 8x8 lists; only 4:2:0 is decoded.
-            let count = 6 + if pps.transform_8x8 { 2 } else { 0 };
+            let count = 6 + if !pps.transform_8x8 { 0 } else if chroma_format == 3 { 6 } else { 2 };
             for i in 0..count {
                 pps.scaling.push(scaling_list(b, if i < 6 { 16 } else { 64 })?);
             }
@@ -438,6 +447,16 @@ pub(crate) fn slice_start(nal: &[u8]) -> Option<(u32, u32, u32)> {
     let data = rbsp(nal.get(1..nal.len().min(16))?);
     let b = &mut Bits::new(&data);
     Some((b.ue()?, b.ue()? % 5, b.ue()?))
+}
+
+/// colour_plane_id of a slice whose sequence codes the colour planes apart.
+pub(crate) fn colour_plane(nal: &[u8]) -> Option<u32> {
+    let data = rbsp(nal.get(1..nal.len().min(16))?);
+    let b = &mut Bits::new(&data);
+    for _ in 0..3 {
+        b.ue()?;
+    }
+    Some(b.bits(2)? as u32)
 }
 
 pub(crate) const P: u32 = 0;
@@ -479,10 +498,15 @@ pub(crate) struct Slice {
     pub kind: u32,
     pub frame_num: u32,
     pub field: bool,
+    pub bottom: bool,
+    /// colour_plane_id of a sequence whose colour planes are coded apart.
+    pub colour_plane: u32,
     pub idr_pic_id: u32,
     pub poc_lsb: u32,
     pub delta_poc_bottom: i32,
     pub delta_poc: [i32; 2],
+    /// Above 0 for a redundant coded picture's slices.
+    pub redundant_pic_cnt: u32,
     pub direct_spatial_mv_pred: bool,
     /// `num_ref_idx_l0_active_minus1` and `num_ref_idx_l1_active_minus1`,
     /// overridden or from the PPS.
@@ -537,13 +561,13 @@ pub(crate) fn slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Option<Slice> {
     let kind = slice.kind;
     b.ue()?;
     if sps.separate_planes {
-        b.skip(2);
+        slice.colour_plane = b.bits(2)? as u32;
     }
     slice.frame_num = b.bits(sps.log2_max_frame_num)? as u32;
     if !sps.frame_mbs_only {
         slice.field = b.bit()? == 1;
         if slice.field {
-            b.skip(1);
+            slice.bottom = b.bit()? == 1;
         }
     }
     if idr {
@@ -562,7 +586,7 @@ pub(crate) fn slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Option<Slice> {
         }
     }
     if pps.redundant_pic_cnt_present {
-        b.ue()?;
+        slice.redundant_pic_cnt = b.ue()?;
     }
     if kind == B {
         slice.direct_spatial_mv_pred = b.bit()? == 1;

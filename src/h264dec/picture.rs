@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// A buffer one thread writes while others read the parts it is done with.
 /// Callers keep reads and writes apart; [`Picture`] tells them where.
@@ -23,6 +23,10 @@ impl<T> Shared<T> {
     pub fn new(v: Vec<T>) -> Self {
         let mut v = std::mem::ManuallyDrop::new(v);
         Self { ptr: v.as_mut_ptr(), len: v.len(), cap: v.capacity() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
     }
 
     /// # Safety
@@ -58,6 +62,154 @@ impl<T> Drop for Shared<T> {
     }
 }
 
+/// A sample: `u8` for 8-bit pictures, `u16` for more bits. Decoding is
+/// written once over both, the 8-bit side keeping its narrow arithmetic.
+pub(super) trait Sample: Copy + Default + PartialEq + Send + Sync + std::fmt::Debug + 'static {
+    /// Dequantised coefficients: `i16` is enough for 8 bits.
+    type Coef: Coef;
+    fn int(self) -> i32;
+    /// `v` clipped to 0..=`max`; 8-bit samples clip to 255 whatever `max` says.
+    fn clip(v: i32, max: i32) -> Self;
+    /// A value known to fit.
+    fn of(v: i32) -> Self;
+    fn wrap(pic: Arc<Picture<Self>>) -> AnyPic;
+    fn get(pic: &AnyPic) -> Option<&Arc<Picture<Self>>>;
+}
+
+pub(super) trait Coef: Copy + Default + PartialEq + Send + Sync + std::fmt::Debug + 'static {
+    fn get(self) -> i32;
+    /// `v` as stored: 8-bit streams keep what fits in 16 bits.
+    fn set(v: i32) -> Self;
+}
+
+impl Coef for i16 {
+    #[inline(always)]
+    fn get(self) -> i32 {
+        self as i32
+    }
+    #[inline(always)]
+    fn set(v: i32) -> Self {
+        v as i16
+    }
+}
+
+impl Coef for i32 {
+    #[inline(always)]
+    fn get(self) -> i32 {
+        self
+    }
+    #[inline(always)]
+    fn set(v: i32) -> Self {
+        v
+    }
+}
+
+impl Sample for u8 {
+    type Coef = i16;
+    #[inline(always)]
+    fn int(self) -> i32 {
+        self as i32
+    }
+    #[inline(always)]
+    fn clip(v: i32, _: i32) -> Self {
+        v.clamp(0, 255) as u8
+    }
+    #[inline(always)]
+    fn of(v: i32) -> Self {
+        v as u8
+    }
+    fn wrap(pic: Arc<Picture<Self>>) -> AnyPic {
+        AnyPic::Narrow(pic)
+    }
+    fn get(pic: &AnyPic) -> Option<&Arc<Picture<Self>>> {
+        match pic {
+            AnyPic::Narrow(p) => Some(p),
+            AnyPic::Wide(_) => None,
+        }
+    }
+}
+
+impl Sample for u16 {
+    type Coef = i32;
+    #[inline(always)]
+    fn int(self) -> i32 {
+        self as i32
+    }
+    #[inline(always)]
+    fn clip(v: i32, max: i32) -> Self {
+        v.clamp(0, max) as u16
+    }
+    #[inline(always)]
+    fn of(v: i32) -> Self {
+        v as u16
+    }
+    fn wrap(pic: Arc<Picture<Self>>) -> AnyPic {
+        AnyPic::Wide(pic)
+    }
+    fn get(pic: &AnyPic) -> Option<&Arc<Picture<Self>>> {
+        match pic {
+            AnyPic::Wide(p) => Some(p),
+            AnyPic::Narrow(_) => None,
+        }
+    }
+}
+
+/// A picture of either sample size.
+#[derive(Clone)]
+pub(super) enum AnyPic {
+    Narrow(Arc<Picture<u8>>),
+    Wide(Arc<Picture<u16>>),
+}
+
+impl AnyPic {
+    pub fn complete(&self) -> bool {
+        match self {
+            Self::Narrow(p) => p.complete(),
+            Self::Wide(p) => p.complete(),
+        }
+    }
+
+    pub fn wait_all(&self) {
+        match self {
+            Self::Narrow(p) => p.wait(p.height_mbs),
+            Self::Wide(p) => p.wait(p.height_mbs),
+        }
+    }
+}
+
+/// How a picture's samples are laid out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Format {
+    /// chroma_format_idc: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4.
+    pub chroma: u8,
+    /// The three colour planes are coded apart, each as monochrome.
+    pub separate: bool,
+    /// Bit depth of luma and of chroma.
+    pub depth: [u8; 2],
+}
+
+impl Format {
+    /// ChromaArrayType.
+    pub fn array_type(&self) -> u8 {
+        if self.separate { 0 } else { self.chroma }
+    }
+
+    /// Chroma subsampling as shifts across and down. Monochrome pictures
+    /// keep grey 4:2:0 planes.
+    pub fn shift(&self) -> (u32, u32) {
+        match self.chroma {
+            0 | 1 => (1, 1),
+            2 => (1, 0),
+            _ => (0, 0),
+        }
+    }
+
+    /// Colour planes with macroblock data of their own.
+    pub fn planes(&self) -> usize {
+        if self.separate { 3 } else { 1 }
+    }
+}
+
 /// What later decoding needs of a decoded macroblock: its kind and
 /// coding, for neighbours and the deblocking filter, and its motion, for
 /// direct prediction from a later picture.
@@ -68,19 +220,19 @@ pub(super) struct MbInfo {
     pub flags: u16,
     /// Luma coded block pattern in the low 4 bits, chroma's above.
     pub cbp: u8,
-    pub qp: u8,
+    /// QPY, 0 for I_PCM; below 0 only above 8 bits.
+    pub qp: i8,
     pub chroma_mode: u8,
     /// For CABAC: a bit for each 8x8 whose coded ref_idx in the list is
     /// above 0.
     pub ref_ctx: [u8; 2],
     /// Intra 4x4 or 8x8 prediction modes, 4x4 blocks in raster order.
     pub intra_modes: [u8; 16],
-    /// CAVLC TotalCoeff of each luma 4x4 block in raster order, then of the
-    /// chroma AC blocks of Cb and Cr.
-    pub totals: [u8; 24],
-    /// CABAC coded_block_flag: luma 4x4 blocks in raster order, luma DC,
-    /// Cb and Cr DC, then Cb and Cr AC blocks.
-    pub cbf: u32,
+    /// CAVLC TotalCoeff of the 4x4 blocks in raster order: luma, then
+    /// Cb and Cr from 16 and 32.
+    pub totals: [u8; 48],
+    /// CABAC coded_block_flag, bits by [`cbf_dc`] and [`cbf_blk`].
+    pub cbf: u64,
     /// Luma 4x4 blocks with coefficients, raster order, for deblocking.
     pub nonzero: u16,
     /// Reference index of each 8x8 in each list, -1 when unused.
@@ -105,10 +257,19 @@ pub(super) const CONCEALED: u16 = 128;
 /// B_8x8 or P_8x8: the sub-macroblock partitions count for mvd context.
 pub(super) const SPLIT: u16 = 256;
 
-/// CBF bits.
-pub(super) const CBF_LUMA_DC: u32 = 1 << 16;
-pub(super) const CBF_CHROMA_DC: u32 = 1 << 17;
-pub(super) const CBF_CHROMA_AC: u32 = 1 << 19;
+/// coded_block_flag bit of the DC block of plane `p` (Intra_16x16 DC for
+/// luma, and for 4:4:4 chroma, chroma DC otherwise).
+#[inline(always)]
+pub(super) fn cbf_dc(p: usize) -> u64 {
+    1 << (16 + p)
+}
+
+/// coded_block_flag bit of 4x4 block `blk` of plane `p`: luma by raster
+/// index, chroma AC or 4:4:4 chroma blocks after.
+#[inline(always)]
+pub(super) fn cbf_blk(p: usize, blk: usize) -> u64 {
+    1 << ([0, 19, 35][p] + blk)
+}
 
 impl Default for MbInfo {
     fn default() -> Self {
@@ -120,7 +281,7 @@ impl Default for MbInfo {
             chroma_mode: 0,
             ref_ctx: [0; 2],
             intra_modes: [2; 16],
-            totals: [0; 24],
+            totals: [0; 48],
             cbf: 0,
             nonzero: 0,
             ref_idx: [[-1; 4]; 2],
@@ -140,14 +301,17 @@ impl MbInfo {
 /// reference indices through.
 pub(super) type SliceRefs = [Vec<u32>; 2];
 
-pub(super) struct Picture {
+pub(super) struct Picture<T> {
     /// Unique among pictures, for telling references apart.
     pub id: u32,
     pub width_mbs: usize,
     pub height_mbs: usize,
-    pub luma: Shared<u8>,
-    pub cb: Shared<u8>,
-    pub cr: Shared<u8>,
+    pub format: Format,
+    pub luma: Shared<T>,
+    pub cb: Shared<T>,
+    pub cr: Shared<T>,
+    /// Macroblocks in raster order, one picture's worth for each colour
+    /// plane coded apart.
     pub mbs: Shared<MbInfo>,
     pub slices: Vec<SliceRefs>,
     rows: AtomicUsize,
@@ -155,19 +319,14 @@ pub(super) struct Picture {
     changed: Condvar,
 }
 
-impl Picture {
-    pub fn new(id: u32, width_mbs: usize, height_mbs: usize, buffers: Option<Buffers>, slices: Vec<SliceRefs>) -> Self {
-        let samples = width_mbs * height_mbs * 256;
-        let b = buffers.unwrap_or_else(|| Buffers {
-            luma: vec![0; samples],
-            cb: vec![128; samples / 4],
-            cr: vec![128; samples / 4],
-            mbs: vec![MbInfo::default(); width_mbs * height_mbs],
-        });
+impl<T: Sample> Picture<T> {
+    pub fn new(id: u32, width_mbs: usize, height_mbs: usize, format: Format, buffers: Option<Buffers<T>>, slices: Vec<SliceRefs>) -> Self {
+        let b = buffers.unwrap_or_else(|| Buffers::new(width_mbs, height_mbs, format));
         Self {
             id,
             width_mbs,
             height_mbs,
+            format,
             luma: Shared::new(b.luma),
             cb: Shared::new(b.cb),
             cr: Shared::new(b.cr),
@@ -177,6 +336,16 @@ impl Picture {
             lock: Mutex::new(()),
             changed: Condvar::new(),
         }
+    }
+
+    /// Luma samples a row, and chroma's.
+    pub fn strides(&self) -> (usize, usize) {
+        (self.width_mbs * 16, (self.width_mbs * 16) >> self.format.shift().0)
+    }
+
+    /// Chroma lines of a macroblock.
+    pub fn chroma_mb_height(&self) -> usize {
+        16 >> self.format.shift().1
     }
 
     /// Macroblock rows that are final.
@@ -207,43 +376,68 @@ impl Picture {
         }
     }
 
-    /// The final luma rows as one slice, for prediction.
-    pub fn luma_rows(&self) -> &[u8] {
-        let lines = (self.rows() * 16).min(self.height_mbs * 16);
+    /// Plane `p`: 0 luma, 1 Cb, 2 Cr.
+    pub fn plane(&self, p: usize) -> &Shared<T> {
+        match p {
+            0 => &self.luma,
+            1 => &self.cb,
+            _ => &self.cr,
+        }
+    }
+
+    /// The final rows of plane `p` as one slice, for prediction.
+    pub fn plane_rows(&self, p: usize) -> &[T] {
+        let (mh, stride) = if p == 0 { (16, self.strides().0) } else { (self.chroma_mb_height(), self.strides().1) };
+        let lines = (self.rows() * mh).min(self.height_mbs * mh);
         // SAFETY: Rows already published are no longer written.
-        unsafe { self.luma.read(0..lines * self.width_mbs * 16) }
+        unsafe { self.plane(p).read(0..lines * stride) }
     }
 
-    pub fn chroma_rows(&self, plane: usize) -> &[u8] {
-        let lines = (self.rows() * 8).min(self.height_mbs * 8);
-        let p = if plane == 0 { &self.cb } else { &self.cr };
-        // SAFETY: As for `luma_rows`.
-        unsafe { p.read(0..lines * self.width_mbs * 8) }
-    }
-
-    /// Data of the macroblock at `addr`, once its row is final.
-    pub fn mb(&self, addr: usize) -> &MbInfo {
+    /// Data of the macroblock at `addr` of colour plane `colour`, once its
+    /// row is final.
+    pub fn mb(&self, colour: usize, addr: usize) -> &MbInfo {
         debug_assert!(addr / self.width_mbs < self.rows());
+        let at = colour * self.width_mbs * self.height_mbs + addr;
         // SAFETY: Published rows are no longer written.
-        unsafe { &self.mbs.read(addr..addr + 1)[0] }
+        unsafe { &self.mbs.read(at..at + 1)[0] }
     }
 
     /// The buffers back, for the next picture, once nothing else holds it.
-    pub fn into_buffers(self) -> Buffers {
-        Buffers { luma: self.luma.into_vec(), cb: self.cb.into_vec(), cr: self.cr.into_vec(), mbs: self.mbs.into_vec() }
+    pub fn into_buffers(self) -> Buffers<T> {
+        Buffers {
+            luma: self.luma.into_vec(),
+            cb: self.cb.into_vec(),
+            cr: self.cr.into_vec(),
+            mbs: self.mbs.into_vec(),
+            format: self.format,
+        }
     }
 }
 
 /// A picture's allocations, kept for reuse.
-pub(super) struct Buffers {
-    pub luma: Vec<u8>,
-    pub cb: Vec<u8>,
-    pub cr: Vec<u8>,
+pub(super) struct Buffers<T> {
+    pub luma: Vec<T>,
+    pub cb: Vec<T>,
+    pub cr: Vec<T>,
     pub mbs: Vec<MbInfo>,
+    pub format: Format,
 }
 
-impl Buffers {
-    pub fn fits(&self, width_mbs: usize, height_mbs: usize) -> bool {
-        self.mbs.len() == width_mbs * height_mbs
+impl<T: Sample> Buffers<T> {
+    fn new(width_mbs: usize, height_mbs: usize, format: Format) -> Self {
+        let samples = width_mbs * height_mbs * 256;
+        let (sx, sy) = format.shift();
+        let grey = T::of(1 << (format.depth[1] - 1));
+        Self {
+            luma: vec![T::default(); samples],
+            cb: vec![grey; samples >> (sx + sy)],
+            cr: vec![grey; samples >> (sx + sy)],
+            mbs: vec![MbInfo::default(); width_mbs * height_mbs * format.planes()],
+            format,
+        }
+    }
+
+    pub fn fits(&self, width_mbs: usize, height_mbs: usize, format: Format) -> bool {
+        self.luma.len() == width_mbs * height_mbs * 256 && self.format == format
     }
 }

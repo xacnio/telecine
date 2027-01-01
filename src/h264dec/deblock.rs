@@ -1,7 +1,7 @@
 //! The deblocking filter (8.7) for frame macroblocks, one macroblock row at
 //! a time.
 
-use super::picture::{MbInfo, CONCEALED, INTRA, TRANSFORM_8X8};
+use super::picture::{MbInfo, Sample, CONCEALED, INTRA, TRANSFORM_8X8};
 use super::tables::{qp_chroma, ALPHA, BETA, TC0};
 
 /// What deblocking needs of a slice.
@@ -16,15 +16,19 @@ pub(super) struct SliceFilter {
 }
 
 /// Samples of the macroblock row being filtered and of the row above.
-pub(super) struct Rows<'a> {
-    pub luma: &'a mut [u8],
-    pub cb: &'a mut [u8],
-    pub cr: &'a mut [u8],
-    /// Where the row's first line is in each of the slices.
-    pub luma_top: usize,
-    pub chroma_top: usize,
-    pub stride: usize,
-    pub chroma: bool,
+pub(super) struct Rows<'a, T> {
+    /// Luma, or the colour plane coded apart, then Cb and Cr; chroma only
+    /// when ChromaArrayType isn't 0.
+    pub planes: [&'a mut [T]; 3],
+    /// Where the row's first line is in the luma and the chroma slices.
+    pub top: [usize; 2],
+    pub stride: [usize; 2],
+    /// ChromaArrayType.
+    pub chroma: u8,
+    /// Chroma subsampling shifts across and down.
+    pub shift: (u32, u32),
+    /// Bit depth of luma and chroma.
+    pub depth: [u8; 2],
 }
 
 const NO_REF: u32 = u32::MAX;
@@ -89,86 +93,101 @@ fn strength(p: &MbInfo, pids: &[[u32; 2]; 4], bp: usize, q: &MbInfo, qids: &[[u3
     }
 }
 
+/// Thresholds of an edge: alpha, beta and the tC0 of bS 1 to 3, scaled to
+/// the bit depth.
+#[derive(Clone, Copy)]
+struct Limits {
+    a: i32,
+    b: i32,
+    tc0: [i32; 3],
+}
+
 /// Filters `count` lines across one edge: sample `i` before the edge of
-/// line `k` is at `at + k * along - (i + 1) * across`.
+/// line `k` is at `at + k * along - (i + 1) * across`. `bs[k >> per]` is
+/// line `k`'s strength. `chroma` filters as 4:2:0 and 4:2:2 chroma do.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn edge(buf: &mut [u8], at: usize, across: usize, along: usize, count: usize, bs: &[u8; 4], per: usize, a: i32, b: i32, tc0: &[u8; 3], chroma: bool) {
+fn edge<T: Sample>(buf: &mut [T], at: usize, across: usize, along: usize, count: usize, bs: &[u8; 4], per: u32, l: Limits, chroma: bool, max: i32) {
+    let (a, b) = (l.a, l.b);
     for k in 0..count {
-        let bs = bs[k / per];
+        let bs = bs[k >> per];
         if bs == 0 {
             continue;
         }
         let q = at + k * along;
-        let p0 = buf[q - across] as i32;
-        let q0 = buf[q] as i32;
-        let p1 = buf[q - 2 * across] as i32;
-        let q1 = buf[q + across] as i32;
+        let p0 = buf[q - across].int();
+        let q0 = buf[q].int();
+        let p1 = buf[q - 2 * across].int();
+        let q1 = buf[q + across].int();
         if (p0 - q0).abs() >= a || (p1 - p0).abs() >= b || (q1 - q0).abs() >= b {
             continue;
         }
         if chroma {
             if bs < 4 {
-                let tc = tc0[bs as usize - 1] as i32 + 1;
+                let tc = l.tc0[bs as usize - 1] + 1;
                 let d = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
-                buf[q - across] = (p0 + d).clamp(0, 255) as u8;
-                buf[q] = (q0 - d).clamp(0, 255) as u8;
+                buf[q - across] = T::clip(p0 + d, max);
+                buf[q] = T::clip(q0 - d, max);
             } else {
-                buf[q - across] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
-                buf[q] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+                buf[q - across] = T::of((2 * p1 + p0 + q1 + 2) >> 2);
+                buf[q] = T::of((2 * q1 + q0 + p1 + 2) >> 2);
             }
             continue;
         }
-        let p2 = buf[q - 3 * across] as i32;
-        let q2 = buf[q + 2 * across] as i32;
+        let p2 = buf[q - 3 * across].int();
+        let q2 = buf[q + 2 * across].int();
         let ap = (p2 - p0).abs() < b;
         let aq = (q2 - q0).abs() < b;
         if bs < 4 {
-            let tc0 = tc0[bs as usize - 1] as i32;
+            let tc0 = l.tc0[bs as usize - 1];
             let tc = tc0 + ap as i32 + aq as i32;
             let d = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
-            buf[q - across] = (p0 + d).clamp(0, 255) as u8;
-            buf[q] = (q0 - d).clamp(0, 255) as u8;
+            buf[q - across] = T::clip(p0 + d, max);
+            buf[q] = T::clip(q0 - d, max);
             if ap {
-                buf[q - 2 * across] = (p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0)) as u8;
+                buf[q - 2 * across] = T::of(p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0));
             }
             if aq {
-                buf[q + across] = (q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0)) as u8;
+                buf[q + across] = T::of(q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0));
             }
         } else {
             let strong = (p0 - q0).abs() < ((a >> 2) + 2);
             if ap && strong {
-                let p3 = buf[q - 4 * across] as i32;
-                buf[q - across] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
-                buf[q - 2 * across] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
-                buf[q - 3 * across] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+                let p3 = buf[q - 4 * across].int();
+                buf[q - across] = T::of((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+                buf[q - 2 * across] = T::of((p2 + p1 + p0 + q0 + 2) >> 2);
+                buf[q - 3 * across] = T::of((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
             } else {
-                buf[q - across] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+                buf[q - across] = T::of((2 * p1 + p0 + q1 + 2) >> 2);
             }
             if aq && strong {
-                let q3 = buf[q + 3 * across] as i32;
-                buf[q] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
-                buf[q + across] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u8;
-                buf[q + 2 * across] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u8;
+                let q3 = buf[q + 3 * across].int();
+                buf[q] = T::of((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
+                buf[q + across] = T::of((p0 + q0 + q1 + q2 + 2) >> 2);
+                buf[q + 2 * across] = T::of((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3);
             } else {
-                buf[q] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+                buf[q] = T::of((2 * q1 + q0 + p1 + 2) >> 2);
             }
         }
     }
 }
 
 /// Thresholds for an edge with average QP `qp` in the slice `s`.
-fn thresholds(qp: i32, s: &SliceFilter) -> (i32, i32, &'static [u8; 3]) {
+fn thresholds(qp: i32, s: &SliceFilter, depth: u8) -> Limits {
     let a = (qp + s.alpha_offset).clamp(0, 51) as usize;
     let b = (qp + s.beta_offset).clamp(0, 51) as usize;
-    (ALPHA[a] as i32, BETA[b] as i32, &TC0[a])
+    let k = depth as u32 - 8;
+    Limits { a: (ALPHA[a] as i32) << k, b: (BETA[b] as i32) << k, tc0: TC0[a].map(|t| (t as i32) << k) }
 }
 
 /// Deblocks macroblock row `y` of a picture `width` macroblocks wide:
 /// `row` holds its macroblocks, `above` the row above when there is one.
-pub(super) fn filter_row(rows: &mut Rows, width: usize, row: &[MbInfo], above: Option<&[MbInfo]>, slices: &[SliceFilter]) {
-    let stride = rows.stride;
-    let cstride = stride / 2;
+pub(super) fn filter_row<T: Sample>(rows: &mut Rows<T>, width: usize, row: &[MbInfo], above: Option<&[MbInfo]>, slices: &[SliceFilter]) {
+    let [stride, cstride] = rows.stride;
+    let cat = rows.chroma;
+    let (sx, sy) = rows.shift;
+    let (cw, ch) = (16 >> sx, 16 >> sy);
+    let maxes = rows.depth.map(|d| (1 << d) - 1);
     for x in 0..width {
         let q = &row[x];
         if q.flags & CONCEALED != 0 || q.slice as usize >= slices.len() {
@@ -181,10 +200,11 @@ pub(super) fn filter_row(rows: &mut Rows, width: usize, row: &[MbInfo], above: O
         let left = (x > 0).then(|| &row[x - 1]).filter(|p| p.flags & CONCEALED == 0 && (s.disable != 2 || p.slice == q.slice));
         let top = above.map(|a| &a[x]).filter(|p| p.flags & CONCEALED == 0 && (s.disable != 2 || p.slice == q.slice));
         let t8 = q.flags & TRANSFORM_8X8 != 0;
-        // Strengths of the four vertical then four horizontal edges.
+        // Strengths of the four vertical then four horizontal edges. 4:2:2
+        // chroma filters across the luma edges 8x8 transforms skip.
         let mut bs = [[[0u8; 4]; 4]; 2];
         if q.flags & INTRA != 0 {
-            let inner = if t8 { [0, 0, 3, 0] } else { [0, 3, 3, 3] };
+            let inner = if t8 && cat != 2 { [0, 0, 3, 0] } else { [0, 3, 3, 3] };
             for e in 0..4 {
                 bs[0][e] = [inner[e]; 4];
                 bs[1][e] = [inner[e]; 4];
@@ -196,61 +216,89 @@ pub(super) fn filter_row(rows: &mut Rows, width: usize, row: &[MbInfo], above: O
             let lids = left.map_or([[NO_REF; 2]; 4], |p| ref_ids(p, slices));
             let tids = top.map_or([[NO_REF; 2]; 4], |p| ref_ids(p, slices));
             for e in 0..4 {
-                if e > 0 && t8 && e != 2 {
-                    continue;
-                }
+                let skipped = e > 0 && t8 && e != 2;
                 for k in 0..4 {
-                    bs[0][e][k] = match (e, left) {
-                        (0, Some(p)) => strength(p, &lids, k * 4 + 3, q, &qids, k * 4, true),
-                        (0, None) => 0,
-                        _ => strength(q, &qids, k * 4 + e - 1, q, &qids, k * 4 + e, false),
-                    };
-                    bs[1][e][k] = match (e, top) {
-                        (0, Some(p)) => strength(p, &tids, 12 + k, q, &qids, k, true),
-                        (0, None) => 0,
-                        _ => strength(q, &qids, (e - 1) * 4 + k, q, &qids, e * 4 + k, false),
-                    };
+                    if !skipped {
+                        bs[0][e][k] = match (e, left) {
+                            (0, Some(p)) => strength(p, &lids, k * 4 + 3, q, &qids, k * 4, true),
+                            (0, None) => 0,
+                            _ => strength(q, &qids, k * 4 + e - 1, q, &qids, k * 4 + e, false),
+                        };
+                    }
+                    if !skipped || cat == 2 {
+                        bs[1][e][k] = match (e, top) {
+                            (0, Some(p)) => strength(p, &tids, 12 + k, q, &qids, k, true),
+                            (0, None) => 0,
+                            _ => strength(q, &qids, (e - 1) * 4 + k, q, &qids, e * 4 + k, false),
+                        };
+                    }
                 }
             }
         }
         let qy = q.qp as i32;
         // Luma: vertical edges, then horizontal ones.
+        let luma = &mut *rows.planes[0];
         for dir in 0..2 {
             for e in 0..4 {
-                if bs[dir][e] == [0; 4] {
+                if (e & 1 == 1 && t8) || bs[dir][e] == [0; 4] {
                     continue;
                 }
                 let neighbour = if e > 0 { Some(q) } else if dir == 0 { left } else { top };
                 let Some(p) = neighbour else { continue };
-                let (a, b, tc0) = thresholds((p.qp as i32 + qy + 1) >> 1, s);
+                let l = thresholds((p.qp as i32 + qy + 1) >> 1, s, rows.depth[0]);
                 if dir == 0 {
-                    let at = rows.luma_top * stride + x * 16 + e * 4;
-                    edge(rows.luma, at, 1, stride, 16, &bs[0][e], 4, a, b, tc0, false);
+                    let at = rows.top[0] * stride + x * 16 + e * 4;
+                    edge(luma, at, 1, stride, 16, &bs[0][e], 2, l, false, maxes[0]);
                 } else {
-                    let at = (rows.luma_top + e * 4) * stride + x * 16;
-                    edge(rows.luma, at, stride, 1, 16, &bs[1][e], 4, a, b, tc0, false);
+                    let at = (rows.top[0] + e * 4) * stride + x * 16;
+                    edge(luma, at, stride, 1, 16, &bs[1][e], 2, l, false, maxes[0]);
                 }
             }
         }
-        if !rows.chroma {
+        if cat == 0 {
             continue;
         }
-        for (plane, buf) in [&mut *rows.cb, &mut *rows.cr].into_iter().enumerate() {
-            let qc = |m: &MbInfo| qp_chroma((m.qp as i32 + s.chroma_offset[plane]).clamp(0, 51));
-            for dir in 0..2 {
-                for e in [0, 2] {
-                    if bs[dir][e] == [0; 4] {
+        // Chroma edges across (vertical) and down (horizontal), in chroma
+        // samples, with the luma edge each takes its strength from.
+        let filtered = |c: usize| match c {
+            0 => true,
+            4 => cat != 3 || !t8,
+            8 => cat == 3,
+            _ => cat == 3 && !t8,
+        };
+        let filtered_h = |c: usize| match c {
+            0 => true,
+            4 => cat != 3 || !t8,
+            8 => cat != 1,
+            _ => cat == 2 || (cat == 3 && !t8),
+        };
+        for (plane, buf) in rows.planes[1..].iter_mut().enumerate() {
+            let buf = &mut **buf;
+            let qc = |m: &MbInfo| qp_chroma((m.qp as i32 + s.chroma_offset[plane]).clamp(-6 * (rows.depth[1] as i32 - 8), 51));
+            for (dir, bs) in bs.iter().enumerate() {
+                let (size, along_size) = if dir == 0 { (cw, ch) } else { (ch, cw) };
+                for c in (0..size).step_by(4) {
+                    if !(if dir == 0 { filtered(c) } else { filtered_h(c) }) {
                         continue;
                     }
-                    let neighbour = if e > 0 { Some(q) } else if dir == 0 { left } else { top };
+                    let e = (c << if dir == 0 { sx } else { sy }) / 4;
+                    if bs[e] == [0; 4] {
+                        continue;
+                    }
+                    let neighbour = if c > 0 { Some(q) } else if dir == 0 { left } else { top };
                     let Some(p) = neighbour else { continue };
-                    let (a, b, tc0) = thresholds((qc(p) + qc(q) + 1) >> 1, s);
-                    if dir == 0 {
-                        let at = rows.chroma_top * cstride + x * 8 + e * 2;
-                        edge(buf, at, 1, cstride, 8, &bs[0][e], 2, a, b, tc0, true);
+                    let l = thresholds((qc(p) + qc(q) + 1) >> 1, s, rows.depth[1]);
+                    let per = 2 - if dir == 0 { sy } else { sx };
+                    let (at, across, along) = if dir == 0 {
+                        (rows.top[1] * cstride + x * cw + c, 1, cstride)
                     } else {
-                        let at = (rows.chroma_top + e * 2) * cstride + x * 8;
-                        edge(buf, at, cstride, 1, 8, &bs[1][e], 2, a, b, tc0, true);
+                        ((rows.top[1] + c) * cstride + x * cw, cstride, 1)
+                    };
+                    if cat == 1 {
+                        // The common case, its sizes known.
+                        edge(buf, at, across, along, 8, &bs[e], 1, l, true, maxes[1]);
+                    } else {
+                        edge(buf, at, across, along, along_size, &bs[e], per, l, cat != 3, maxes[1]);
                     }
                 }
             }

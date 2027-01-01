@@ -155,9 +155,10 @@ impl Vlc {
 /// The CAVLC tables: coeff_token by nC class (symbols TotalCoeff * 4 +
 /// TrailingOnes), total_zeros by tzVlcIndex, and run_before by zerosLeft.
 pub(super) struct Tables {
-    pub coeff_token: [Vlc; 5],
+    pub coeff_token: [Vlc; 6],
     pub total_zeros: Vec<Vlc>,
     pub total_zeros_dc: Vec<Vlc>,
+    pub total_zeros_dc422: Vec<Vlc>,
     pub run_before: Vec<Vlc>,
 }
 
@@ -173,9 +174,11 @@ pub(super) fn tables() -> &'static Tables {
                 token(&tables::NC4),
                 token(&tables::NC8),
                 token(&tables::DC420),
+                token(&tables::DC422),
             ],
             total_zeros: tables::TOTAL_ZEROS.iter().map(|t| indexed(t)).collect(),
             total_zeros_dc: tables::TOTAL_ZEROS_DC.iter().map(|t| indexed(t)).collect(),
+            total_zeros_dc422: tables::TOTAL_ZEROS_DC422.iter().map(|t| indexed(t)).collect(),
             run_before: tables::RUN_BEFORE.iter().map(|t| indexed(t)).collect(),
         }
     })
@@ -215,12 +218,14 @@ mod tests {
             assert_eq!(vlc.read(&mut r), Some(sym), "{code}");
             assert_eq!(r.position(), code.len());
         };
-        for (vlc, table) in t.coeff_token.iter().zip([&tables::NC0[..], &tables::NC2, &tables::NC4, &tables::NC8, &tables::DC420]) {
+        for (vlc, table) in t.coeff_token.iter().zip([&tables::NC0[..], &tables::NC2, &tables::NC4, &tables::NC8, &tables::DC420, &tables::DC422]) {
             for &(total, ones, code) in table {
                 check(vlc, code, (total as u16) << 2 | ones as u16);
             }
         }
-        for (vlc, table) in t.total_zeros.iter().zip(tables::TOTAL_ZEROS).chain(t.run_before.iter().zip(tables::RUN_BEFORE)) {
+        let zeros = t.total_zeros.iter().zip(tables::TOTAL_ZEROS).chain(t.total_zeros_dc.iter().zip(tables::TOTAL_ZEROS_DC));
+        let zeros = zeros.chain(t.total_zeros_dc422.iter().zip(tables::TOTAL_ZEROS_DC422));
+        for (vlc, table) in zeros.chain(t.run_before.iter().zip(tables::RUN_BEFORE)) {
             for (i, code) in table.iter().enumerate() {
                 check(vlc, code, i as u16);
             }

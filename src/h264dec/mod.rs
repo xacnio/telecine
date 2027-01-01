@@ -1,6 +1,6 @@
-//! H.264 decoding on the CPU: Constrained Baseline, Main and High
-//! profiles, 8-bit 4:2:0 and monochrome, progressive frames, written from
-//! ITU-T H.264. Parameter sets, reference marking, lists and output order
+//! H.264 decoding on the CPU: Constrained Baseline, Main and the High
+//! profiles up to High 4:4:4 Predictive (8 to 14 bits, monochrome to 4:4:4,
+//! lossless), progressive frames, written from ITU-T H.264. Parameter sets, reference marking, lists and output order
 //! come from [`hwdec`](crate::hwdec); this side decodes the slices, one
 //! picture a thread, each waiting on the rows of its references.
 
@@ -26,7 +26,7 @@ use crate::bitstream::{rbsp, Signal};
 use crate::error::Result;
 use crate::hwdec::{self, h264, hevc, vp9, Accel, Layout, Shown};
 use crate::VideoCodec;
-use picture::{Buffers, Picture};
+use picture::{AnyPic, Buffers, Format, Picture, Sample};
 use slice::{PictureJob, RefPic, Scratch, SliceJob};
 
 /// Slice data that can't be decoded; the rest of the slice is concealed.
@@ -35,10 +35,12 @@ pub(crate) enum Error {
     Bad,
 }
 
-/// A decoded picture: its visible part as packed NV12.
+/// A decoded picture: its visible part as packed NV12, or P010 above 8
+/// bits.
 pub(crate) struct Frame {
     /// `rows` rows of luma, then half as many of Cb and Cr interleaved,
-    /// each `stride` bytes.
+    /// each `stride` bytes. Samples above 8 bits take two bytes, little
+    /// endian, the value in the top bits.
     pub data: Vec<u8>,
     pub stride: usize,
     pub rows: usize,
@@ -46,6 +48,8 @@ pub(crate) struct Frame {
     pub height: u32,
     pub time: i64,
     pub signal: Signal,
+    /// 8, or up to 14.
+    pub bit_depth: u8,
     /// Two fields from different times woven together.
     pub interlaced: bool,
     pub top_field_first: bool,
@@ -89,15 +93,24 @@ impl H264Decoder {
     /// The next picture in display order. While more units come, one still
     /// decoding waits unless too many are queued.
     pub fn receive(&mut self) -> Option<Frame> {
+        let (pic, time, shown) = self.next()?;
+        let frame = match &pic {
+            AnyPic::Narrow(p) => packed(p, time, shown),
+            AnyPic::Wide(p) => packed(p, time, shown),
+        };
+        self.cpu.reclaim(pic);
+        Some(frame)
+    }
+
+    /// The next picture to show, decoded.
+    fn next(&mut self) -> Option<(AnyPic, i64, Shown)> {
         let (pic, _, _) = self.cpu.shown.front()?;
         if !pic.complete() && !self.flushed && self.cpu.shown.len() <= self.cpu.lag {
             return None;
         }
         let (pic, time, shown) = self.cpu.shown.pop_front()?;
-        pic.wait(pic.height_mbs);
-        let frame = nv12(&pic, time, shown);
-        self.cpu.reclaim(pic);
-        Some(frame)
+        pic.wait_all();
+        Some((pic, time, shown))
     }
 }
 
@@ -106,40 +119,104 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get()).min(16)
 }
 
-/// The visible part of the picture as packed NV12.
-fn nv12(pic: &Picture, time: i64, shown: Shown) -> Frame {
+/// The visible part of the picture as packed NV12 or P010. 4:2:2 and
+/// 4:4:4 chroma is averaged down to 4:2:0.
+fn packed<T: Sample>(pic: &Picture<T>, time: i64, shown: Shown) -> Frame {
     let (x, y, width, height) = shown.area;
     let (x, y, w, h) = (x as usize, y as usize, width as usize, height as usize);
-    let stride = pic.width_mbs * 16;
-    let (luma, cb, cr) = (pic.luma_rows(), pic.chroma_rows(0), pic.chroma_rows(1));
-    let mut data = Vec::with_capacity(w * h * 3 / 2);
-    for row in luma.chunks_exact(stride).skip(y).take(h) {
-        data.extend_from_slice(&row[x..x + w]);
-    }
-    let cs = stride / 2;
+    let format = pic.format;
+    let depth = format.depth;
+    let bit_depth = depth[0].max(depth[1]);
+    let wide = bit_depth > 8;
+    let bytes = 1 + wide as usize;
+    let (stride, cs) = pic.strides();
+    let (luma, cb, cr) = (pic.plane_rows(0), pic.plane_rows(1), pic.plane_rows(2));
     let (cx, cw) = (x / 2, (x + w) / 2 - x / 2);
-    if cw > 0 {
-        let start = data.len();
-        data.resize(start + cw * 2 * (h / 2), 0);
-        let rows = cb.chunks_exact(cs).zip(cr.chunks_exact(cs)).skip(y / 2);
-        for (out, (u, v)) in data[start..].chunks_exact_mut(cw * 2).zip(rows) {
-            for (o, (&u, &v)) in out.as_chunks_mut::<2>().0.iter_mut().zip(u[cx..cx + cw].iter().zip(&v[cx..cx + cw])) {
-                o[0] = u;
-                o[1] = v;
+    let mut data = Vec::with_capacity((w * h + cw * 2 * (h / 2)) * bytes);
+    // Samples as bytes: P010 keeps the value in the top bits.
+    let put = |data: &mut Vec<u8>, v: i32, d: u8| {
+        if wide {
+            data.extend_from_slice(&((v << (16 - d)) as u16).to_le_bytes());
+        } else {
+            data.push(v as u8);
+        }
+    };
+    for row in luma.chunks_exact(stride).skip(y).take(h) {
+        if wide {
+            for v in &row[x..x + w] {
+                put(&mut data, v.int(), depth[0]);
+            }
+        } else {
+            data.extend(row[x..x + w].iter().map(|v| v.int() as u8));
+        }
+    }
+    let last = |p: &[T]| p.len() / cs - 1;
+    for r in 0..h / 2 {
+        for i in 0..cw {
+            for plane in [cb, cr] {
+                let v = match format.chroma {
+                    0 | 1 => plane[(y / 2 + r) * cs + cx + i].int(),
+                    2 => {
+                        let (a, b) = (y + 2 * r, (y + 2 * r + 1).min(last(plane)));
+                        (plane[a * cs + cx + i].int() + plane[b * cs + cx + i].int() + 1) >> 1
+                    }
+                    _ => {
+                        let (a, b) = (y + 2 * r, (y + 2 * r + 1).min(last(plane)));
+                        let (c, d) = (x + 2 * i, (x + 2 * i + 1).min(cs - 1));
+                        let sum = plane[a * cs + c].int() + plane[a * cs + d].int() + plane[b * cs + c].int() + plane[b * cs + d].int();
+                        (sum + 2) >> 2
+                    }
+                };
+                put(&mut data, v, depth[1]);
             }
         }
     }
-    Frame {
-        data,
-        stride: w,
-        rows: h,
-        width,
-        height,
-        time,
-        signal: shown.signal,
-        interlaced: false,
-        top_field_first: false,
+    Frame { data, stride: w * bytes, rows: h, width, height, time, signal: shown.signal, bit_depth, interlaced: false, top_field_first: false }
+}
+
+/// A decoded picture's visible samples in its own format, for tests.
+#[cfg(test)]
+struct Planes {
+    width: usize,
+    height: usize,
+    format: Format,
+    /// Luma, Cb and Cr, each its width wide; none for monochrome chroma.
+    planes: [Vec<u16>; 3],
+}
+
+#[cfg(test)]
+impl H264Decoder {
+    /// [`receive`](Self::receive) in the picture's own format.
+    fn receive_planes(&mut self) -> Option<Planes> {
+        let (pic, _, shown) = self.next()?;
+        let planes = match &pic {
+            AnyPic::Narrow(p) => planes(p, shown),
+            AnyPic::Wide(p) => planes(p, shown),
+        };
+        self.cpu.reclaim(pic);
+        Some(planes)
     }
+}
+
+#[cfg(test)]
+fn planes<T: Sample>(pic: &Picture<T>, shown: Shown) -> Planes {
+    let (x, y, w, h) = shown.area;
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    let format = pic.format;
+    let (sx, sy) = format.shift();
+    let (stride, cs) = pic.strides();
+    let cut = |p: usize, x: usize, y: usize, w: usize, h: usize, st: usize| -> Vec<u16> {
+        let rows = pic.plane_rows(p);
+        (y..y + h).flat_map(|r| rows[r * st + x..r * st + x + w].iter().map(|v| v.int() as u16)).collect()
+    };
+    let chroma = |p: usize| if format.chroma == 0 { Vec::new() } else { cut(p, x >> sx, y >> sy, w >> sx, h >> sy, cs) };
+    Planes { width: w, height: h, format, planes: [cut(0, x, y, w, h, stride), chroma(1), chroma(2)] }
+}
+
+/// A picture to decode, of either sample size.
+enum Work {
+    Narrow(PictureJob<u8>),
+    Wide(PictureJob<u16>),
 }
 
 /// Worker threads taking whole pictures in decoding order.
@@ -149,8 +226,32 @@ struct Workers {
 }
 
 struct Job {
-    picture: PictureJob,
+    picture: Work,
     generation: u64,
+}
+
+/// A worker's buffers for both sample sizes.
+#[derive(Default)]
+struct Scratches {
+    narrow: Scratch<u8>,
+    wide: Scratch<u16>,
+}
+
+impl Work {
+    fn run(&self, scratch: &mut Scratches) {
+        match self {
+            Self::Narrow(job) => slice::decode_picture(job, &mut scratch.narrow),
+            Self::Wide(job) => slice::decode_picture(job, &mut scratch.wide),
+        }
+    }
+
+    /// Marks the picture done without decoding it.
+    fn drop_picture(&self) {
+        match self {
+            Self::Narrow(job) => job.pic.publish(job.pic.height_mbs),
+            Self::Wide(job) => job.pic.publish(job.pic.height_mbs),
+        }
+    }
 }
 
 impl Workers {
@@ -164,7 +265,7 @@ impl Workers {
                 std::thread::Builder::new()
                     .name(format!("h264 decode {i}"))
                     .spawn(move || {
-                        let mut scratch = Scratch::default();
+                        let mut scratch = Scratches::default();
                         loop {
                             let job = match receive.lock() {
                                 Ok(r) => r.recv(),
@@ -172,9 +273,9 @@ impl Workers {
                             };
                             let Ok(job) = job else { break };
                             if job.generation == generation.load(Ordering::Acquire) {
-                                slice::decode_picture(&job.picture, &mut scratch);
+                                job.picture.run(&mut scratch);
                             } else {
-                                job.picture.pic.publish(job.picture.pic.height_mbs);
+                                job.picture.drop_picture();
                             }
                         }
                     })
@@ -196,19 +297,45 @@ impl Drop for Workers {
 
 /// The decoding side of [`hwdec`]: pictures by surface slot.
 struct Cpu {
-    slots: Vec<Option<Arc<Picture>>>,
-    shown: VecDeque<(Arc<Picture>, i64, Shown)>,
+    slots: Vec<Option<AnyPic>>,
+    shown: VecDeque<(AnyPic, i64, Shown)>,
     /// Pictures that may be queued for output while still decoding.
     lag: usize,
     count: usize,
     workers: Option<Workers>,
     generation: Arc<AtomicU64>,
-    spare: Vec<Buffers>,
+    spare: Vec<Buffers<u8>>,
+    spare_wide: Vec<Buffers<u16>>,
     next_id: u32,
-    /// Size in macroblocks.
+    /// Size in macroblocks, and the bit depth of the layout.
     size: (usize, usize),
+    bit_depth: u8,
     /// The picture decoded last, for what a picture's slices leave out.
-    last: Option<Arc<Picture>>,
+    last: Option<AnyPic>,
+}
+
+/// What the decoder keeps apart for each sample size.
+trait Kept: Sample {
+    fn spare(cpu: &mut Cpu) -> &mut Vec<Buffers<Self>>;
+    fn work(job: PictureJob<Self>) -> Work;
+}
+
+impl Kept for u8 {
+    fn spare(cpu: &mut Cpu) -> &mut Vec<Buffers<Self>> {
+        &mut cpu.spare
+    }
+    fn work(job: PictureJob<Self>) -> Work {
+        Work::Narrow(job)
+    }
+}
+
+impl Kept for u16 {
+    fn spare(cpu: &mut Cpu) -> &mut Vec<Buffers<Self>> {
+        &mut cpu.spare_wide
+    }
+    fn work(job: PictureJob<Self>) -> Work {
+        Work::Wide(job)
+    }
 }
 
 impl Cpu {
@@ -221,8 +348,10 @@ impl Cpu {
             workers: None,
             generation: Arc::new(AtomicU64::new(0)),
             spare: Vec::new(),
+            spare_wide: Vec::new(),
             next_id: 0,
             size: (0, 0),
+            bit_depth: 8,
             last: None,
         }
     }
@@ -235,74 +364,60 @@ impl Cpu {
     }
 
     /// Keeps a picture's buffers when nothing else holds it.
-    fn reclaim(&mut self, pic: Arc<Picture>) {
-        if let Ok(p) = Arc::try_unwrap(pic)
-            && self.spare.len() < 4
-            && (p.width_mbs, p.height_mbs) == self.size
-        {
-            self.spare.push(p.into_buffers());
+    fn reclaim(&mut self, pic: AnyPic) {
+        match pic {
+            AnyPic::Narrow(p) => self.keep(p),
+            AnyPic::Wide(p) => self.keep(p),
         }
+    }
+
+    fn keep<T: Kept>(&mut self, pic: Arc<Picture<T>>) {
+        let size = self.size;
+        if let Ok(p) = Arc::try_unwrap(pic)
+            && (p.width_mbs, p.height_mbs) == size
+            && T::spare(self).len() < 4
+        {
+            T::spare(self).push(p.into_buffers());
+        }
+    }
+
+    /// A picture of sample type `T` and layout `format` from a slot.
+    fn typed<T: Sample>(pic: Option<&AnyPic>, format: Format) -> Option<Arc<Picture<T>>> {
+        T::get(pic?).filter(|p| p.format == format).cloned()
     }
 
     /// A reference picture from a place in `refs`.
-    fn reference(&self, refs: &[h264::RefFrame], at: Option<usize>) -> Option<RefPic> {
+    fn reference<T: Sample>(&self, refs: &[h264::RefFrame], at: Option<usize>, format: Format) -> Option<RefPic<T>> {
         let r = refs.get(at?)?;
-        let pic = self.slots.get(r.slot)?.clone()?;
+        let pic = Self::typed::<T>(self.slots.get(r.slot)?.as_ref(), format)?;
         Some(RefPic { id: pic.id, pic, poc: r.top.min(r.bottom), long: r.long_term })
     }
-}
 
-impl Accel for Cpu {
-    const LONG_SLICES: bool = true;
-    const MONOCHROME: bool = true;
-    const GAPS: bool = true;
-
-    fn fits(&self, layout: &Layout) -> bool {
-        self.size == (layout.width as usize / 16, layout.height as usize / 16)
-    }
-
-    fn prepare(&mut self, layout: Layout) -> Result<()> {
-        if !self.fits(&layout) {
-            self.size = (layout.width as usize / 16, layout.height as usize / 16);
-            self.slots.clear();
-            self.spare.clear();
-            self.last = None;
-        }
-        Ok(())
-    }
-
-    fn free_slot(&self, held: &dyn Fn(usize) -> bool) -> Result<usize> {
-        Ok((0..self.slots.len()).find(|&i| !held(i)).unwrap_or(self.slots.len()))
-    }
-
-    fn output(&mut self, slot: usize, time: i64, shown: Shown) {
-        if let Some(Some(pic)) = self.slots.get(slot) {
-            self.shown.push_back((pic.clone(), time, shown));
-        }
-    }
-
-    fn h264(&mut self, p: &h264::Picture) -> Result<()> {
-        if p.sps.mbaff {
-            return Err(crate::Error::Unsupported("interlaced H.264 (MBAFF) isn't decoded on the CPU".into()));
-        }
+    /// Queues picture `p` for decoding with samples of type `T`.
+    fn submit<T: Kept>(&mut self, p: &h264::Picture, format: Format) -> Result<()> {
         let (width, height) = (p.sps.width_in_mbs as usize, p.sps.height_in_mbs as usize);
         let sps = Arc::new(p.sps.clone());
         let pps = Arc::new(p.pps.clone());
         let mut slices = Vec::with_capacity(p.slices.len());
         let mut filters = Vec::with_capacity(p.slices.len());
         let mut refs_by_slice = Vec::with_capacity(p.slices.len());
+        let last = Self::typed::<T>(self.last.as_ref(), format);
         // What stands in for a reference that is missing.
-        let stand_in = p.refs.iter().find_map(|r| self.slots.get(r.slot).cloned().flatten()).or_else(|| self.last.clone());
+        let stand_in = p.refs.iter().find_map(|r| Self::typed::<T>(self.slots.get(r.slot)?.as_ref(), format)).or_else(|| last.clone());
         for unit in &p.slices {
             let Some(header) = unit.header.clone() else { continue };
             if header.kind == crate::h264::SP || header.kind == crate::h264::SI {
                 return Err(crate::Error::Unsupported("SP and SI slices (Extended profile) aren't decoded".into()));
             }
-            let mut lists: [Vec<RefPic>; 2] = Default::default();
+            // Redundant coded pictures repeat what the primary one has.
+            if header.redundant_pic_cnt > 0 {
+                continue;
+            }
+            let mut lists: [Vec<RefPic<T>>; 2] = Default::default();
             let mut complete = true;
             for (l, list) in lists.iter_mut().enumerate() {
                 for &at in &unit.lists[l] {
-                    match self.reference(&p.refs, at).or_else(|| {
+                    match self.reference(&p.refs, at, format).or_else(|| {
                         stand_in.clone().map(|pic| RefPic { id: pic.id, pic, poc: p.top.min(p.bottom) - 1, long: false })
                     }) {
                         Some(r) => list.push(r),
@@ -328,37 +443,75 @@ impl Accel for Cpu {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        let buffers = self.spare.iter().position(|b| b.fits(width, height)).map(|i| self.spare.swap_remove(i));
-        let pic = Arc::new(Picture::new(id, width, height, buffers, refs_by_slice));
-        let job = PictureJob {
-            pic: pic.clone(),
-            sps,
-            pps,
-            poc: p.top.min(p.bottom),
-            slices,
-            filters,
-            fallback: self.last.clone(),
-        };
+        let spare = T::spare(self);
+        let buffers = spare.iter().position(|b| b.fits(width, height, format)).map(|i| spare.swap_remove(i));
+        let pic = Arc::new(Picture::new(id, width, height, format, buffers, refs_by_slice));
+        let job = PictureJob { pic: pic.clone(), sps, pps, poc: p.top.min(p.bottom), slices, filters, fallback: last };
         if p.slot >= self.slots.len() {
             self.slots.resize(p.slot + 1, None);
         }
-        if let Some(old) = self.slots[p.slot].replace(pic.clone()) {
+        if let Some(old) = self.slots[p.slot].replace(T::wrap(pic.clone())) {
             self.reclaim(old);
         }
-        self.last = Some(pic);
+        self.last = Some(T::wrap(pic));
         let generation = self.generation.load(Ordering::Acquire);
         let workers = self.workers.get_or_insert_with(|| Workers::start(self.count, self.generation.clone()));
-        let job = Job { picture: job, generation };
+        let job = Job { picture: T::work(job), generation };
         match workers.send.as_ref().map(|s| s.send(job)) {
             Some(Ok(())) => Ok(()),
             Some(Err(e)) => {
                 // No thread to decode on: the picture is decoded here.
-                let mut scratch = Scratch::default();
-                slice::decode_picture(&e.0.picture, &mut scratch);
+                e.0.picture.run(&mut Scratches::default());
                 Ok(())
             }
             None => Ok(()),
         }
+    }
+}
+
+impl Accel for Cpu {
+    const LONG_SLICES: bool = true;
+    const MONOCHROME: bool = true;
+    const HIGH: bool = true;
+    const GAPS: bool = true;
+
+    fn fits(&self, layout: &Layout) -> bool {
+        self.size == (layout.width as usize / 16, layout.height as usize / 16) && self.bit_depth == layout.bit_depth
+    }
+
+    fn prepare(&mut self, layout: Layout) -> Result<()> {
+        if !self.fits(&layout) {
+            self.size = (layout.width as usize / 16, layout.height as usize / 16);
+            self.bit_depth = layout.bit_depth;
+            self.slots.clear();
+            self.spare.clear();
+            self.spare_wide.clear();
+            self.last = None;
+        }
+        Ok(())
+    }
+
+    fn free_slot(&self, held: &dyn Fn(usize) -> bool) -> Result<usize> {
+        Ok((0..self.slots.len()).find(|&i| !held(i)).unwrap_or(self.slots.len()))
+    }
+
+    fn output(&mut self, slot: usize, time: i64, shown: Shown) {
+        if let Some(Some(pic)) = self.slots.get(slot) {
+            self.shown.push_back((pic.clone(), time, shown));
+        }
+    }
+
+    fn h264(&mut self, p: &h264::Picture) -> Result<()> {
+        if p.sps.mbaff {
+            return Err(crate::Error::Unsupported("interlaced H.264 (MBAFF) isn't decoded on the CPU".into()));
+        }
+        let sps = &p.sps;
+        let (chroma, separate) = (sps.chroma_format as u8, sps.separate_planes);
+        let luma = sps.bit_depth_luma as u8;
+        // Planes coded as monochrome take the luma depth.
+        let depth = [luma, if chroma == 0 || separate { luma } else { sps.bit_depth_chroma as u8 }];
+        let format = Format { chroma, separate, depth };
+        if depth == [8, 8] { self.submit::<u8>(p, format) } else { self.submit::<u16>(p, format) }
     }
 
     fn hevc(&mut self, _: &hevc::Picture) -> Result<()> {
@@ -382,9 +535,16 @@ mod tests {
         let mut units = Vec::new();
         let mut unit = Vec::new();
         let mut slices = false;
+        let mut separate = false;
         for nal in nal_units(data) {
             let kind = crate::h264::nal_type(nal);
-            let first = crate::h264::is_slice(kind) && crate::h264::slice_start(nal).is_some_and(|s| s.0 == 0);
+            if kind == crate::h264::SPS {
+                separate = crate::h264::sps(nal).is_some_and(|s| s.1.separate_planes);
+            }
+            // Colour planes coded apart (4:4:4 streams) start over at 0 too.
+            let plane = crate::h264::colour_plane(nal).unwrap_or(0);
+            let separate = plane > 0 && separate;
+            let first = crate::h264::is_slice(kind) && crate::h264::slice_start(nal).is_some_and(|s| s.0 == 0) && !separate;
             if slices && (matches!(kind, 6..=9) || first) {
                 units.push(std::mem::take(&mut unit));
                 slices = false;
@@ -530,6 +690,138 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// Every conformance stream under `TC_H264_CONF` (a directory for each,
+    /// the reference YUV beside the stream) against its reference, or
+    /// against `<name>.yuv` in `TC_H264_REFS` with `<name>.txt` giving
+    /// `width height pix_fmt` when the directory has none.
+    #[test]
+    #[ignore]
+    fn matches_conformance() {
+        let root = std::path::PathBuf::from(std::env::var("TC_H264_CONF").expect("TC_H264_CONF"));
+        let refs = std::env::var("TC_H264_REFS").ok().map(std::path::PathBuf::from);
+        let only = std::env::var("TC_H264_ONLY").ok();
+        let is_stream = |p: &std::path::Path| {
+            let e = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            ["264", "jsv", "26l", "bits", "h264", "avc", "jvt", "bit"].contains(&e.as_str())
+        };
+        let is_yuv = |p: &std::path::Path| {
+            let e = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            e == "yuv" || e == "qcif"
+        };
+        let mut dirs: Vec<_> = std::fs::read_dir(&root).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
+        dirs.sort();
+        let (mut passed, mut total) = (0, 0);
+        for dir in dirs {
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            if only.as_ref().is_some_and(|o| !o.split(',').any(|o| name.contains(o))) {
+                continue;
+            }
+            // Some archives keep their files a directory down.
+            let mut files = Vec::new();
+            let mut walk = vec![dir.clone()];
+            while let Some(d) = walk.pop() {
+                for p in std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok().map(|e| e.path())) {
+                    if p.is_dir() {
+                        if !p.ends_with("__MACOSX") {
+                            walk.push(p);
+                        }
+                    } else {
+                        files.push(p);
+                    }
+                }
+            }
+            files.sort();
+            let Some(stream) = files.iter().find(|p| is_stream(p)) else { continue };
+            let data = std::fs::read(stream).unwrap();
+            let sps = nal_units(&data).find(|n| crate::h264::nal_type(n) == crate::h264::SPS).and_then(crate::h264::sps).map(|s| s.1);
+            let profile = nal_units(&data).find(|n| crate::h264::nal_type(n) == crate::h264::SPS).and_then(|n| n.get(1).copied()).unwrap_or(0);
+            let info = sps.map_or(String::from("?"), |s| {
+                let scan = if s.frame_mbs_only { "p" } else if s.mbaff { "mbaff" } else { "field" };
+                format!("{profile} {}:{} {}b {scan}", s.chroma_format, s.separate_planes as u8, s.bit_depth_luma.max(s.bit_depth_chroma))
+            });
+            total += 1;
+            // References: the directory's, else one decoded elsewhere.
+            let mut candidates: Vec<(Vec<u8>, bool)> = files.iter().filter(|p| is_yuv(p)).map(|p| (std::fs::read(p).unwrap(), false)).collect();
+            if candidates.is_empty()
+                && let Some(r) = &refs
+                && let Ok(yuv) = std::fs::read(r.join(format!("{name}.yuv")))
+            {
+                let txt = std::fs::read_to_string(r.join(format!("{name}.txt"))).unwrap_or_default();
+                candidates.push((yuv, txt.contains("gray")));
+            }
+            if candidates.is_empty() {
+                println!("{name} [{info}]: no reference");
+                continue;
+            }
+            let mut d = H264Decoder::new().unwrap();
+            let mut frames = Vec::new();
+            let mut failed = None;
+            for (i, unit) in access_units(&data).iter().enumerate() {
+                if let Err(e) = d.decode(unit, i as i64) {
+                    failed = Some(e.to_string());
+                    break;
+                }
+                while let Some(f) = d.receive_planes() {
+                    frames.push(f);
+                }
+            }
+            if failed.is_none() {
+                let _ = d.flush();
+                while let Some(f) = d.receive_planes() {
+                    frames.push(f);
+                }
+            }
+            if let Some(e) = failed {
+                println!("{name} [{info}]: FAIL {e}");
+                continue;
+            }
+            let Some(first) = frames.first() else {
+                println!("{name} [{info}]: FAIL no pictures");
+                continue;
+            };
+            let mut report = String::new();
+            let mut ok = false;
+            for (yuv, gray) in &candidates {
+                let (w, h, f) = (first.width, first.height, first.format);
+                let bytes = if f.depth[0].max(f.depth[1]) > 8 { 2 } else { 1 };
+                let (sx, sy) = f.shift();
+                let (cw, ch) = if f.chroma == 0 { (w.div_ceil(2), h.div_ceil(2)) } else { (w >> sx, h >> sy) };
+                let full = (w * h + 2 * cw * ch) * bytes;
+                let size = if *gray || yuv.len() % full != 0 && yuv.len() % (w * h * bytes) == 0 { w * h * bytes } else { full };
+                let sample = |b: &[u8], i: usize| if bytes == 2 { u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) } else { b[i] as u16 };
+                let grey = 1u16 << (f.depth[1] - 1);
+                let mut bad = 0;
+                let mut first_bad = None;
+                for (n, (p, r)) in frames.iter().zip(yuv.chunks_exact(size)).enumerate() {
+                    let planes = if size == full { 3 } else { 1 };
+                    let mut at = 0;
+                    'planes: for (k, plane) in p.planes.iter().enumerate().take(planes) {
+                        let (pw, ph) = if k == 0 { (w, h) } else { (cw, ch) };
+                        for i in 0..pw * ph {
+                            let v = plane.get(i).copied().unwrap_or(grey);
+                            if v != sample(&r[at..], i) {
+                                bad += 1;
+                                first_bad.get_or_insert((n, k, i % pw, i / pw, v, sample(&r[at..], i)));
+                                break 'planes;
+                            }
+                        }
+                        at += pw * ph * bytes;
+                    }
+                }
+                let expected = yuv.len() / size;
+                let good = bad == 0 && frames.len() == expected;
+                report = format!("{} of {expected} frames, {bad} differ{}", frames.len(), first_bad.map_or(String::new(), |(n, k, x, y, v, e)| format!(", first {n} plane {k} at {x},{y}: {v} for {e}")));
+                if good {
+                    ok = true;
+                    break;
+                }
+            }
+            passed += ok as usize;
+            println!("{name} [{info}]: {} {report}", if ok { "PASS" } else { "FAIL" });
+        }
+        println!("{passed} of {total} pass");
     }
 
     /// Decodes the H.264 in the file `TC_H264_SPEED` (MPEG-TS, MP4 or MKV)

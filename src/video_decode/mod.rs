@@ -261,7 +261,7 @@ impl Backend for crate::mpeg2dec::Mpeg2Decoder {
 
 /// A picture of the CPU decoders, whose planes hold the visible picture only, packed.
 fn packed(f: crate::h264dec::Frame) -> DecodedFrame {
-    let mut frame = DecodedFrame::from_planes(f.data, f.stride, f.rows, f.width, f.height, 8, f.time);
+    let mut frame = DecodedFrame::from_planes(f.data, f.stride, f.rows, f.width, f.height, f.bit_depth, f.time);
     frame.sample_aspect = f.signal.sample_aspect;
     frame.full_range = f.signal.full_range;
     frame.matrix = f.signal.matrix;

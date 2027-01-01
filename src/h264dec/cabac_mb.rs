@@ -4,39 +4,60 @@
 use super::cabac::Cabac;
 use super::picture::*;
 use super::slice::*;
-use super::tables::{LAST8, SIG8_FRAME};
+use super::tables::{LAST8, SIG8_FIELD, SIG8_FRAME};
 use crate::h264;
 
-/// Bit of a chroma AC block's coded_block_flag in [`MbInfo::cbf`].
-fn ac_bit(p: usize, blk: usize) -> u32 {
-    CBF_CHROMA_AC << (p * 4 + blk)
-}
+/// Context offsets by ctxBlockCat (Table 9-34 with ctxBlockCatOffset):
+/// coded_block_flag, significant_coeff_flag, last_significant_coeff_flag
+/// and coeff_abs_level_minus1, then significant_coeff_flag and
+/// last_significant_coeff_flag of field coding.
+const CTX: [[usize; 6]; 14] = [
+    [85, 105, 166, 227, 277, 338],
+    [89, 120, 181, 237, 292, 353],
+    [93, 134, 195, 247, 306, 367],
+    [97, 149, 210, 257, 321, 382],
+    [101, 152, 213, 266, 324, 385],
+    [1012, 402, 417, 426, 436, 451],
+    [460, 484, 572, 952, 776, 864],
+    [464, 499, 587, 962, 791, 879],
+    [468, 513, 601, 972, 805, 893],
+    [1016, 660, 690, 708, 675, 699],
+    [472, 528, 616, 982, 820, 908],
+    [476, 543, 631, 992, 835, 923],
+    [480, 557, 645, 1002, 849, 937],
+    [1020, 718, 748, 766, 733, 757],
+];
 
-/// Context offsets of coded_block_flag, significant_coeff_flag,
-/// last_significant_coeff_flag and coeff_abs_level_minus1 by block
-/// category, frame coding.
-const CBF: [usize; 5] = [85, 89, 93, 97, 101];
-const SIG: [usize; 6] = [105, 120, 134, 149, 152, 402];
-const LAST: [usize; 6] = [166, 181, 195, 210, 213, 417];
-const ABS: [usize; 6] = [227, 237, 247, 257, 266, 426];
+/// Block categories of luma and of 4:4:4 Cb and Cr: Intra_16x16 DC,
+/// Intra_16x16 AC, 4x4 and 8x8.
+const CATS: [[usize; 4]; 3] = [[0, 1, 2, 5], [6, 7, 8, 9], [10, 11, 12, 13]];
 
 /// The coefficients of one block in category `cat` with `max` of them,
-/// into `levels` (zeroed); coded_block_flag is already read.
-fn block(c: &mut Cabac, cat: usize, max: usize, levels: &mut [i32]) -> Result<()> {
+/// into `levels` (zeroed); coded_block_flag is already read. `field`
+/// picks the contexts of field macroblocks, `dc_shift` is log2 NumC8x8
+/// for chroma DC.
+fn block(c: &mut Cabac, cat: usize, max: usize, levels: &mut [i32], field: bool, dc_shift: u32) -> Result<()> {
+    let ctx = &CTX[cat];
+    let (sig_base, last_base) = if field { (ctx[4], ctx[5]) } else { (ctx[1], ctx[2]) };
+    let wide = max == 64;
+    let sig8 = if field { &SIG8_FIELD } else { &SIG8_FRAME };
     let mut pos = [0u8; 64];
     let mut n = 0;
     let mut i = 0;
     let mut ended = false;
     while i + 1 < max {
-        let (sig, last) = match cat {
-            3 => (i.min(2), i.min(2)),
-            5 => (SIG8_FRAME[i] as usize, LAST8[i] as usize),
-            _ => (i, i),
+        let (sig, last) = if wide {
+            (sig8[i] as usize, LAST8[i] as usize)
+        } else if cat == 3 {
+            let k = (i >> dc_shift).min(2);
+            (k, k)
+        } else {
+            (i, i)
         };
-        if c.decision(SIG[cat] + sig) == 1 {
+        if c.decision(sig_base + sig) == 1 {
             pos[n] = i as u8;
             n += 1;
-            if c.decision(LAST[cat] + last) == 1 {
+            if c.decision(last_base + last) == 1 {
                 ended = true;
                 break;
             }
@@ -47,7 +68,7 @@ fn block(c: &mut Cabac, cat: usize, max: usize, levels: &mut [i32]) -> Result<()
         pos[n] = (max - 1) as u8;
         n += 1;
     }
-    let abs = ABS[cat];
+    let abs = ctx[3];
     let cap = 4 - (cat == 3) as u32;
     let (mut gt1, mut eq1) = (0u32, 0u32);
     for &p in pos[..n].iter().rev() {
@@ -85,8 +106,8 @@ fn block(c: &mut Cabac, cat: usize, max: usize, levels: &mut [i32]) -> Result<()
 
 struct Arith<'c, 'a>(&'c mut Cabac<'a>);
 
-impl Elements for Arith<'_, '_> {
-    fn ref_idx(&mut self, d: &Decoder, list: usize, bx: usize, by: usize, max: u32) -> Result<i8> {
+impl<T: Sample> Elements<T> for Arith<'_, '_> {
+    fn ref_idx(&mut self, d: &Decoder<T>, list: usize, bx: usize, by: usize, max: u32) -> Result<i8> {
         let cond = |x: i32, y: i32| -> usize {
             match d.locate(x, y) {
                 None => 0,
@@ -114,7 +135,7 @@ impl Elements for Arith<'_, '_> {
         Ok(v as i8)
     }
 
-    fn mvd(&mut self, d: &Decoder, list: usize, bx: usize, by: usize) -> Result<[i32; 2]> {
+    fn mvd(&mut self, d: &Decoder<T>, list: usize, bx: usize, by: usize) -> Result<[i32; 2]> {
         let abs = |x: i32, y: i32| -> [u32; 2] {
             match d.locate(x, y) {
                 None => [0, 0],
@@ -171,7 +192,7 @@ fn mvd_comp(c: &mut Cabac, off: usize, inc: usize) -> Result<i32> {
     Ok(if c.bypass() == 1 { -(v as i32) } else { v as i32 })
 }
 
-impl Decoder<'_> {
+impl<T: Sample> Decoder<'_, T> {
     fn avail(&self, n: usize, f: impl Fn(&MbInfo) -> bool) -> usize {
         self.nb(n).is_some_and(f) as usize
     }
@@ -198,7 +219,7 @@ impl Decoder<'_> {
         1 + mode + 4 * chroma + 12 * luma
     }
 
-    fn mb_type(&self, s: &SliceState, c: &mut Cabac) -> Result<u32> {
+    fn mb_type(&self, s: &SliceState<T>, c: &mut Cabac) -> Result<u32> {
         Ok(match s.kind {
             h264::I => self.intra_type(c, 3),
             h264::P => {
@@ -235,7 +256,7 @@ impl Decoder<'_> {
         })
     }
 
-    fn sub_type(s: &SliceState, c: &mut Cabac) -> u32 {
+    fn sub_type(s: &SliceState<T>, c: &mut Cabac) -> u32 {
         if s.kind == h264::P {
             if c.decision(21) == 1 {
                 0
@@ -261,7 +282,7 @@ impl Decoder<'_> {
         }
     }
 
-    pub(super) fn cabac_mb(&mut self, s: &SliceState, c: &mut Cabac) -> Result<()> {
+    pub(super) fn cabac_mb(&mut self, s: &SliceState<T>, c: &mut Cabac) -> Result<()> {
         if s.kind != h264::I {
             let off = if s.kind == h264::B { 24 } else { 11 };
             let inc = self.avail(A, |m| m.flags & SKIP == 0) + self.avail(B, |m| m.flags & SKIP == 0);
@@ -277,7 +298,7 @@ impl Decoder<'_> {
         if kind == Kind::Pcm {
             let pos = c.aligned_position();
             self.mb.pcm = Some(pos);
-            c.start(pos + if s.chroma { 384 } else { 256 });
+            c.start(pos + self.pcm_bytes());
             self.last_dqp = false;
             return Ok(());
         }
@@ -306,7 +327,7 @@ impl Decoder<'_> {
         } else if kind == Kind::Inter {
             self.inter_syntax(s, &mut Arith(c))?;
         }
-        if matches!(kind, Kind::INxN | Kind::I16) && s.chroma {
+        if matches!(kind, Kind::INxN | Kind::I16) && self.chroma() {
             let inc = self.avail(A, |m| m.chroma_mode != 0) + self.avail(B, |m| m.chroma_mode != 0);
             let mode = if c.decision(64 + inc) == 0 {
                 0
@@ -319,7 +340,7 @@ impl Decoder<'_> {
             self.cur.chroma_mode = mode as u8;
         }
         if kind != Kind::I16 {
-            self.mb.cbp = self.cbp(s, c);
+            self.mb.cbp = self.cbp(c);
             if self.mb.cbp & 15 != 0
                 && s.transform_8x8_mode
                 && kind != Kind::INxN
@@ -331,7 +352,7 @@ impl Decoder<'_> {
         }
         if self.mb.cbp != 0 || kind == Kind::I16 {
             let dqp = self.qp_delta(c)?;
-            self.apply_qp_delta(dqp);
+            self.apply_qp_delta(dqp)?;
             self.residual_cabac(s, c)?;
         } else {
             self.last_dqp = false;
@@ -344,7 +365,7 @@ impl Decoder<'_> {
         c.decision(399 + inc)
     }
 
-    fn cbp(&self, s: &SliceState, c: &mut Cabac) -> u8 {
+    fn cbp(&self, c: &mut Cabac) -> u8 {
         let mut luma = 0u8;
         for q in 0..4 {
             let (bx, by) = ((q & 1) * 2, (q >> 1) * 2);
@@ -358,7 +379,7 @@ impl Decoder<'_> {
             let inc = cond(bx - 1, by, luma) + 2 * cond(bx, by - 1, luma);
             luma |= (c.decision(73 + inc) as u8) << q;
         }
-        if !s.chroma {
+        if !self.chroma() {
             return luma;
         }
         let cond = |n: usize, bin: u32| self.avail(n, |m| if bin == 0 { m.cbp >> 4 != 0 } else { m.cbp >> 4 == 2 });
@@ -378,7 +399,7 @@ impl Decoder<'_> {
         while c.decision(ctx) == 1 {
             k += 1;
             ctx = 60 + 3;
-            if k > 52 {
+            if k > 128 {
                 return bad();
             }
         }
@@ -387,7 +408,7 @@ impl Decoder<'_> {
 
     /// coded_block_flag condition of a neighbouring block whose bit in
     /// [`MbInfo::cbf`] is `bit`: `None` when its macroblock is unavailable.
-    fn cbf_cond(&self, nb: Option<(Option<usize>, u32)>) -> usize {
+    fn cbf_cond(&self, nb: Option<(Option<usize>, u64)>) -> usize {
         let intra = matches!(self.mb.kind, Kind::INxN | Kind::I16);
         match nb {
             None => intra as usize,
@@ -396,72 +417,111 @@ impl Decoder<'_> {
         }
     }
 
-    fn luma_cbf_inc(&self, blk: usize) -> usize {
+    fn luma_cbf_inc(&self, p: usize, blk: usize) -> usize {
         let (bx, by) = ((blk % 4) as i32, (blk / 4) as i32);
-        let at = |x: i32, y: i32| self.locate(x, y).map(|(mb, b)| (mb, 1u32 << b));
+        let at = |x: i32, y: i32| self.locate(x, y).map(|(mb, b)| (mb, cbf_blk(p, b)));
         self.cbf_cond(at(bx - 1, by)) + 2 * self.cbf_cond(at(bx, by - 1))
     }
 
-    fn mb_cbf_inc(&self, bit: u32) -> usize {
+    /// 8x8 blocks take their neighbours' 8x8 blocks only.
+    fn cbf8_inc(&self, p: usize, q: usize) -> usize {
+        let intra = matches!(self.mb.kind, Kind::INxN | Kind::I16);
+        let cond = |x: i32, y: i32| match self.locate(x, y) {
+            None => intra as usize,
+            Some((None, b)) => (self.cur.cbf & cbf_blk(p, b) != 0) as usize,
+            Some((Some(a), b)) => {
+                let m = self.mbinfo(a);
+                if m.flags & PCM != 0 {
+                    1
+                } else {
+                    (m.flags & TRANSFORM_8X8 != 0 && m.cbf & cbf_blk(p, b) != 0) as usize
+                }
+            }
+        };
+        let (bx, by) = (((q & 1) * 2) as i32, ((q >> 1) * 2) as i32);
+        cond(bx - 1, by) + 2 * cond(bx, by - 1)
+    }
+
+    fn mb_cbf_inc(&self, bit: u64) -> usize {
         let at = |n: usize| self.nbs[n].map(|a| (Some(a), bit));
         self.cbf_cond(at(A)) + 2 * self.cbf_cond(at(B))
     }
 
+    /// Chroma AC blocks sit two to a row, `ch / 4` rows.
     fn chroma_cbf_inc(&self, p: usize, blk: usize) -> usize {
         let (cx, cy) = (blk % 2, blk / 2);
-        let a = if cx > 0 { Some((None, ac_bit(p, blk - 1))) } else { self.nbs[A].map(|m| (Some(m), ac_bit(p, blk + 1))) };
-        let b = if cy > 0 { Some((None, ac_bit(p, blk - 2))) } else { self.nbs[B].map(|m| (Some(m), ac_bit(p, blk + 2))) };
+        let last_row = 2 * (self.ch / 4 - 1);
+        let bit = |b: usize| cbf_blk(1 + p, b);
+        let a = if cx > 0 { Some((None, bit(blk - 1))) } else { self.nbs[A].map(|m| (Some(m), bit(blk + 1))) };
+        let b = if cy > 0 { Some((None, bit(blk - 2))) } else { self.nbs[B].map(|m| (Some(m), bit(blk + last_row))) };
         self.cbf_cond(a) + 2 * self.cbf_cond(b)
     }
 
-    fn residual_cabac(&mut self, s: &SliceState, c: &mut Cabac) -> Result<()> {
-        let qp = self.qp as usize;
+    /// Luma, or a 4:4:4 chroma plane `p` coded like it.
+    fn residual_plane_cabac(&mut self, s: &SliceState<T>, c: &mut Cabac, p: usize) -> Result<()> {
+        let cats = CATS[p];
+        let qp = self.qp_plane(s, p);
         let i16 = self.mb.kind == Kind::I16;
-        if i16 && c.decision(CBF[0] + self.mb_cbf_inc(CBF_LUMA_DC)) == 1 {
+        let field = self.field;
+        if i16 && c.decision(CTX[cats[0]][0] + self.mb_cbf_inc(cbf_dc(p))) == 1 {
             let mut dc = [0i32; 16];
-            block(c, 0, 16, &mut dc)?;
-            self.place_luma_dc(&dc);
-            self.cur.cbf |= CBF_LUMA_DC;
+            block(c, cats[0], 16, &mut dc, field, 0)?;
+            self.place_luma_dc(s, &dc, p);
+            self.cur.cbf |= cbf_dc(p);
         }
-        let list = self.list4(0);
+        let list = self.list4(p);
         let cbp = self.mb.cbp;
         for q in 0..4 {
             if cbp & (1 << q) == 0 {
                 continue;
             }
             if self.mb.transform8 {
-                let mut levels = [0i32; 64];
-                block(c, 5, 64, &mut levels)?;
-                let list8 = if self.mb.kind == Kind::INxN { 0 } else { 1 };
-                self.place8(&levels, q, list8, qp);
-                self.cur.cbf |= 0x33 << ((q & 1) * 2 + (q >> 1) * 8);
+                // Only 4:4:4 codes the flag of 8x8 blocks.
+                if self.cat != 3 || c.decision(CTX[cats[3]][0] + self.cbf8_inc(p, q)) == 1 {
+                    let mut levels = [0i32; 64];
+                    block(c, cats[3], 64, &mut levels, field, 0)?;
+                    let list8 = self.list8(p);
+                    self.place8(&levels, q, list8, qp, p);
+                    self.cur.cbf |= 0x33 * cbf_blk(p, (q & 1) * 2 + (q >> 1) * 8);
+                }
                 continue;
             }
             for k in 0..4 {
                 let blk = BLK[q * 4 + k];
-                let cat = if i16 { 1 } else { 2 };
-                if c.decision(CBF[cat] + self.luma_cbf_inc(blk)) == 0 {
+                let cat = if i16 { cats[1] } else { cats[2] };
+                if c.decision(CTX[cat][0] + self.luma_cbf_inc(p, blk)) == 0 {
                     continue;
                 }
                 let mut l = [0i32; 16];
                 if i16 {
-                    block(c, 1, 15, &mut l[..15])?;
-                    self.place4(&l[..15], 1, list, qp, Target::Luma(blk));
+                    block(c, cat, 15, &mut l[..15], field, 0)?;
+                    self.place4(&l[..15], 1, list, qp, p, blk);
                 } else {
-                    block(c, 2, 16, &mut l)?;
-                    self.place4(&l, 0, list, qp, Target::Luma(blk));
+                    block(c, cat, 16, &mut l, field, 0)?;
+                    self.place4(&l, 0, list, qp, p, blk);
                 }
-                self.cur.cbf |= 1 << blk;
+                self.cur.cbf |= cbf_blk(p, blk);
             }
         }
-        if s.chroma && cbp >> 4 != 0 {
-            let intra = matches!(self.mb.kind, Kind::INxN | Kind::I16);
+        Ok(())
+    }
+
+    fn residual_cabac(&mut self, s: &SliceState<T>, c: &mut Cabac) -> Result<()> {
+        for p in 0..self.luma_planes() {
+            self.residual_plane_cabac(s, c, p)?;
+        }
+        let cbp = self.mb.cbp;
+        let field = self.field;
+        if self.chroma() && cbp >> 4 != 0 {
+            // 4 DC levels and 4 blocks a plane for 4:2:0, 8 for 4:2:2.
+            let n = self.ch / 2;
+            let dc_shift = (n == 8) as u32;
             for p in 0..2 {
-                let bit = CBF_CHROMA_DC << p;
-                if c.decision(CBF[3] + self.mb_cbf_inc(bit)) == 1 {
-                    let mut dc = [0i32; 4];
-                    block(c, 3, 4, &mut dc)?;
-                    self.place_chroma_dc(s, &dc, p, intra);
+                let bit = cbf_dc(1 + p);
+                if c.decision(CTX[3][0] + self.mb_cbf_inc(bit)) == 1 {
+                    let mut dc = [0i32; 8];
+                    block(c, 3, n, &mut dc[..n], field, dc_shift)?;
+                    self.place_chroma_dc(s, &dc, p);
                     self.cur.cbf |= bit;
                 }
             }
@@ -469,14 +529,14 @@ impl Decoder<'_> {
                 for p in 0..2 {
                     let qpc = self.qpc(s, p);
                     let list = self.list4(1 + p);
-                    for blk in 0..4 {
-                        if c.decision(CBF[4] + self.chroma_cbf_inc(p, blk)) == 0 {
+                    for blk in 0..n {
+                        if c.decision(CTX[4][0] + self.chroma_cbf_inc(p, blk)) == 0 {
                             continue;
                         }
                         let mut l = [0i32; 15];
-                        block(c, 4, 15, &mut l)?;
-                        self.place4(&l, 1, list, qpc, Target::Chroma(p, blk));
-                        self.cur.cbf |= ac_bit(p, blk);
+                        block(c, 4, 15, &mut l, field, 0)?;
+                        self.place4(&l, 1, list, qpc, 1 + p, blk);
+                        self.cur.cbf |= cbf_blk(1 + p, blk);
                     }
                 }
             }

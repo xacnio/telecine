@@ -4,9 +4,9 @@
 //! `value` holds codIOffset with `bits` more stream bits below it, so
 //! renormalising only moves `bits` and the stream is read 32 bits at a time.
 
-use super::tables::{CABAC_INIT, RANGE_LPS, TRANS_LPS};
+use super::tables::{CABAC_COPIES, CABAC_INIT, RANGE_LPS, TRANS_LPS};
 
-pub(super) const CONTEXTS: usize = 460;
+pub(super) const CONTEXTS: usize = 1024;
 
 /// Next state after an MPS, by state.
 const TRANS_MPS: [u8; 64] = {
@@ -39,6 +39,10 @@ impl<'a> Cabac<'a> {
         for (c, &(m, n)) in ctx.iter_mut().zip(&CABAC_INIT[init]) {
             let pre = (((m as i32 * qp) >> 4) + n as i32).clamp(1, 126);
             *c = if pre <= 63 { ((63 - pre) << 1) as u8 } else { (((pre - 64) << 1) | 1) as u8 };
+        }
+        for &(first, from, count) in &CABAC_COPIES {
+            let (first, from, count) = (first as usize, from as usize, count as usize);
+            ctx.copy_within(from..from + count, first);
         }
         let mut this = Self { data, pos, value: 0, bits: 0, range: 510, ctx };
         this.start(pos);
