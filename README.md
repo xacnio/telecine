@@ -211,16 +211,19 @@ every system.
 
 - Export: cut, crop, turn, flip, scale, watermark, frame rate, speed (the
   sound keeps its pitch), fades, keyframe interval, re-encode.
-- Sound in an export: EBU R128 loudness, volume with a limiter, mono or
+- Sound in an export: EBU R128 loudness or peak normalization, volume with a limiter, mono or
   stereo downmix, resampling, any set of tracks, all tracks mixed into one,
   or another file's sound added or put in its place at an offset. Video or
-  sound can be dropped, also when copying.
+  sound can be dropped, also when copying. Silence at the start and end can
+  be cut, picture and sound together.
+- Detection of silences, black stretches and scene changes, within about a
+  millisecond of common tools; `split` can cut at them.
 - Cuts copied without encoding that still start on the exact frame.
 - Join files: copied when their tracks match, with times running on from one
   file to the next; otherwise encoded again into one size, with black bars
   and silence where a file has no sound.
-- Split at keyframes without encoding, every N seconds, at given times or by
-  size.
+- Split at keyframes without encoding, every N seconds, at given times, by
+  size, or at scene changes or silences.
 - File tags (title and the rest) are kept, changed or stripped in MP4, MOV,
   Matroska and WebM; MP4 and MOV files put their index first, ready for the
   web.
@@ -427,7 +430,7 @@ cargo run --release --example record -- 10 hevc 60 20000 out.mp4 --window game -
 ## Command line
 
 [`telecine-cli`](crates/telecine-cli) builds a `telecine` program on the
-library, to probe, convert, join, split, repair, record and play files.
+library, to probe, convert, join, split, detect, repair, record and play files.
 [Releases](https://github.com/xacnio/telecine/releases) have it built for
 Windows, Linux and macOS (x86_64 and Arm), also with x264 and x265 (`-gpl`,
 x86_64 only, under the GPL); `cargo binstall telecine-cli` fetches those, and
@@ -449,7 +452,9 @@ telecine convert clip.mp4 music.mp4 --replace-audio song.mp3 --audio-offset 5   
 telecine convert clip.mp4 silent.mp4 --copy --no-audio   # --no-video keeps the sound alone
 telecine convert clip.mp4 rtmp://live.example.com/app/key   # streams it in real time
 telecine join part1.mp4 part2.mkv -o whole.mp4   # --encode --width 1280 for files that differ
-telecine split long.mp4 --every 10:00       # long-001.mp4, ...; or --at 5:00,12:30, --size 500
+telecine split long.mp4 --every 10:00       # long-001.mp4, ...; or --at 5:00,12:30, --size 500, --at-scenes
+telecine detect clip.mp4 --json             # silences, black stretches and scene changes
+telecine convert talk.mp4 clean.mp4 --trim-silence --normalize   # peak at -1 dBFS; --loudness -14 for EBU R128
 telecine convert clip.mp4 tagged.mp4 --copy --title "Trip" --metadata artist=Me
 telecine thumbnail clip.mp4 cover.jpg -t 1:05     # or --sheet 4x4 for a contact sheet
 telecine convert photo.heic photo.jpg --quality 85 --height 1080
