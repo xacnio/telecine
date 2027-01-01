@@ -10,7 +10,15 @@ use super::{Backend, DecodedFrame};
 use crate::bitstream::Signal;
 use crate::error::{Error, Result};
 
+#[cfg(target_os = "linux")]
 const NAMES: &[&str] = &["libvpx.so.9", "libvpx.so.8", "libvpx.so.7"];
+// The decoder's ABI version is checked on opening, so any libvpx can be tried.
+#[cfg(target_os = "macos")]
+const NAMES: &[&str] = &["libvpx.9.dylib", "libvpx.8.dylib", "libvpx.7.dylib", "libvpx.dylib"];
+#[cfg(target_os = "linux")]
+const MISSING: &str = "VP9 needs VA-API or libvpx (package libvpx9, libvpx8 or libvpx7)";
+#[cfg(target_os = "macos")]
+const MISSING: &str = "VP9 needs VideoToolbox or libvpx installed";
 
 /// `VPX_DECODER_ABI_VERSION`.
 const DECODER_ABI_VERSION: c_int = 12;
@@ -110,7 +118,7 @@ unsafe impl Send for Vpx {}
 
 impl Vpx {
     pub fn new() -> Result<Self> {
-        let missing = || Error::Unsupported("VP9 needs VA-API or libvpx (package libvpx9, libvpx8 or libvpx7)".into());
+        let missing = || Error::Unsupported(MISSING.into());
         let library = open(NAMES).ok_or_else(missing)?;
         let functions = functions(&library).ok_or_else(missing)?;
         let mut this =

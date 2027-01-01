@@ -10,9 +10,24 @@ use super::{Backend, DecodedFrame};
 use crate::bitstream::Signal;
 use crate::error::{Error, Result};
 
+#[cfg(target_os = "linux")]
+const SEVEN: &[&str] = &["libdav1d.so.7"];
+#[cfg(target_os = "linux")]
+const SIX: &[&str] = &["libdav1d.so.6"];
+#[cfg(target_os = "linux")]
+const MISSING: &str = "AV1 needs VA-API or libdav1d (package libdav1d7 or libdav1d6)";
+#[cfg(target_os = "macos")]
+const SEVEN: &[&str] = &["libdav1d.7.dylib"];
+#[cfg(target_os = "macos")]
+const SIX: &[&str] = &["libdav1d.6.dylib"];
+#[cfg(target_os = "macos")]
+const MISSING: &str = "AV1 needs VideoToolbox or libdav1d installed";
 
-/// `DAV1D_ERR(EAGAIN)`.
+/// `DAV1D_ERR(EAGAIN)`: errno values differ between systems.
+#[cfg(target_os = "linux")]
 const AGAIN: c_int = -11;
+#[cfg(target_os = "macos")]
+const AGAIN: c_int = -35;
 const LAYOUT_I400: c_int = 0;
 const LAYOUT_I420: c_int = 1;
 
@@ -117,10 +132,10 @@ unsafe impl Send for Dav1d {}
 
 impl Dav1d {
     pub fn new() -> Result<Self> {
-        let missing = || Error::Unsupported("AV1 needs VA-API or libdav1d (package libdav1d7 or libdav1d6)".into());
-        let (library, seven) = match open(&["libdav1d.so.7"]) {
+        let missing = || Error::Unsupported(MISSING.into());
+        let (library, seven) = match open(SEVEN) {
             Some(library) => (library, true),
-            None => (open(&["libdav1d.so.6"]).ok_or_else(missing)?, false),
+            None => (open(SIX).ok_or_else(missing)?, false),
         };
         let functions = functions(&library).ok_or_else(missing)?;
         let mut settings: Box<Room> = Box::new([0; 128]);

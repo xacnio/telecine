@@ -1,19 +1,14 @@
 //! Video decoding on Linux and macOS with the shape Windows has: the
 //! system's GPU decoder first, then the CPU: this crate's own H.264 and
-//! VP8 decoders, and on Linux decoders from system libraries loaded at run
-//! time. Pictures come back in memory, NV12 or P010.
+//! VP8 decoders and decoders from system libraries loaded at run time.
+//! Pictures come back in memory, NV12 or P010.
 
-#[cfg(target_os = "linux")]
 mod cpu;
-#[cfg(target_os = "linux")]
 mod dav1d;
-#[cfg(target_os = "linux")]
 mod de265;
-#[cfg(target_os = "linux")]
 mod nal;
 #[cfg(target_os = "linux")]
 mod nvdec;
-#[cfg(target_os = "linux")]
 mod vpx;
 
 use std::borrow::Cow;
@@ -37,9 +32,11 @@ pub enum Decoder {
     /// VA-API on the GPU only.
     #[cfg(target_os = "linux")]
     VaApi,
-    /// The CPU only: this crate's own decoders for H.264 and VP8, and on
-    /// Linux the system's libraries, libde265 for HEVC, libvpx for VP9 and
-    /// libdav1d for AV1. On macOS only H.264 and VP8.
+    /// The CPU only: this crate's own decoders for H.264 and VP8, and the
+    /// system's libraries, libde265 for HEVC, libvpx for VP9 and libdav1d
+    /// for AV1, loaded when first needed. On macOS they are looked for by
+    /// name and in the package managers' folders (`/opt/homebrew/lib`,
+    /// `/usr/local/lib`, `/opt/local/lib`).
     Cpu,
     /// VideoToolbox only.
     #[cfg(target_os = "macos")]
@@ -171,7 +168,6 @@ impl Backend for crate::macos::vt_decode::VtDecoder {
 }
 
 /// The CPU's decoder for `codec`.
-#[cfg(target_os = "linux")]
 fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
     Ok(match codec {
         VideoCodec::H264 => Box::new(crate::h264dec::H264Decoder::new()?),
@@ -180,15 +176,6 @@ fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
         VideoCodec::Av1 => Box::new(dav1d::Dav1d::new()?),
         VideoCodec::Vp8 => Box::new(crate::vp8dec::Vp8Decoder::new()?),
     })
-}
-
-#[cfg(target_os = "macos")]
-fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
-    match codec {
-        VideoCodec::H264 => Ok(Box::new(crate::h264dec::H264Decoder::new()?)),
-        VideoCodec::Vp8 => Ok(Box::new(crate::vp8dec::Vp8Decoder::new()?)),
-        _ => Err(Error::Unsupported(format!("{codec:?} has no CPU decoder on macOS"))),
-    }
 }
 
 impl Backend for crate::h264dec::H264Decoder {

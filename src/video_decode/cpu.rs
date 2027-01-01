@@ -4,10 +4,18 @@
 use super::DecodedFrame;
 use crate::bitstream::Signal;
 
+/// Folders tried before the loader's own search. On macOS package managers
+/// put libraries where `dlopen` doesn't look by name.
+#[cfg(target_os = "linux")]
+const DIRS: &[&str] = &[""];
+#[cfg(target_os = "macos")]
+const DIRS: &[&str] = &["/opt/homebrew/lib/", "/usr/local/lib/", "/opt/local/lib/", ""];
+
 /// The first of `names` the system has.
 pub(super) fn open(names: &[&str]) -> Option<libloading::Library> {
+    let paths = names.iter().flat_map(|name| DIRS.iter().map(move |dir| format!("{dir}{name}")));
     // SAFETY: Loading a system codec library runs only its own initialisers.
-    names.iter().find_map(|name| unsafe { libloading::Library::new(name) }.ok())
+    paths.into_iter().find_map(|path| unsafe { libloading::Library::new(path) }.ok())
 }
 
 /// Takes functions from a library by name; `?` on any that is missing.

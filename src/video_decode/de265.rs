@@ -10,7 +10,14 @@ use super::DecodedFrame;
 use crate::bitstream::Signal;
 use crate::error::{Error, Result};
 
+#[cfg(target_os = "linux")]
 const NAMES: &[&str] = &["libde265.so.0"];
+#[cfg(target_os = "macos")]
+const NAMES: &[&str] = &["libde265.0.dylib", "libde265.dylib"];
+#[cfg(target_os = "linux")]
+const MISSING: &str = "HEVC needs VA-API or libde265 (package libde265-0)";
+#[cfg(target_os = "macos")]
+const MISSING: &str = "HEVC needs VideoToolbox or libde265 installed";
 
 const OK: c_int = 0;
 const IMAGE_BUFFER_FULL: c_int = 9;
@@ -81,7 +88,7 @@ unsafe impl Send for De265 {}
 
 impl De265 {
     pub fn new() -> Result<Self> {
-        let missing = || Error::Unsupported("HEVC needs VA-API or libde265 (package libde265-0)".into());
+        let missing = || Error::Unsupported(MISSING.into());
         let library = open(NAMES).ok_or_else(missing)?;
         let functions = functions(&library).ok_or_else(missing)?;
         // SAFETY: A new context, set up before any data.

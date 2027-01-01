@@ -39,7 +39,7 @@ lists every gap.
 | Audio codecs | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC |
 | Files, replay buffer, streaming | Yes | Yes | Yes |
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
-| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, PCM) | Yes: D3D11, Media Foundation and NVDEC in export | Yes: VideoToolbox, H.264 also on the CPU | Yes: NVDEC, VA-API, the CPU |
+| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, PCM) | Yes: D3D11, Media Foundation and NVDEC in export | Yes: VideoToolbox, the CPU | Yes: NVDEC, VA-API, the CPU |
 | Export | Yes | Yes: VideoToolbox, SVT-AV1 | Yes: VA-API H.264, x264, x265, SVT-AV1 |
 | Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL; no JPEG XR | Yes, codecs of its own; no HEIC, opening AVIF, camera raw or JPEG XR |
 | Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
@@ -59,9 +59,8 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 - macOS encodes only H.264 and HEVC on the GPU; AV1 needs the `svt-av1`
   feature. Linux encodes only H.264 on the GPU (VA-API); HEVC and AV1 need the
   `x265` or `svt-av1` feature.
-- With no GPU decoder for a stream, macOS can decode only H.264 and VP8 on the CPU, so
-  AV1 does not play on Macs without AV1 hardware. Linux needs libde265,
-  libvpx or libdav1d installed for HEVC, VP9 or AV1 on the CPU.
+- HEVC, VP9 and AV1 on the CPU need the system's libde265, libvpx or
+  libdav1d installed (on macOS from Homebrew or MacPorts).
 - JPEG XR is not opened or saved. Linux does not open HEIC, AVIF or camera raw.
 - The player runs on Wayland only through XWayland. On macOS subtitles get a
   soft shadow, not an outline.
@@ -181,9 +180,10 @@ On the CPU, H.264 is decoded by a decoder of this crate (progressive 8-bit
 4:2:0, Baseline to High, bit-exact on the conformance streams it takes, about
 twice real time for 1080p60 on one core and faster with more), and so is VP8
 (bit-exact on the test vectors of RFC 6386, about 200 frames a second for
-1080p on one core). On Linux, HEVC,
-VP9 and AV1 use the system's libde265, libvpx and libdav1d, loaded when first
-needed. On Windows, CPU pictures are copied to NV12 textures on your device,
+1080p on one core). On Linux and macOS, HEVC, VP9 and AV1 use the system's
+libde265, libvpx and libdav1d, loaded when first needed; macOS also looks in
+`/opt/homebrew/lib`, `/usr/local/lib` and `/opt/local/lib`. On Windows, CPU
+pictures are copied to NV12 textures on your device,
 so they draw like the GPU's. When a GPU decoder turns a stream down before its
 first picture, the next one takes over from the start. `FrameReader` turns any of these pictures
 into scaled BGRA, HDR tone mapped to SDR.
@@ -258,7 +258,9 @@ count.
 - A GPU with a video encoder for hardware encoding. AV1 needs an NVIDIA RTX 40,
   AMD RX 7000 or Intel Arc or newer.
 - Rust 1.88 or later and the MSVC toolchain.
-- macOS 12.3 or later for recording on macOS.
+- macOS 12.3 or later for recording on macOS. For HEVC, VP9 and AV1 on Macs
+  whose GPU doesn't decode them: libde265, libvpx and libdav1d (for example
+  `brew install libde265 libvpx dav1d`).
 - X11, or Wayland with xdg-desktop-portal and PipeWire, and PulseAudio or
   PipeWire's PulseAudio server for sound, for recording on Linux.
 - For video decoding on Linux, any of: the NVIDIA driver (libcuda,
