@@ -3,10 +3,13 @@
 //! offset over all bands searched to fit the bits a frame gets from the bit
 //! reservoir, per band M/S stereo, and Huffman coding with the decoder's
 //! codebooks. The scale factor estimate from the threshold follows 3GPP
-//! TS 26.403. No TNS, PNS or intensity stereo.
+//! TS 26.403. Temporal noise shaping where the spectrum predicts well, and
+//! noise substitution of noisy high bands at low rates. No intensity stereo.
 
 mod mdct;
+mod pns;
 mod quantize;
+mod tns;
 
 use crate::aac::filterbank::windows;
 use crate::aac::ics::{EIGHT_SHORT, LONG_START, LONG_STOP};
@@ -15,6 +18,7 @@ use crate::bit_writer::BitWriter;
 use crate::psy::Psy;
 use mdct::Mdct;
 use quantize::{plan, quantize, write_channel, Coded, Layout, Plan, Target};
+use tns::TnsCode;
 
 /// Samples per channel in a frame.
 pub(crate) const FRAME: usize = 1024;
@@ -36,8 +40,13 @@ const ATTACK_RATIO: f32 = 10.0;
 /// Encodes interleaved PCM to raw AAC-LC frames (no ADTS headers).
 pub(crate) struct AacEncoder {
     channels: usize,
+    sample_rate: u32,
     rate_index: usize,
     bitrate: u32,
+    /// Temporal noise shaping on.
+    tns: bool,
+    /// Lowest frequency sent as noise, none for no noise substitution.
+    noise_from: Option<f32>,
     /// Input per channel, in 16-bit units, from the start of the next
     /// frame's window: one frame of priming zeros at first.
     input: Vec<Vec<f32>>,
@@ -50,6 +59,8 @@ pub(crate) struct AacEncoder {
     /// Window shape of the last frame, 0 sine, 1 KBD.
     shape: u8,
     prev_thr: Vec<Vec<f32>>,
+    /// Long bands that sounded like noise in the last frame, per channel.
+    noisy: Vec<Vec<bool>>,
     long: Mdct,
     short: Mdct,
     psy_long: Psy,
@@ -97,14 +108,18 @@ impl AacEncoder {
         let cutoff = cutoff_hz(bitrate / channels as u32).min(nyquist);
         Ok(Self {
             channels,
+            sample_rate,
             rate_index,
             bitrate,
+            tns: true,
+            noise_from: pns::start_hz(bitrate / channels as u32).filter(|&hz| hz < cutoff),
             input: vec![vec![0.0; FRAME]; channels],
             attacks: Vec::new(),
             loudness: vec![0.0; channels],
             sequence: ONLY_LONG,
             shape: KBD,
             prev_thr: vec![Vec::new(); channels],
+            noisy: vec![Vec::new(); channels],
             long: Mdct::new(1024),
             short: Mdct::new(128),
             psy_long: Psy::new(&long_edges, nyquist / 1024.0, full_scale(1024)),
@@ -193,6 +208,7 @@ impl AacEncoder {
         let bands_short = self.psy_short.bands();
         let mut specs = vec![[0f32; 1024]; self.channels];
         let mut thrs = Vec::with_capacity(self.channels);
+        let mut shaping = Vec::with_capacity(self.channels);
         // KBD windows throughout: their stop band is deeper than the sine's.
         let (prev_shape, shape) = (self.shape, KBD);
         self.shape = shape;
@@ -237,6 +253,14 @@ impl AacEncoder {
                 }
                 self.prev_thr[c] = raw;
             }
+            shaping.push(if self.tns {
+                let (swb, keep) = if short { (swb_short(self.rate_index), self.cutoff.1) } else { (swb_long(self.rate_index), self.cutoff.0) };
+                let uneven: Vec<bool> =
+                    if short { (0..8).map(|w| tns::uneven(&input[448 + 128 * w..704 + 128 * w], 8)).collect() } else { vec![tns::uneven(&input[..2048], 16)] };
+                tns::analyze(spec, &uneven, short, swb, self.rate_index, self.sample_rate, keep)
+            } else {
+                TnsCode::none(short)
+            });
             thrs.push(thr);
         }
 
@@ -248,7 +272,21 @@ impl AacEncoder {
         let bands = layout.bands();
         let groups = layout.groups.len();
 
-        // M/S per band where it needs fewer bits.
+        // Noise substitution in long windows only.
+        let noise: Vec<Vec<Option<i32>>> = (0..self.channels)
+            .map(|c| match self.noise_from {
+                Some(hz) if !short => {
+                    let line = (hz / (self.sample_rate as f32 / 2.0) * 1024.0) as usize;
+                    pns::choose(&layout, &specs[c], &thrs[c], line, &mut self.noisy[c])
+                }
+                _ => {
+                    self.noisy[c].clear();
+                    vec![None; groups * bands]
+                }
+            })
+            .collect();
+
+        // M/S per band where it needs fewer bits; noise bands stay apart.
         let mut ms = vec![false; groups * bands];
         if self.channels == 2 {
             let starts = layout.group_starts();
@@ -257,6 +295,9 @@ impl AacEncoder {
             let (thr_l, thr_r) = (thrs[0].clone(), thrs[1].clone());
             for g in 0..groups {
                 for b in 0..bands {
+                    if noise[0][g * bands + b].is_some() || noise[1][g * bands + b].is_some() {
+                        continue;
+                    }
                     let windows = starts[g]..starts[g] + layout.groups[g];
                     let mut lr = 0f32;
                     let mut mid_side = 0f32;
@@ -308,7 +349,7 @@ impl AacEncoder {
 
         let fixed = 3 + 4 + 3 + if self.channels == 2 { 1 + 2 } else { 0 } + if short { 15 } else { 11 };
         let try_offset = |offset: i32| -> (u32, Vec<Coded>, Vec<Plan>, usize, u8) {
-            let coded: Vec<Coded> = (0..self.channels).map(|c| quantize(&layout, &specs[c], &targets[c], offset)).collect();
+            let coded: Vec<Coded> = (0..self.channels).map(|c| quantize(&layout, &specs[c], &targets[c], offset, &noise[c])).collect();
             let max_sfb = coded.iter().map(|c| c.used).max().unwrap_or(0);
             let plans: Vec<Plan> = coded.iter().map(|c| plan(&layout, c, max_sfb)).collect();
             let mut bits = fixed;
@@ -321,7 +362,7 @@ impl AacEncoder {
                 }
             }
             // Global gain, then pulse, TNS and gain control flags.
-            bits += plans.iter().map(|p| p.bits + 8 + 3).sum::<u32>();
+            bits += plans.iter().zip(&shaping).map(|(p, t)| p.bits + 8 + 3 + t.bits()).sum::<u32>();
             (bits, coded, plans, max_sfb, ms_mode)
         };
         let mut lo = OFFSET_MIN;
@@ -370,7 +411,7 @@ impl AacEncoder {
         };
         if self.channels == 1 {
             w.put(0, 3 + 4);
-            write_channel(&mut w, &layout, &coded[0], &plans[0], max_sfb, Some(&info));
+            write_channel(&mut w, &layout, &coded[0], &plans[0], &shaping[0], max_sfb, Some(&info));
         } else {
             w.put(1, 3);
             w.put(0, 4);
@@ -386,7 +427,7 @@ impl AacEncoder {
                 }
             }
             for c in 0..2 {
-                write_channel(&mut w, &layout, &coded[c], &plans[c], max_sfb, None);
+                write_channel(&mut w, &layout, &coded[c], &plans[c], &shaping[c], max_sfb, None);
             }
         }
         debug_assert_eq!(w.len() as u32 + 3, bits, "counted bits");

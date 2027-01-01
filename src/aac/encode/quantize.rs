@@ -4,6 +4,8 @@
 use crate::aac::huffman_tables as t;
 use crate::bit_writer::BitWriter;
 
+use super::tns::TnsCode;
+
 /// Spectral codebooks by number, 1 to 11.
 const BOOKS: [&[(u32, u8)]; 11] = [
     &t::SPECTRUM1,
@@ -23,6 +25,9 @@ const BOOKS: [&[(u32, u8)]; 11] = [
 const LARGEST: [i32; 12] = [0, 1, 1, 2, 2, 4, 4, 7, 7, 12, 12, 8191];
 /// Pairs of codebooks for the same largest value, tried together.
 const PAIRS: [(u8, u8); 6] = [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 11)];
+
+/// Codebook of bands sent as noise.
+pub(super) const NOISE: u8 = 13;
 
 /// Largest quantized value.
 pub(super) const MAX_QUANT: i32 = 8191;
@@ -135,19 +140,21 @@ impl Target {
 /// A channel quantized with one offset.
 pub(super) struct Coded {
     pub quant: [i32; 1024],
-    /// Per group and band: the scale factor and the codebook, 0 for none.
+    /// Per group and band: the scale factor, or the noise energy, and 0
+    /// for a band without values, 1 for one with, [`NOISE`] for noise.
     pub sf: Vec<i32>,
     pub book: Vec<u8>,
     /// Bands from 0 that hold values, by group.
     pub used: usize,
 }
 
-/// Quantizes with every scale factor `offset` above its target.
-pub(super) fn quantize(layout: &Layout, spec: &[f32; 1024], target: &Target, offset: i32) -> Coded {
+/// Quantizes with every scale factor `offset` above its target; bands with
+/// a `noise` energy are sent as noise.
+pub(super) fn quantize(layout: &Layout, spec: &[f32; 1024], target: &Target, offset: i32, noise: &[Option<i32>]) -> Coded {
     let bands = layout.bands();
     let n = target.sf.len();
     let mut coded = Coded { quant: [0; 1024], sf: vec![0; n], book: vec![0; n], used: 0 };
-    let mut live: Vec<bool> = (0..n).map(|i| (offset as f32) < target.zero_from[i]).collect();
+    let mut live: Vec<bool> = (0..n).map(|i| (offset as f32) < target.zero_from[i] && noise[i].is_none()).collect();
     for i in 0..n {
         if live[i] {
             let sf = (target.sf[i] + offset as f32).max(target.sf_quiet[i]);
@@ -191,8 +198,12 @@ pub(super) fn quantize(layout: &Layout, spec: &[f32; 1024], target: &Target, off
         if !live[i] {
             coded.sf[i] = 0;
         }
+        if let Some(energy) = noise[i] {
+            coded.book[i] = NOISE;
+            coded.sf[i] = energy;
+        }
     }
-    coded.used = (0..n).filter(|&i| live[i]).map(|i| i % bands + 1).max().unwrap_or(0);
+    coded.used = (0..n).filter(|&i| coded.book[i] != 0).map(|i| i % bands + 1).max().unwrap_or(0);
     coded
 }
 
@@ -337,9 +348,13 @@ pub(super) fn plan(layout: &Layout, coded: &Coded, max_sfb: usize) -> Plan {
     let mut bits = 0u32;
     for g in 0..layout.groups.len() {
         // Cost of each band with each codebook, u32::MAX where it can't.
-        let mut cost = vec![[u32::MAX; 12]; max_sfb];
+        let mut cost = vec![[u32::MAX; 14]; max_sfb];
         for (b, cost) in cost.iter_mut().enumerate() {
             let i = g * bands + b;
+            if coded.book[i] == NOISE {
+                cost[NOISE as usize] = 0;
+                continue;
+            }
             let windows = starts[g]..starts[g] + layout.groups[g];
             if coded.book[i] == 0 {
                 cost[0] = 0;
@@ -367,7 +382,7 @@ pub(super) fn plan(layout: &Layout, coded: &Coded, max_sfb: usize) -> Plan {
         let mut best = vec![(u32::MAX, 0usize, 0u8); max_sfb + 1];
         best[0] = (0, 0, 0);
         for end in 1..=max_sfb {
-            for book in 0..12 {
+            for book in 0..14 {
                 let mut sum = 0u32;
                 for (start, cost) in cost[..end].iter().enumerate().rev() {
                     let c = cost[book];
@@ -391,12 +406,17 @@ pub(super) fn plan(layout: &Layout, coded: &Coded, max_sfb: usize) -> Plan {
         }
     }
     // Scale factors: one bit for each band coded without values; the rest
-    // as differences.
+    // as differences. Noise energies are a chain of their own, the first
+    // in 9 bits.
     let mut last = None;
+    let mut last_noise = None;
     for g in 0..layout.groups.len() {
         for b in 0..max_sfb {
             let i = g * bands + b;
-            if books[i] != 0 && coded.book[i] != 0 {
+            if coded.book[i] == NOISE {
+                bits += last_noise.map_or(9, |l| t::SCALEFACTOR[(coded.sf[i] - l + 60) as usize].1 as u32);
+                last_noise = Some(coded.sf[i]);
+            } else if books[i] != 0 && coded.book[i] != 0 {
                 let previous = last.unwrap_or(coded.sf[i]);
                 bits += t::SCALEFACTOR[(coded.sf[i] - previous + 60) as usize].1 as u32;
                 last = Some(coded.sf[i]);
@@ -408,13 +428,21 @@ pub(super) fn plan(layout: &Layout, coded: &Coded, max_sfb: usize) -> Plan {
 
 /// The global gain: the first coded scale factor.
 fn global_gain(coded: &Coded, plan: &Plan) -> i32 {
-    (0..plan.books.len()).find(|&i| plan.books[i] != 0 && coded.book[i] != 0).map_or(100, |i| coded.sf[i])
+    (0..plan.books.len()).find(|&i| plan.books[i] != 0 && coded.book[i] == 1).map_or(100, |i| coded.sf[i])
 }
 
 /// Writes `individual_channel_stream` after `ics_info`: global gain, then
-/// sections, scale factors, three absent tools and the values. `info` is
-/// written in between when the channel has its own.
-pub(super) fn write_channel(w: &mut BitWriter, layout: &Layout, coded: &Coded, plan: &Plan, max_sfb: usize, info: Option<&dyn Fn(&mut BitWriter)>) {
+/// sections, scale factors, TNS and the values. `info` is written in
+/// between when the channel has its own.
+pub(super) fn write_channel(
+    w: &mut BitWriter,
+    layout: &Layout,
+    coded: &Coded,
+    plan: &Plan,
+    tns: &TnsCode,
+    max_sfb: usize,
+    info: Option<&dyn Fn(&mut BitWriter)>,
+) {
     let bands = layout.bands();
     let gain = global_gain(coded, plan);
     w.put(gain as u32, 8);
@@ -441,10 +469,24 @@ pub(super) fn write_channel(w: &mut BitWriter, layout: &Layout, coded: &Coded, p
         }
     }
     let mut last = gain;
+    // The decoder starts the noise chain at the global gain less 90.
+    let mut last_noise = None;
     for g in 0..layout.groups.len() {
         for b in 0..max_sfb {
             let i = g * bands + b;
             if plan.books[i] == 0 {
+                continue;
+            }
+            if plan.books[i] == NOISE {
+                let energy = coded.sf[i];
+                match last_noise {
+                    None => w.put((energy - (gain - 90) + 256) as u32, 9),
+                    Some(l) => {
+                        let (code, len) = t::SCALEFACTOR[(energy - l + 60) as usize];
+                        w.put(code, len as u32);
+                    }
+                }
+                last_noise = Some(energy);
                 continue;
             }
             let sf = if coded.book[i] != 0 { coded.sf[i] } else { last };
@@ -453,13 +495,16 @@ pub(super) fn write_channel(w: &mut BitWriter, layout: &Layout, coded: &Coded, p
             last = sf;
         }
     }
-    // No pulses, no TNS, no gain control.
-    w.put(0, 3);
+    // No pulses, then TNS, no gain control.
+    w.put(0, 1);
+    w.bit(tns.present());
+    tns.write(w);
+    w.put(0, 1);
     let starts = layout.group_starts();
     for g in 0..layout.groups.len() {
         for b in 0..max_sfb {
             let book = plan.books[g * bands + b];
-            if book == 0 {
+            if book == 0 || book > 11 {
                 continue;
             }
             for win in starts[g]..starts[g] + layout.groups[g] {

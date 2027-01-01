@@ -71,7 +71,7 @@ impl Tns {
 }
 
 /// Converts reflection coefficients to direct form predictor coefficients (step-up recursion).
-fn reflection_to_lpc(refl: &[f32]) -> [f32; MAX_ORDER_LONG] {
+pub(crate) fn reflection_to_lpc(refl: &[f32]) -> [f32; MAX_ORDER_LONG] {
     let mut a = [0f32; MAX_ORDER_LONG + 1];
     a[0] = 1.0;
     for (m, &k) in refl.iter().enumerate() {
