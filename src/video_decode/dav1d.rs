@@ -22,9 +22,14 @@ const SEVEN: &[&str] = &["libdav1d.7.dylib"];
 const SIX: &[&str] = &["libdav1d.6.dylib"];
 #[cfg(target_os = "macos")]
 const MISSING: &str = "AV1 needs VideoToolbox or libdav1d installed";
+/// Windows builds carry no version in their names: the library says it.
+#[cfg(windows)]
+const NAMES: &[&str] = &["dav1d.dll", "libdav1d.dll", "libdav1d-7.dll", "libdav1d-6.dll"];
+#[cfg(windows)]
+const MISSING: &str = "AV1 needs dav1d.dll";
 
 /// `DAV1D_ERR(EAGAIN)`: errno values differ between systems.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const AGAIN: c_int = -11;
 #[cfg(target_os = "macos")]
 const AGAIN: c_int = -35;
@@ -133,9 +138,19 @@ unsafe impl Send for Dav1d {}
 impl Dav1d {
     pub fn new() -> Result<Self> {
         let missing = || Error::Unsupported(MISSING.into());
+        #[cfg(not(windows))]
         let (library, seven) = match open(SEVEN) {
             Some(library) => (library, true),
             None => (open(SIX).ok_or_else(missing)?, false),
+        };
+        #[cfg(windows)]
+        let (library, seven) = {
+            let library = open(NAMES).ok_or_else(missing)?;
+            // `dav1d_version_api` came with API version 7.
+            // SAFETY: The signature matches `dav1d.h`.
+            let version = unsafe { library.get::<unsafe extern "C" fn() -> u32>(b"dav1d_version_api\0") };
+            let api = version.map_or(0, |version| unsafe { version() });
+            (library, api >> 16 >= 7)
         };
         let functions = functions(&library).ok_or_else(missing)?;
         let mut settings: Box<Room> = Box::new([0; 128]);

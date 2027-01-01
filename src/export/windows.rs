@@ -168,7 +168,7 @@ impl Export {
                         }
                     },
                     Decoded::Nvdec(frame) => {
-                        let texture = upload(&gpu, frame.data, frame.width, frame.height, &mut uploaded)?;
+                        let texture = upload(&gpu, frame.data, frame.stride(), frame.rows(), &mut uploaded)?;
                         converter.convert_decoded(&texture, 0, picture, slot)?;
                     }
                 }
@@ -380,7 +380,7 @@ fn read_cut(
     Ok(())
 }
 
-/// The source video, decoded by Media Foundation or NVDEC.
+/// The source video, decoded by Media Foundation, or by NVDEC, D3D11 or the CPU.
 enum Video {
     Media(Reader, u32),
     Nvdec(NvdecReader),
@@ -420,7 +420,7 @@ impl Video {
         let gpu_decoder = |kind| NvdecReader::open(path, Some(&gpu.device), (0, 0), kind).map(Self::Nvdec);
         match decoder {
             Decoder::MediaFoundation => media(),
-            Decoder::Nvdec | Decoder::D3d11va => gpu_decoder(decoder),
+            Decoder::Nvdec | Decoder::D3d11va | Decoder::Cpu => gpu_decoder(decoder),
             Decoder::Auto => media().or_else(|first| {
                 gpu_decoder(Decoder::Auto)
                     .map_err(|second| Error::Unsupported(format!("no decoder for the video: {first}; {second}")))

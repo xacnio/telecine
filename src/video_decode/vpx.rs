@@ -19,6 +19,10 @@ const NAMES: &[&str] = &["libvpx.9.dylib", "libvpx.8.dylib", "libvpx.7.dylib", "
 const MISSING: &str = "VP9 needs VA-API or libvpx (package libvpx9, libvpx8 or libvpx7)";
 #[cfg(target_os = "macos")]
 const MISSING: &str = "VP9 needs VideoToolbox or libvpx installed";
+#[cfg(windows)]
+const NAMES: &[&str] = &["vpx.dll", "libvpx.dll", "libvpx-1.dll", "libvpx-9.dll", "libvpx-8.dll", "libvpx-7.dll"];
+#[cfg(windows)]
+const MISSING: &str = "VP9 needs vpx.dll";
 
 /// `VPX_DECODER_ABI_VERSION`.
 const DECODER_ABI_VERSION: c_int = 12;

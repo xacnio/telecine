@@ -49,8 +49,11 @@ typedef struct {
     cudaVideoCodec codec;
     /* Wanted output size, 0 for the picture's own. */
     uint32_t want_width, want_height;
-    /* The decoder's coded and output sizes. */
-    uint32_t coded_width, coded_height, width, height;
+    /* The decoder's coded and output sizes, and the size shown: the output
+       size before it is made even. */
+    uint32_t coded_width, coded_height, width, height, shown_width, shown_height;
+    /* The colour matrix and range the stream gives. */
+    int matrix, full_range;
     uint8_t *frames[QUEUE];
     size_t frame_bytes;
     int64_t times[QUEUE];
@@ -119,6 +122,10 @@ static int CUDAAPI on_sequence(void *user, CUVIDEOFORMAT *f) {
     uint32_t shown_h = f->display_area.bottom - f->display_area.top;
     uint32_t width = even(d->want_width ? d->want_width : shown_w);
     uint32_t height = even(d->want_height ? d->want_height : shown_h);
+    d->shown_width = d->want_width ? d->want_width : shown_w;
+    d->shown_height = d->want_height ? d->want_height : shown_h;
+    d->matrix = f->video_signal_description.matrix_coefficients;
+    d->full_range = f->video_signal_description.video_full_range_flag;
     if (d->decoder && d->coded_width == f->coded_width && d->coded_height == f->coded_height
         && d->width == width && d->height == height)
         return surfaces;
@@ -316,12 +323,19 @@ int tc_nvdec_send(tc_nvdec *d, const uint8_t *data, uint32_t size, int64_t time,
 /* How many shown frames wait. */
 int tc_nvdec_ready(tc_nvdec *d) { return d->count; }
 
-/* The next shown frame, 0 if none. Its bytes stay valid until the next send. */
-int tc_nvdec_receive(tc_nvdec *d, const uint8_t **data, uint32_t *width, uint32_t *height, int64_t *time) {
+/* The next shown frame, 0 if none: `width` x `height` NV12, of which the
+   top-left `shown` is the picture, and its colour matrix and range. Its
+   bytes stay valid until the next send. */
+int tc_nvdec_receive(tc_nvdec *d, const uint8_t **data, uint32_t *width, uint32_t *height, uint32_t *shown, int *colour,
+                     int64_t *time) {
     if (!d->count) return 0;
     *data = d->frames[d->head];
     *width = d->width;
     *height = d->height;
+    shown[0] = d->shown_width;
+    shown[1] = d->shown_height;
+    colour[0] = d->matrix;
+    colour[1] = d->full_range;
     *time = d->times[d->head];
     d->head = (d->head + 1) % QUEUE;
     d->count--;

@@ -1,13 +1,15 @@
-//! Decoding on the GPU without Media Foundation's decoders, for video it has
-//! none for, such as HEVC without its Store extension: NVDEC on NVIDIA GPUs,
-//! D3D11 video decoding for HEVC on the others. Media Foundation still reads
-//! the file; its samples come compressed.
+//! Decoding without Media Foundation's decoders, for video it has none for,
+//! such as HEVC without its Store extension: NVDEC on NVIDIA GPUs, D3D11
+//! video decoding on the others, and the CPU where the GPU can't. Media
+//! Foundation still reads the file; its samples come compressed.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::Path;
 
 use windows::core::{Interface, GUID};
-use windows::Win32::Media::MediaFoundation::{MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_VP80};
+use windows::Win32::Media::MediaFoundation::{
+    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_VP80, MFVideoFormat_VP90,
+};
 
 use crate::d3d11va::D3d11va;
 use crate::error::{Error, Result};
@@ -24,14 +26,23 @@ unsafe extern "C" {
     fn tc_nvdec_open(device: *mut c_void, codec: c_int, width: u32, height: u32, out: *mut *mut Session, err: *mut c_char) -> c_int;
     fn tc_nvdec_send(session: *mut Session, data: *const u8, size: u32, time: i64, end: c_int, err: *mut c_char) -> c_int;
     fn tc_nvdec_ready(session: *mut Session) -> c_int;
-    fn tc_nvdec_receive(session: *mut Session, data: *mut *const u8, width: *mut u32, height: *mut u32, time: *mut i64) -> c_int;
+    fn tc_nvdec_receive(
+        session: *mut Session,
+        data: *mut *const u8,
+        width: *mut u32,
+        height: *mut u32,
+        shown: *mut u32,
+        colour: *mut c_int,
+        time: *mut i64,
+    ) -> c_int;
     fn tc_nvdec_close(session: *mut Session);
 }
 
 /// Which decoder reads the video.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Decoder {
-    /// Media Foundation, or the GPU decoders for what it can't decode.
+    /// Media Foundation, or for what it can't decode NVDEC, D3D11 video
+    /// decoding and the CPU in turn.
     #[default]
     Auto,
     /// Media Foundation only.
@@ -39,19 +50,47 @@ pub enum Decoder {
     /// NVIDIA GPUs only: H.264, HEVC and AV1, 8-bit 4:2:0. Frames pass
     /// through system memory on their way to the encoder.
     Nvdec,
-    /// D3D11 video decoding on any GPU: H.264 (8-bit 4:2:0, progressive)
-    /// and HEVC Main. Frames pass through system memory like NVDEC's. VP8
-    /// decodes on the CPU here.
+    /// D3D11 video decoding on any GPU: H.264 (8-bit 4:2:0, progressive),
+    /// HEVC (Main and Main 10), VP9 (profile 0) and AV1 (Main); then the CPU
+    /// for what the GPU doesn't decode, VP8 always. Frames pass through
+    /// system memory like NVDEC's.
     D3d11va,
+    /// The CPU only, with the decoders of [`VideoDecoder::cpu`](crate::VideoDecoder::cpu):
+    /// this crate's own for H.264 and VP8; libde265, libvpx and libdav1d for
+    /// HEVC, VP9 and AV1, or where they aren't found the system's decoders
+    /// in software.
+    Cpu,
 }
 
-/// A decoded NV12 frame: the luma rows, then half as many chroma rows, each
-/// `width` bytes.
+/// A decoded NV12 frame, `width` x `height` pixels: the luma rows, then
+/// half as many chroma rows, each `width` bytes made even, in an even number
+/// of rows. An odd side has one more column or row in the data.
 pub(crate) struct Nv12<'a> {
     pub time: i64,
     pub width: u32,
     pub height: u32,
+    /// Colour matrix as ITU-T H.273 numbers it, and whether the samples
+    /// are full range.
+    pub matrix: u8,
+    pub full_range: bool,
     pub data: &'a [u8],
+}
+
+impl Nv12<'_> {
+    /// Bytes from one row to the next.
+    pub fn stride(&self) -> u32 {
+        self.width.next_multiple_of(2)
+    }
+
+    /// Rows of luma in the data.
+    pub fn rows(&self) -> u32 {
+        self.height.next_multiple_of(2)
+    }
+
+    /// The picture as BGRA rows of `width` pixels.
+    pub fn bgra(&self) -> Vec<u8> {
+        bgra_of_nv12(self.data, (self.width, self.height), self.matrix, self.full_range)
+    }
 }
 
 fn message(err: &[c_char]) -> String {
@@ -98,13 +137,24 @@ impl Nvdec {
 
     fn receive(&mut self) -> Option<Nv12<'_>> {
         let (mut data, mut width, mut height, mut time) = (std::ptr::null(), 0, 0, 0);
+        let (mut shown, mut colour) = ([0u32; 2], [0 as c_int; 2]);
         // SAFETY: The frame's bytes stay valid until the next send, which needs `&mut self`.
         unsafe {
-            if tc_nvdec_receive(self.session, &mut data, &mut width, &mut height, &mut time) == 0 {
+            let (shown_ptr, colour_ptr) = (shown.as_mut_ptr(), colour.as_mut_ptr());
+            if tc_nvdec_receive(self.session, &mut data, &mut width, &mut height, shown_ptr, colour_ptr, &mut time) == 0 {
                 return None;
             }
             let data = std::slice::from_raw_parts(data, width as usize * height as usize * 3 / 2);
-            Some(Nv12 { time, width, height, data })
+            // The data is the shown size made even.
+            let [w, h] = shown;
+            let fits = (w.next_multiple_of(2), h.next_multiple_of(2)) == (width, height);
+            let (width, height) = if fits { (w, h) } else { (width, height) };
+            // 0 is no matrix, which 4:2:0 can't have: the stream said nothing.
+            let matrix = match colour[0] {
+                0 => 2,
+                m => m as u8,
+            };
+            Some(Nv12 { time, width, height, matrix, full_range: colour[1] != 0, data })
         }
     }
 }
@@ -119,87 +169,130 @@ impl Drop for Nvdec {
 // SAFETY: The session is only used through `&mut self`; CUDA calls push its context.
 unsafe impl Send for Nvdec {}
 
-/// The decoder behind a [`NvdecReader`]: the GPU's, or for VP8 the CPU's.
-pub(crate) enum Backend {
-    Nvdec(Nvdec),
-    D3d11va(Box<D3d11va>),
-    Vp8(Box<Vp8>),
-}
-
-/// This crate's VP8 decoder, frames scaled like the GPU decoders'.
-pub(crate) struct Vp8 {
-    decoder: crate::vp8dec::Vp8Decoder,
+/// A CPU decoder, frames scaled like the GPU decoders'.
+pub(crate) struct Cpu {
+    decoder: Box<dyn crate::video_decode::Backend>,
     size: (u32, u32),
+    /// A frame taken to see whether one is ready.
+    held: Option<crate::video_decode::DecodedFrame>,
     shown: Vec<u8>,
 }
 
-impl Vp8 {
+impl Cpu {
+    fn new(codec: VideoCodec, size: (u32, u32)) -> Result<Self> {
+        Ok(Self { decoder: crate::video_decode::cpu(codec)?, size, held: None, shown: Vec::new() })
+    }
+
     fn send(&mut self, data: &[u8], time: i64, end: bool) -> Result<()> {
         if end { self.decoder.flush() } else { self.decoder.decode(data, time) }
     }
 
+    fn ready(&mut self) -> bool {
+        if self.held.is_none() {
+            self.held = self.decoder.receive();
+        }
+        self.held.is_some()
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+        self.held = None;
+    }
+
     fn receive(&mut self) -> Option<Nv12<'_>> {
-        let f = self.decoder.receive()?;
-        // NV12 rows come in pairs: odd sizes are rounded up.
-        let size = match self.size {
+        let f = self.held.take().or_else(|| self.decoder.receive())?;
+        // 8-bit, HDR tone mapped to BT.709.
+        let nv12 = crate::video_decode::nv12(&f);
+        let (w, h) = match self.size {
             (0, 0) => (f.width, f.height),
-            (w, h) => (w.next_multiple_of(2), h.next_multiple_of(2)),
+            size => size,
         };
-        let (w, h) = size;
-        self.shown = if size == (f.width, f.height) { f.data } else { scale_nv12(&f.data, f.width, f.height, w, h) };
-        Some(Nv12 { time: f.time, width: w, height: h, data: &self.shown })
+        let even = (w.next_multiple_of(2), h.next_multiple_of(2));
+        self.shown =
+            if even == (f.width, f.height) { nv12.into_owned() } else { scale_nv12(&nv12, f.width, f.height, even.0, even.1) };
+        let (matrix, full_range) = if f.is_hdr() { (1, false) } else { (f.matrix, f.full_range) };
+        Some(Nv12 { time: f.time, width: w, height: h, matrix, full_range, data: &self.shown })
     }
 }
 
+/// The decoder behind a [`NvdecReader`].
+pub(crate) enum Backend {
+    Nvdec(Nvdec),
+    D3d11va(Box<D3d11va>),
+    Cpu(Box<Cpu>),
+}
+
 impl Backend {
-    /// `Auto` tries NVDEC, then D3D11. VP8 goes to the CPU but for `Nvdec`.
+    /// What `kind` tries in turn.
+    fn order(kind: Decoder) -> &'static [Decoder] {
+        match kind {
+            Decoder::Auto => &[Decoder::Nvdec, Decoder::D3d11va, Decoder::Cpu],
+            Decoder::Nvdec | Decoder::MediaFoundation => &[Decoder::Nvdec],
+            Decoder::D3d11va => &[Decoder::D3d11va, Decoder::Cpu],
+            Decoder::Cpu => &[Decoder::Cpu],
+        }
+    }
+
+    /// `kind`'s decoder alone: NVDEC, D3D11 or the CPU.
     pub(crate) fn new(
         kind: Decoder,
         device: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
         codec: VideoCodec,
         size: (u32, u32),
     ) -> Result<Self> {
-        if codec == VideoCodec::Vp8 && matches!(kind, Decoder::Auto | Decoder::D3d11va) {
-            let decoder = crate::vp8dec::Vp8Decoder::new()?;
-            return Ok(Self::Vp8(Box::new(Vp8 { decoder, size, shown: Vec::new() })));
+        let order = Self::order(kind);
+        Self::first(&order[..1], device, codec, size).map(|(backend, _)| backend)
+    }
+
+    /// The first of `order` that opens, and what follows it there.
+    fn first(
+        order: &'static [Decoder],
+        device: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+        codec: VideoCodec,
+        size: (u32, u32),
+    ) -> Result<(Self, &'static [Decoder])> {
+        let mut reasons = Vec::new();
+        for (i, kind) in order.iter().enumerate() {
+            let opened = match kind {
+                Decoder::Nvdec => Nvdec::new(device, codec, size).map(Self::Nvdec),
+                Decoder::D3d11va => D3d11va::new(device, codec, size).map(|d| Self::D3d11va(Box::new(d))),
+                _ => Cpu::new(codec, size).map(|d| Self::Cpu(Box::new(d))),
+            };
+            match opened {
+                Ok(backend) => return Ok((backend, &order[i + 1..])),
+                Err(err) => reasons.push(err.to_string()),
+            }
         }
-        let d3d11va = || D3d11va::new(device, codec, size).map(|d| Self::D3d11va(Box::new(d)));
-        match kind {
-            Decoder::D3d11va => d3d11va(),
-            Decoder::Nvdec | Decoder::MediaFoundation => Nvdec::new(device, codec, size).map(Self::Nvdec),
-            Decoder::Auto => Nvdec::new(device, codec, size).map(Self::Nvdec).or_else(|first| {
-                d3d11va().map_err(|second| Error::Unsupported(format!("{first}; {second}")))
-            }),
-        }
+        Err(Error::Unsupported(reasons.join("; ")))
     }
 
     pub(crate) fn send(&mut self, data: &[u8], time: i64, end: bool) -> Result<()> {
         match self {
             Self::Nvdec(d) => d.send(data, time, end),
             Self::D3d11va(d) => d.send(data, time, end),
-            Self::Vp8(d) => d.send(data, time, end),
+            Self::Cpu(d) => d.send(data, time, end),
         }
     }
 
-    fn ready(&self) -> bool {
+    fn ready(&mut self) -> bool {
         match self {
             Self::Nvdec(d) => d.ready(),
             Self::D3d11va(d) => d.ready(),
-            Self::Vp8(d) => d.decoder.has_ready(),
+            Self::Cpu(d) => d.ready(),
         }
     }
 
     pub(crate) fn receive(&mut self) -> Option<Nv12<'_>> {
         match self {
             Self::Nvdec(d) => d.receive(),
-            Self::D3d11va(d) => d.receive().map(|(time, width, height, data)| Nv12 { time, width, height, data }),
-            Self::Vp8(d) => d.receive(),
+            Self::D3d11va(d) => d.receive(),
+            Self::Cpu(d) => d.receive(),
         }
     }
 }
 
-/// The video stream of a file, read by Media Foundation and decoded by NVDEC
-/// or D3D11.
+/// The video stream of a file, read by Media Foundation and decoded by NVDEC,
+/// D3D11 or the CPU.
 pub(crate) struct NvdecReader {
     reader: Reader,
     stream: u32,
@@ -209,16 +302,18 @@ pub(crate) struct NvdecReader {
     device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
     size: (u32, u32),
     decoder: Option<Backend>,
+    /// What takes over, in turn, if the decoder turns the stream down
+    /// before its first frame.
+    next: &'static [Decoder],
     ended: bool,
-    kind: Decoder,
     /// Where reading last started, and whether a frame came since.
     from: i64,
     produced: bool,
 }
 
 impl NvdecReader {
-    /// Opens the first video stream of `path` on the GPU behind `device`, with
-    /// `kind`'s GPU decoder. Frames come out `size`, or at their own where 0.
+    /// Opens the first video stream of `path` with `kind`'s decoders, on the
+    /// GPU behind `device`. Frames come out `size`, or at their own where 0.
     pub fn open(
         path: &Path,
         device: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
@@ -232,15 +327,28 @@ impl NvdecReader {
             .into_iter()
             .find(|s| matches!(s.kind, StreamKind::Video { .. }))
             .ok_or(Error::Unsupported("the file has no video".into()))?;
-        let codec = codec_of(&stream.subtype).ok_or(Error::Unsupported("no GPU decoder for the video's codec".into()))?;
+        let codec = codec_of(&stream.subtype)
+            .ok_or(Error::Unsupported("no decoder of the crate's for the video's codec".into()))?;
         let shown = match stream.kind {
             StreamKind::Video { width, height, .. } => reader.display_size(stream.index).unwrap_or((width, height)),
             _ => unreachable!(),
         };
         reader.select(&[stream.index])?;
         let device = device.cloned();
-        let decoder = Some(Backend::new(kind, device.as_ref(), codec, size)?);
-        Ok(Self { reader, stream: stream.index, codec, shown, device, size, decoder, ended: false, kind, from: 0, produced: false })
+        let (decoder, next) = Backend::first(Backend::order(kind), device.as_ref(), codec, size)?;
+        Ok(Self {
+            reader,
+            stream: stream.index,
+            codec,
+            shown,
+            device,
+            size,
+            decoder: Some(decoder),
+            next,
+            ended: false,
+            from: 0,
+            produced: false,
+        })
     }
 
     /// The picture's shown size, before any scaling.
@@ -252,13 +360,13 @@ impl NvdecReader {
     pub fn seek(&mut self, time: i64) -> Result<()> {
         self.reader.seek(time)?;
         // Nothing from before the seek may reference the new frames: NVDEC
-        // gets a new parser, D3D11 forgets its pictures.
+        // gets a new parser, the others forget their pictures.
         match &mut self.decoder {
             Some(Backend::D3d11va(d)) => d.reset(),
-            Some(Backend::Vp8(d)) => d.decoder.reset(),
+            Some(Backend::Cpu(d)) => d.reset(),
             _ => {
                 self.decoder = None;
-                self.decoder = Some(Backend::new(Decoder::Nvdec, self.device.as_ref(), self.codec, self.size)?);
+                self.decoder = Some(Backend::Nvdec(Nvdec::new(self.device.as_ref(), self.codec, self.size)?));
             }
         }
         self.ended = false;
@@ -268,20 +376,20 @@ impl NvdecReader {
 
     /// The next frame in display order, `None` at the end.
     pub fn read(&mut self) -> Result<Option<Nv12<'_>>> {
-        if let Err(first) = self.fill() {
-            let nvdec = matches!(self.decoder, Some(Backend::Nvdec(_)));
-            if !(self.kind == Decoder::Auto && nvdec && !self.produced) {
+        while let Err(first) = self.fill() {
+            if self.produced || self.next.is_empty() {
                 return Err(first);
             }
-            // NVDEC turns some streams down only once it sees them, such as
-            // 10-bit video: D3D11 takes over from where reading started.
+            // Decoders turn some streams down only once they see them, such
+            // as NVDEC 10-bit video: the next takes over from where reading
+            // started.
             self.decoder = None;
-            let backend = Backend::new(Decoder::D3d11va, self.device.as_ref(), self.codec, self.size)
+            let (backend, next) = Backend::first(self.next, self.device.as_ref(), self.codec, self.size)
                 .map_err(|second| Error::Unsupported(format!("{first}; {second}")))?;
             self.decoder = Some(backend);
+            self.next = next;
             self.reader.seek(self.from)?;
             self.ended = false;
-            self.fill()?;
         }
         let decoder = self.decoder.as_mut().ok_or(Error::Unsupported("no decoder".into()))?;
         self.produced |= decoder.ready();
@@ -307,9 +415,9 @@ impl NvdecReader {
     }
 }
 
-/// A file's video decoded on the GPU into BGRA pictures, for showing it where
-/// Media Foundation has no decoder: NVDEC on NVIDIA GPUs, D3D11 video
-/// decoding for HEVC on the others.
+/// A file's video decoded into BGRA pictures without Media Foundation's
+/// decoders, for showing it where Media Foundation has none: NVDEC on NVIDIA
+/// GPUs, D3D11 video decoding on the others, and the CPU where the GPU can't.
 pub struct NvdecFrames {
     reader: NvdecReader,
 }
@@ -336,8 +444,7 @@ impl NvdecFrames {
     pub fn read(&mut self) -> Result<Option<(std::time::Duration, crate::Picture)>> {
         Ok(self.reader.read()?.map(|frame| {
             let time = std::time::Duration::from_nanos(frame.time.max(0) as u64 * 100);
-            let pixels = bgra_of_nv12(frame.data, frame.width, frame.height);
-            (time, crate::Picture { width: frame.width, height: frame.height, pixels })
+            (time, crate::Picture { width: frame.width, height: frame.height, pixels: frame.bgra() })
         }))
     }
 }
@@ -348,13 +455,43 @@ fn codec_of(subtype: &GUID) -> Option<VideoCodec> {
         s if s == MFVideoFormat_HEVC => Some(VideoCodec::Hevc),
         s if s == MFVideoFormat_AV1 => Some(VideoCodec::Av1),
         s if s == MFVideoFormat_VP80 => Some(VideoCodec::Vp8),
+        s if s == MFVideoFormat_VP90 => Some(VideoCodec::Vp9),
         _ => None,
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The first frame of `units` through `backend`.
+    pub(crate) fn first(backend: &mut Backend, units: &[Vec<u8>]) -> (u32, u32, u32, u32, u8, Vec<u8>, Vec<u8>) {
+        for (i, unit) in units.iter().enumerate() {
+            backend.send(unit, i as i64, false).unwrap();
+            if backend.ready() {
+                break;
+            }
+        }
+        backend.send(&[], 0, true).unwrap();
+        let f = backend.receive().unwrap();
+        (f.width, f.height, f.stride(), f.rows(), f.matrix, f.data.to_vec(), f.bgra())
+    }
+
+    /// Frames asked for at an odd size come at that size, in the colours
+    /// the stream gives: BT.601 for VP8.
+    #[test]
+    fn cpu_frames_keep_odd_sizes() {
+        let units: Vec<Vec<u8>> =
+            crate::webp::vp8::tests::ivf(crate::vp8dec::tests::CLIP).into_iter().map(<[u8]>::to_vec).collect();
+        let (mut backend, _) = Backend::first(Backend::order(Decoder::D3d11va), None, VideoCodec::Vp8, (61, 35)).unwrap();
+        assert!(matches!(backend, Backend::Cpu(_)));
+        let (width, height, stride, rows, matrix, data, bgra) = first(&mut backend, &units);
+        assert_eq!((width, height, stride, rows, matrix), (61, 35, 62, 36, 6));
+        assert_eq!(data.len(), 62 * 36 * 3 / 2);
+        let mut expected = Vec::new();
+        crate::frame::nv12_to_bgra(&data, 62, (61, 35), 6, false, &mut expected);
+        assert_eq!(bgra, expected);
+    }
 
     /// NV12 frames of `path` from Media Foundation, without row padding.
     fn mf_frames(path: &Path, wanted: &[usize]) -> Vec<(i64, Vec<u8>)> {
@@ -403,10 +540,11 @@ mod tests {
         out
     }
 
-    /// The GPU decoder TC_DECODER names: `d3d11va`, or NVDEC.
+    /// The decoder TC_DECODER names: `d3d11va`, `cpu`, or NVDEC.
     fn gpu_decoder() -> Decoder {
         match std::env::var("TC_DECODER").as_deref() {
             Ok("d3d11va") => Decoder::D3d11va,
+            Ok("cpu") => Decoder::Cpu,
             _ => Decoder::Nvdec,
         }
     }

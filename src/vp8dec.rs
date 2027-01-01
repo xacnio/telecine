@@ -55,10 +55,6 @@ impl Vp8Decoder {
         self.keyed = false;
     }
 
-    pub fn has_ready(&self) -> bool {
-        !self.ready.is_empty()
-    }
-
     pub fn receive(&mut self) -> Option<Frame> {
         self.ready.pop_front()
     }

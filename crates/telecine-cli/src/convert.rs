@@ -166,7 +166,6 @@ enum DecoderArg {
     Vaapi,
     #[cfg(target_os = "macos")]
     Videotoolbox,
-    #[cfg(not(windows))]
     Cpu,
 }
 
@@ -185,7 +184,6 @@ impl From<DecoderArg> for telecine::Decoder {
             DecoderArg::Vaapi => Decoder::VaApi,
             #[cfg(target_os = "macos")]
             DecoderArg::Videotoolbox => Decoder::VideoToolbox,
-            #[cfg(not(windows))]
             DecoderArg::Cpu => Decoder::Cpu,
         }
     }

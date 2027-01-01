@@ -4,16 +4,28 @@
 use super::DecodedFrame;
 use crate::bitstream::Signal;
 
-/// Folders tried before the loader's own search. On macOS package managers
-/// put libraries where `dlopen` doesn't look by name.
-#[cfg(target_os = "linux")]
-const DIRS: &[&str] = &[""];
-#[cfg(target_os = "macos")]
-const DIRS: &[&str] = &["/opt/homebrew/lib/", "/usr/local/lib/", "/opt/local/lib/", ""];
+/// Folders tried before the loader's own search, which an empty one
+/// stands for. On macOS package managers put libraries where `dlopen`
+/// doesn't look by name; on Windows the program's own folder comes first,
+/// then the loader's search, `PATH` included.
+fn dirs() -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    return ["/opt/homebrew/lib", "/usr/local/lib", "/opt/local/lib", ""].map(Into::into).to_vec();
+    #[cfg(windows)]
+    return std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.to_path_buf()))
+        .into_iter()
+        .chain([Default::default()])
+        .collect();
+    #[cfg(target_os = "linux")]
+    vec![Default::default()]
+}
 
 /// The first of `names` the system has.
 pub(super) fn open(names: &[&str]) -> Option<libloading::Library> {
-    let paths = names.iter().flat_map(|name| DIRS.iter().map(move |dir| format!("{dir}{name}")));
+    let dirs = dirs();
+    let paths = names.iter().flat_map(|name| dirs.iter().map(move |dir| dir.join(name)));
     // SAFETY: Loading a system codec library runs only its own initialisers.
     paths.into_iter().find_map(|path| unsafe { libloading::Library::new(path) }.ok())
 }

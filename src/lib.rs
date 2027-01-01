@@ -166,8 +166,8 @@ mod soft;
 // The recorder macOS and Linux share.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod session;
-// Video decoding on macOS and Linux.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+// Video decoding on macOS and Linux; on Windows its CPU decoders.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod video_decode;
 // A file's video decoded frame by frame, for exports and thumbnails.
 #[cfg(any(target_os = "macos", target_os = "linux"))]

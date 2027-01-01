@@ -19,7 +19,7 @@ lists every gap.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
 - **Editing and export**: cut, crop, scale, watermark, join, repair, thumbnails, GIFs.
 - **Video decoding**: H.264, HEVC, VP9 and AV1 on the GPU (D3D11, NVDEC, VA-API, VideoToolbox),
-  and H.264 and VP8 on the CPU with decoders of its own.
+  and on the CPU: H.264 and VP8 with decoders of its own, HEVC, VP9 and AV1 with the system's.
 - **Pictures**: open and save JPEG, PNG, WebP, JPEG XL, HEIC, AVIF, TIFF and more, with codecs of its own
   for most; animated GIF, WebP, APNG and JPEG XL, and converting between them.
 - **Playback**: read, decode and play files and live streams (HLS, DASH).
@@ -39,7 +39,7 @@ lists every gap.
 | Audio codecs | AAC, HE-AAC, HE-AAC v2, Opus, MP3, FLAC | AAC, HE-AAC, HE-AAC v2, Opus, MP3, FLAC | AAC, HE-AAC, HE-AAC v2, Opus, MP3, FLAC |
 | Files, replay buffer, streaming | Yes | Yes | Yes |
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
-| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, PCM) | Yes: D3D11, Media Foundation and NVDEC in export | Yes: VideoToolbox, the CPU | Yes: NVDEC, VA-API, the CPU |
+| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, PCM) | Yes: D3D11, the CPU, Media Foundation and NVDEC in export | Yes: VideoToolbox, the CPU | Yes: NVDEC, VA-API, the CPU |
 | Export | Yes | Yes: VideoToolbox, SVT-AV1 | Yes: VA-API H.264, x264, x265, SVT-AV1 |
 | Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL, JPEG XR | Yes, codecs of its own, HEIC and AVIF through the video decoders, camera raw through LibRaw |
 | Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
@@ -76,12 +76,13 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 **On Windows**
 
-- `VideoDecoder` has a CPU path for H.264 and VP8 only: HEVC, VP9 or AV1 the GPU
-  doesn't decode fails there (export still uses Media Foundation and NVDEC).
-  D3D11 takes VP9 only as 8-bit 4:2:0 and AV1 only as Main (8 and 10-bit
-  4:2:0). So opening AVIF or HEIC without the Store extensions needs a GPU
-  that decodes AV1 or HEVC at the picture's size; small HEVC pictures (under
-  144 pixels a side on NVDEC) can be turned down.
+- HEVC, VP9 and AV1 the GPU doesn't decode need libde265, libvpx or libdav1d
+  next to the program or on `PATH`, or Windows' own decoders from the Store's
+  video extensions (most installs have VP9's). D3D11 takes VP9 only as 8-bit
+  4:2:0 and AV1 only as Main (8 and 10-bit 4:2:0); 10-bit VP9 goes to the
+  CPU. Opening AVIF or HEIC without the Store extensions needs a GPU that
+  decodes AV1 or HEVC at the picture's size (small HEVC pictures, under 144
+  pixels a side on NVDEC, can be turned down) or those libraries.
 
 **On every system**
 
@@ -165,9 +166,9 @@ For files you already have:
 - Thumbnails, contact sheets, animated GIFs or WebPs and audio waveforms.
 
 On Windows, export and the media tools decode video through Media
-Foundation, or through the GPU for what Media Foundation can't decode: NVDEC
-on NVIDIA, D3D11 video decoding for H.264 and HEVC on any GPU. On macOS and
-Linux they use `VideoDecoder` (below); crop, turn, scale and watermark run on
+Foundation, or for what Media Foundation can't decode through NVDEC on
+NVIDIA, D3D11 video decoding on any GPU, then the CPU as `VideoDecoder`
+does. On macOS and Linux they use `VideoDecoder` (below); crop, turn, scale and watermark run on
 the CPU, and the video is encoded with VideoToolbox on macOS and with VA-API
 H.264 or the x264, x265 and SVT-AV1 features on Linux.
 
@@ -178,7 +179,7 @@ display order with their colour information (BT.601, BT.709, BT.2020, PQ, HLG):
 
 | System | Tried in turn | Pictures come as |
 |---|---|---|
-| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP9; then the CPU for H.264, and VP8 | NV12 or P010 textures, nothing copied from the GPU |
+| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP9; then the CPU (H.264, HEVC, VP8, VP9, AV1) | NV12 or P010 textures, nothing copied from the GPU |
 | Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP9), the CPU | NV12 or P010 in memory |
 | macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it), the CPU | NV12 or P010 in memory |
 
@@ -186,10 +187,13 @@ On the CPU, H.264 is decoded by a decoder of this crate (progressive 8-bit
 4:2:0, Baseline to High, bit-exact on the conformance streams it takes, about
 twice real time for 1080p60 on one core and faster with more), and so is VP8
 (bit-exact on the test vectors of RFC 6386, about 200 frames a second for
-1080p on one core). On Linux and macOS, HEVC, VP9 and AV1 use the system's
-libde265, libvpx and libdav1d, loaded when first needed; macOS also looks in
-`/opt/homebrew/lib`, `/usr/local/lib` and `/opt/local/lib`. On Windows, CPU
-pictures are copied to NV12 textures on your device,
+1080p on one core). HEVC, VP9 and AV1 use the system's libde265, libvpx and
+libdav1d, loaded when first needed; macOS also looks in `/opt/homebrew/lib`,
+`/usr/local/lib` and `/opt/local/lib`, Windows in the program's folder and on
+`PATH` (`libde265.dll`, `vpx.dll`, `dav1d.dll` or their MinGW names, such as
+`libdav1d-7.dll`). Without them, Windows decodes with its own decoders in
+software, those of the Store's video extensions. On
+Windows, CPU pictures are copied to NV12 or P010 textures on your device,
 so they draw like the GPU's. When a GPU decoder turns a stream down before its
 first picture, the next one takes over from the start. `FrameReader` turns any of these pictures
 into scaled BGRA, HDR tone mapped to SDR.
@@ -250,8 +254,8 @@ and saves AVIF or HEIC with SVT-AV1 or x265 where ImageIO has no encoder.
 | JPEG | Yes | Yes, quality 1 to 100 (90 by default), full colour detail from 90 up; transparency laid over white |
 | PNG | Yes, APNG animations included | Yes, with transparency; animations as APNG |
 | WebP | Yes, with a decoder of its own: lossy, lossless, transparency, animation | Yes, with an encoder of its own: lossy (VP8) with transparency, lossless (VP8L) at quality 100, still or animated |
-| HEIC, HEIF | Yes, on the GPU without the Store extensions (HEVC 8-bit 4:2:0, grids and transparency included); through the extensions otherwise | Yes, through the GPU's HEVC encoder, with transparency, up to 8192 pixels a side |
-| AVIF | Yes, on GPUs that decode AV1, without the Store extensions; through the extensions otherwise | Yes, through the GPU's AV1 encoder or SVT-AV1 (`svt-av1` feature), with transparency, up to 8192 pixels a side |
+| HEIC, HEIF | Yes, through the Store extensions; without them on the GPU, or on the CPU with libde265 (HEVC 8-bit 4:2:0, grids and transparency included) | Yes, through the GPU's HEVC encoder, with transparency, up to 8192 pixels a side |
+| AVIF | Yes, through the Store extensions; without them on GPUs that decode AV1, or on the CPU with libdav1d | Yes, through the GPU's AV1 encoder or SVT-AV1 (`svt-av1` feature), with transparency, up to 8192 pixels a side |
 | GIF | Yes, with a decoder of its own, animation included | Yes, one frame or an animation in up to 255 colours, exact when it has no more (videos become animated GIFs or WebPs through `telecine gif`) |
 | BMP | Yes | Yes; transparency laid over white |
 | TIFF | Yes | Yes, with transparency |
@@ -268,7 +272,9 @@ count.
 ## Requirements
 
 - Windows 10 1903 or later; Windows 11 24H2 for the lowest capture overhead.
-  Process audio capture needs Windows 10 2004.
+  Process audio capture needs Windows 10 2004. For HEVC, VP9 and AV1 on PCs
+  whose GPU doesn't decode them: libde265, libvpx and libdav1d DLLs, or the
+  Store's video extensions.
 - A GPU with a video encoder for hardware encoding. AV1 needs an NVIDIA RTX 40,
   AMD RX 7000 or Intel Arc or newer.
 - Rust 1.88 or later and the MSVC toolchain.

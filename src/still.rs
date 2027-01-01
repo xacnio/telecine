@@ -1,5 +1,6 @@
 //! Pictures as AV1 or HEVC frames, for AVIF and HEIC files: encoded on the
-//! GPU, and decoded on it where Windows has no extension for them.
+//! GPU, and decoded on it, or on the CPU, where Windows has no extension
+//! for them.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -131,10 +132,11 @@ pub(crate) fn open_heif(file: &[u8]) -> Result<Picture> {
     crate::heif::picture(&primary, &mut |coded| decode(primary.codec, coded))
 }
 
-/// Every tile through the first GPU decoder that takes them all.
+/// Every tile through the first decoder that takes them all: the GPU's,
+/// then the CPU's.
 fn decode(codec: VideoCodec, coded: &Coded) -> Result<Planes> {
     let mut failures = Vec::new();
-    for kind in [Decoder::D3d11va, Decoder::Nvdec] {
+    for kind in [Decoder::D3d11va, Decoder::Nvdec, Decoder::Cpu] {
         match decode_with(kind, codec, coded) {
             Ok(planes) => return Ok(planes),
             Err(err) => failures.push(err.to_string()),
@@ -169,7 +171,7 @@ fn decode_with(kind: Decoder, codec: VideoCodec, coded: &Coded) -> Result<Planes
     let drain = |decoder: &mut Backend, tiles: &mut Vec<Option<(u32, u32, Vec<u8>)>>| {
         while let Some(frame) = decoder.receive() {
             if let Some(slot) = usize::try_from(frame.time).ok().and_then(|n| tiles.get_mut(n)) {
-                *slot = Some((frame.width, frame.height, frame.data.to_vec()));
+                *slot = Some((frame.stride(), frame.rows(), frame.data.to_vec()));
             }
         }
     };

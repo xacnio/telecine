@@ -250,10 +250,11 @@ pub(crate) fn scale_nv12_into(data: &[u8], (width, height): (u32, u32), (to_widt
     });
 }
 
-/// Limited range BT.709 NV12 to BGRA. `width` and `height` are even.
-pub(crate) fn bgra_of_nv12(data: &[u8], width: u32, height: u32) -> Vec<u8> {
+/// NV12 to BGRA, `width` x `height` pixels: the data has rows of `width`
+/// made even, and an even number of them. `matrix` as H.273 numbers it.
+pub(crate) fn bgra_of_nv12(data: &[u8], (width, height): (u32, u32), matrix: u8, full_range: bool) -> Vec<u8> {
     let mut out = Vec::new();
-    nv12_to_bgra(data, width as usize, (width as usize, height as usize), 1, false, &mut out);
+    nv12_to_bgra(data, width.next_multiple_of(2) as usize, (width as usize, height as usize), matrix, full_range, &mut out);
     out
 }
 

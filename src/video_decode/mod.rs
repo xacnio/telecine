@@ -1,11 +1,14 @@
 //! Video decoding on Linux and macOS with the shape Windows has: the
 //! system's GPU decoder first, then the CPU: this crate's own H.264 and
 //! VP8 decoders and decoders from system libraries loaded at run time.
-//! Pictures come back in memory, NV12 or P010.
+//! Pictures come back in memory, NV12 or P010. Windows uses the CPU side
+//! only, behind its own `VideoDecoder`.
 
 mod cpu;
 mod dav1d;
 mod de265;
+#[cfg(windows)]
+mod mft;
 mod nal;
 #[cfg(target_os = "linux")]
 mod nvdec;
@@ -14,10 +17,13 @@ mod vpx;
 use std::borrow::Cow;
 
 use crate::error::{Error, Result};
-use crate::frame::{nv12_to_bgra, scale_nv12_into, tone_map};
+use crate::frame::tone_map;
+#[cfg(not(windows))]
+use crate::frame::{nv12_to_bgra, scale_nv12_into};
 use crate::VideoCodec;
 
 /// Which decoder a [`VideoDecoder`] uses.
+#[cfg(not(windows))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Decoder {
     /// The GPU's decoder, or the CPU's where the GPU has none for the
@@ -43,6 +49,7 @@ pub enum Decoder {
     VideoToolbox,
 }
 
+#[cfg(not(windows))]
 impl Decoder {
     /// What [`Auto`](Self::Auto) tries in turn: the GPU's decoders, then
     /// the CPU's.
@@ -167,15 +174,27 @@ impl Backend for crate::macos::vt_decode::VtDecoder {
     }
 }
 
-/// The CPU's decoder for `codec`.
-fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
+/// The CPU's decoder for `codec`: every system's CPU decoders start here.
+pub(crate) fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
     Ok(match codec {
         VideoCodec::H264 => Box::new(crate::h264dec::H264Decoder::new()?),
-        VideoCodec::Hevc => Box::new(nal::Units::new(codec, de265::De265::new()?)),
-        VideoCodec::Vp9 => Box::new(vpx::Vpx::new()?),
-        VideoCodec::Av1 => Box::new(dav1d::Dav1d::new()?),
+        VideoCodec::Hevc => library(codec, || Ok(Box::new(nal::Units::new(codec, de265::De265::new()?))))?,
+        VideoCodec::Vp9 => library(codec, || Ok(Box::new(vpx::Vpx::new()?)))?,
+        VideoCodec::Av1 => library(codec, || Ok(Box::new(dav1d::Dav1d::new()?)))?,
         VideoCodec::Vp8 => Box::new(crate::vp8dec::Vp8Decoder::new()?),
     })
+}
+
+/// A decoder from a system library; on Windows, where none is found, the
+/// system's own decoder in software.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn library(codec: VideoCodec, open: impl FnOnce() -> Result<Box<dyn Backend>>) -> Result<Box<dyn Backend>> {
+    #[cfg(windows)]
+    return open().or_else(|first| {
+        mft::new(codec).map_err(|second| Error::Unsupported(format!("{}; {}", reason(&first), reason(&second))))
+    });
+    #[cfg(not(windows))]
+    open()
 }
 
 impl Backend for crate::h264dec::H264Decoder {
@@ -234,10 +253,12 @@ fn reason(err: &Error) -> String {
 }
 
 /// Units at most kept while the GPU decoder is on trial.
+#[cfg(not(windows))]
 const TRIAL_UNITS: usize = 32;
 
 /// What the GPU decoder was given while it has shown nothing, for the CPU
 /// decoder to start again from if it fails: units, and `None` for a flush.
+#[cfg(not(windows))]
 #[derive(Default)]
 struct Trial {
     units: Vec<Option<(Vec<u8>, i64)>>,
@@ -266,6 +287,7 @@ struct Trial {
 /// while let Some(frame) = decoder.receive() {}
 /// # Ok(()) }
 /// ```
+#[cfg(not(windows))]
 pub struct VideoDecoder {
     codec: VideoCodec,
     backend: Box<dyn Backend>,
@@ -355,6 +377,7 @@ impl DecodedFrame {
     }
 }
 
+#[cfg(not(windows))]
 impl VideoDecoder {
     /// A decoder for `codec`: the GPU's, or the CPU's where the GPU has none.
     pub fn new(codec: VideoCodec) -> Result<Self> {
@@ -490,12 +513,14 @@ impl VideoDecoder {
 
 /// Turns decoded pictures into BGRA bytes, scaled, for showing and
 /// thumbnails.
+#[cfg(not(windows))]
 #[derive(Default)]
 pub struct FrameReader {
     bgra: Vec<u8>,
     scaled: Vec<u8>,
 }
 
+#[cfg(not(windows))]
 impl FrameReader {
     /// A reader with nothing allocated yet.
     pub fn new() -> Self {

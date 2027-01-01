@@ -11,7 +11,6 @@ use windows::core::GUID;
 use super::{container_of, fragmented_duration, rate_of, track_names, AudioInfo, Columns, MediaInfo, Ticks, VideoInfo};
 use crate::clock::HNS_PER_SEC;
 use crate::error::{Error, Result};
-use crate::frame::bgra_of_nv12;
 use crate::image::Picture;
 use crate::mf;
 use crate::nvdec::{Decoder, NvdecReader};
@@ -95,7 +94,7 @@ pub(crate) fn thumbnail_with(path: &Path, at: Duration, width: u32, decoder: Dec
     let gpu_decoder = |kind| gpu_thumbnail(path, (width, height), target, kind);
     match decoder {
         Decoder::MediaFoundation => media(),
-        Decoder::Nvdec | Decoder::D3d11va => gpu_decoder(decoder),
+        Decoder::Nvdec | Decoder::D3d11va | Decoder::Cpu => gpu_decoder(decoder),
         Decoder::Auto => media().or_else(|first| {
             gpu_decoder(Decoder::Auto)
                 .map_err(|second| Error::Unsupported(format!("no decoder for the video: {first}; {second}")))
@@ -143,25 +142,25 @@ fn media_thumbnail(reader: Reader, stream: u32, (width, height): (u32, u32), tar
     Ok(Picture { width, height, pixels })
 }
 
-/// The frame on screen at `target`, decoded and scaled by a GPU decoder.
+/// The frame on screen at `target`, decoded and scaled by the GPU or CPU
+/// decoders.
 fn gpu_thumbnail(path: &Path, size: (u32, u32), target: i64, kind: Decoder) -> Result<Picture> {
     let mut reader = NvdecReader::open(path, None, size, kind)?;
     if target > 0 {
         reader.seek(target)?;
     }
-    let mut shown: Option<(u32, u32, Vec<u8>)> = None;
+    let mut shown = None;
     while let Some(frame) = reader.read()? {
         let late = frame.time > target + HNS_PER_SEC / 1000;
         if late && shown.is_some() {
             break;
         }
-        shown = Some((frame.width, frame.height, frame.data.to_vec()));
+        shown = Some(Picture { width: frame.width, height: frame.height, pixels: frame.bgra() });
         if late {
             break;
         }
     }
-    let (width, height, data) = shown.ok_or(Error::Unsupported("the video has no frames".into()))?;
-    Ok(Picture { width, height, pixels: bgra_of_nv12(&data, width, height) })
+    shown.ok_or(Error::Unsupported("the video has no frames".into()))
 }
 
 /// Tiles `columns` x `rows` frames from evenly through the video into one
@@ -232,7 +231,7 @@ pub fn animation(path: impl AsRef<Path>, range: Option<Range<Duration>>, width: 
             reader.seek(start)?;
         }
         while let Some(frame) = reader.read()? {
-            if !each(frame.time, bgra_of_nv12(frame.data, frame.width, frame.height))? {
+            if !each(frame.time, frame.bgra())? {
                 break;
             }
         }

@@ -18,6 +18,10 @@ const NAMES: &[&str] = &["libde265.0.dylib", "libde265.dylib"];
 const MISSING: &str = "HEVC needs VA-API or libde265 (package libde265-0)";
 #[cfg(target_os = "macos")]
 const MISSING: &str = "HEVC needs VideoToolbox or libde265 installed";
+#[cfg(windows)]
+const NAMES: &[&str] = &["libde265.dll", "libde265-0.dll", "de265.dll"];
+#[cfg(windows)]
+const MISSING: &str = "HEVC needs libde265.dll";
 
 const OK: c_int = 0;
 const IMAGE_BUFFER_FULL: c_int = 9;
