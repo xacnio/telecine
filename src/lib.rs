@@ -76,6 +76,7 @@ mod join;
 #[cfg_attr(windows, allow(dead_code))]
 mod jpeg;
 mod jxl;
+mod jxr;
 mod loudness;
 mod mkv;
 mod mpeg_audio;
