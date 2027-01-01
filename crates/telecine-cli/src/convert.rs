@@ -18,11 +18,12 @@ pub struct Args {
     /// For HLS: the best variant at most this tall.
     #[arg(long)]
     hls_height: Option<u32>,
-    /// The file to write (.mp4, .mov, .mkv, .webm or .ts), the sound alone (.wav,
-    /// .flac, .aac or .mp3), an rtmp:// or rtmps:// address to stream to, or
-    /// for a picture: .jpg, .png, .webp, .avif, .heic, .bmp, .tif, .gif or .jxr.
-    /// Animated GIF, WebP and PNG (APNG) convert to each other, keeping frame
-    /// times and loop count.
+    /// The file to write (.mp4, .mov, .mkv, .webm or .ts), an HLS playlist
+    /// (.m3u8) with its segments beside it, the sound alone (.wav, .flac, .aac
+    /// or .mp3), a subtitle track alone (.srt, .vtt or .ass), an rtmp:// or
+    /// rtmps:// address to stream to, or for a picture: .jpg, .png, .webp,
+    /// .avif, .heic, .bmp, .tif, .gif or .jxr. Animated GIF, WebP and PNG
+    /// (APNG) convert to each other, keeping frame times and loop count.
     output: String,
     /// Copies the video and audio as they are, where the output carries
     /// them, without encoding: fast and lossless.
@@ -205,8 +206,87 @@ pub struct Args {
     /// and FLAC. The source's cover is kept otherwise.
     #[arg(long)]
     cover: Option<PathBuf>,
+    /// Adds a subtitle file (.srt, .vtt or .ass) as a track, timed like the
+    /// input; a language, default and forced may follow, such as
+    /// subs.srt:eng or subs.srt:ger:forced. Again for more.
+    #[arg(long, value_name = "FILE[:LANG]")]
+    add_sub: Vec<String>,
+    /// Leaves out the input's subtitle tracks, which are kept where the
+    /// output carries them: all in .mkv, text in .mp4 and .mov, WebVTT and
+    /// text in .webm.
+    #[arg(long)]
+    no_subs: bool,
+    /// For a .srt, .vtt or .ass output: the subtitle track to save, from 1.
+    #[arg(long, default_value_t = 1, value_parser = parse_track)]
+    sub_track: usize,
+    /// Sets the chapters from a file of lines such as "00:01:30 The storm",
+    /// or in the ;FFMETADATA1 format, timed like the input.
+    #[arg(long, conflicts_with = "no_chapters")]
+    chapters: Option<PathBuf>,
+    /// Leaves out the input's chapters, which are kept in .mp4, .mov, .mkv
+    /// and .webm outputs.
+    #[arg(long)]
+    no_chapters: bool,
+    /// For an .m3u8 output: seconds a segment lasts at least, cut at the
+    /// keyframe that reaches it.
+    #[arg(long, default_value_t = 6.0)]
+    hls_time: f64,
+    /// For an .m3u8 output: fragmented MP4 segments instead of MPEG-TS.
+    #[arg(long)]
+    hls_fmp4: bool,
     #[command(flatten)]
     tags: TagArgs,
+}
+
+/// A subtitle file with its language and flags, from `file[:lang][:default][:forced]`.
+fn added_sub(spec: &str) -> Result<telecine::SubtitleTrack> {
+    let mut path = spec;
+    let (mut language, mut default, mut forced) = (None, false, false);
+    // Suffixes from the right: a drive letter's colon is followed by a path.
+    while let Some((head, tail)) = path.rsplit_once(':') {
+        let word = tail.trim().to_ascii_lowercase();
+        match word.as_str() {
+            "default" => default = true,
+            "forced" => forced = true,
+            _ if language.is_none()
+                && (2..=8).contains(&word.len())
+                && word.chars().all(|c| c.is_ascii_alphabetic() || c == '-') =>
+            {
+                language = Some(word)
+            }
+            _ => break,
+        }
+        path = head;
+    }
+    let opened = telecine::SubtitleTrack::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut track = opened.default(default).forced(forced);
+    if let Some(language) = language {
+        track = track.language(&language);
+    }
+    Ok(track)
+}
+
+/// The chapters from `start` to `end` of `chapters`, timed from `start`: the
+/// one playing at `start` begins at 0.
+fn cut_chapters(chapters: &[telecine::Chapter], start: Duration, end: Option<Duration>) -> Vec<telecine::Chapter> {
+    let mut out = Vec::new();
+    for (i, chapter) in chapters.iter().enumerate() {
+        let next = chapters.get(i + 1).map(|c| c.start);
+        if end.is_some_and(|e| chapter.start >= e) || next.is_some_and(|n| n <= start) {
+            continue;
+        }
+        out.push(telecine::Chapter::new(chapter.start.saturating_sub(start), chapter.title.clone()));
+    }
+    out
+}
+
+/// The chapters asked for: from `--chapters`, else the input's unless left out.
+fn wanted_chapters(args: &Args) -> Result<Option<Vec<telecine::Chapter>>> {
+    if let Some(path) = &args.chapters {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(Some(telecine::parse_chapters(&text)?));
+    }
+    Ok(None)
 }
 
 /// The tags of an MP4, MOV, MKV or WebM output.
@@ -533,6 +613,9 @@ pub fn run(args: Args) -> Result<()> {
     if matches!(extension.as_deref(), Some(e) if PICTURES.contains(&e)) {
         return picture(&args);
     }
+    if matches!(extension.as_deref(), Some("srt" | "vtt" | "ass" | "ssa")) {
+        return save_subtitles(&args);
+    }
     let input = args.input.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     if matches!(input.as_deref(), Some(e) if PICTURES.contains(&e)) && !crate::is_url(&args.input) {
         return picture_video(args);
@@ -754,6 +837,36 @@ fn picture_video(args: Args) -> Result<()> {
     Ok(())
 }
 
+/// One subtitle track of the input saved alone, cut to the range.
+fn save_subtitles(args: &Args) -> Result<()> {
+    let tracks = telecine::SubtitleTrack::from_file(&args.input)?;
+    if tracks.is_empty() {
+        return Err("the input has no subtitle tracks".into());
+    }
+    let track = tracks
+        .get(args.sub_track - 1)
+        .ok_or_else(|| format!("no subtitle track {}: the input has {}", args.sub_track, tracks.len()))?
+        .clone();
+    let track = match (args.start, args.end) {
+        (None, None) => track,
+        (start, end) => track.cut(start.unwrap_or_default()..end.unwrap_or(Duration::MAX)),
+    };
+    track.save(&args.output)?;
+    eprintln!("wrote {} subtitles", track.len());
+    Ok(())
+}
+
+/// The container an output is written in; an HLS playlist's segments are
+/// MPEG-TS or, with --hls-fmp4, fragmented MP4.
+fn output_container(args: &Args, path: &std::path::Path) -> Result<Container> {
+    let fragmented = args.fragmented || (args.hls_fmp4 && telecine_playlist(path));
+    Ok(container_for(path, fragmented).ok_or("the output must end in .mp4, .mov, .mkv, .webm, .ts or .m3u8")?)
+}
+
+fn telecine_playlist(path: &std::path::Path) -> bool {
+    extension(path) == "m3u8"
+}
+
 /// Packets as they are into the new container or the stream.
 fn copy(args: Args, stream: bool) -> Result<()> {
     let (mut demuxer, _) = crate::open_input(&args.input, args.hls_height)?;
@@ -808,9 +921,12 @@ fn copy(args: Args, stream: bool) -> Result<()> {
         builder = builder.stream(&args.output);
     } else {
         let path = PathBuf::from(&args.output);
-        let container = container_for(&path, args.fragmented).ok_or("the output must end in .mp4, .mov, .mkv, .webm or .ts")?;
+        let container = output_container(&args, &path)?;
         builder = builder.file(&path).container(container);
-        edits = matches!(container, Container::Mp4 | Container::Mov);
+        edits = matches!(container, Container::Mp4 | Container::Mov) && !telecine_playlist(&path);
+        if telecine_playlist(&path) {
+            builder = builder.hls_segment(Duration::from_secs_f64(args.hls_time.max(0.1)));
+        }
     }
     let start = args.start.map(|d| (d.as_nanos() / 100) as i64);
     let end = args.end.map(|d| (d.as_nanos() / 100) as i64);
@@ -820,14 +936,30 @@ fn copy(args: Args, stream: bool) -> Result<()> {
     // loop plays each round from that keyframe. Files that can't seek start
     // at the first keyframe after it.
     let mut first_seek = None;
+    // Where the output plays from, on the input's timeline.
+    let mut zero = start.unwrap_or(0);
     if let Some(start) = start {
         first_seek = seek(&mut demuxer, start)?;
-        if let Some(key) = first_seek
-            && edits
-            && rounds == 1
-        {
-            builder = builder.trim(start - key);
+        if let Some(key) = first_seek {
+            if edits && rounds == 1 {
+                builder = builder.trim(start - key);
+            } else {
+                zero = key;
+            }
         }
+    }
+    if !stream && !crate::is_url(&args.input) {
+        let hns = |t: i64| Duration::from_nanos(t.max(0) as u64 * 100);
+        let (from, to) = (hns(zero), end.map(hns));
+        for track in side_subtitles(&args)? {
+            builder = builder.subtitle(track.cut(from..to.unwrap_or(Duration::MAX)));
+        }
+        let chapters = match wanted_chapters(&args)? {
+            Some(given) => given,
+            None if args.no_chapters => Vec::new(),
+            None => telecine::chapters(&args.input).unwrap_or_default(),
+        };
+        builder = builder.chapters(cut_chapters(&chapters, from, to));
     }
     let mut recorder = builder.start()?;
     // A stream from the web comes in real time already.
@@ -915,6 +1047,19 @@ fn seek(demuxer: &mut Demuxer<crate::Source>, start: i64) -> Result<Option<i64>>
     }
 }
 
+/// The input's subtitle tracks unless left out, then those added, on the
+/// input's timeline.
+fn side_subtitles(args: &Args) -> Result<Vec<telecine::SubtitleTrack>> {
+    let mut tracks = Vec::new();
+    if !args.no_subs {
+        tracks = telecine::SubtitleTrack::from_file(&args.input).unwrap_or_default();
+    }
+    for spec in &args.add_sub {
+        tracks.push(added_sub(spec)?);
+    }
+    Ok(tracks)
+}
+
 /// The video's frame rate rounded, for the file's time scale.
 fn demuxer_fps(path: &PathBuf) -> Option<u32> {
     let mut demuxer = Demuxer::open(BufReader::new(File::open(path).ok()?)).ok()?;
@@ -937,7 +1082,7 @@ fn demuxer_fps(path: &PathBuf) -> Option<u32> {
 fn encode(args: Args) -> Result<()> {
     use telecine::{Corner, Encoder, Export, Picture, Rotation, Watermark};
     let output = PathBuf::from(&args.output);
-    let container = container_for(&output, args.fragmented).ok_or("the output must end in .mp4, .mov, .mkv, .webm or .ts")?;
+    let container = output_container(&args, &output)?;
     let encoder = match args.encoder {
         EncoderArg::Gpu => Encoder::Hardware,
         #[cfg(feature = "x264")]
@@ -1027,6 +1172,21 @@ fn encode(args: Args) -> Result<()> {
         export = export.cover(crate::picture::cover_bytes(path)?);
     }
     export = effects(export, &args);
+    if args.no_subs {
+        export = export.no_subtitles();
+    }
+    for spec in &args.add_sub {
+        export = export.subtitle(added_sub(spec)?);
+    }
+    if args.no_chapters {
+        export = export.no_chapters();
+    }
+    if let Some(chapters) = wanted_chapters(&args)? {
+        export = export.chapters(chapters);
+    }
+    if telecine_playlist(&output) {
+        export = export.hls_segment(Duration::from_secs_f64(args.hls_time.max(0.1)));
+    }
     if args.start.is_some() || args.end.is_some() {
         export = export.range(args.start.unwrap_or_default()..args.end.unwrap_or(Duration::from_secs(1 << 40)));
     }
@@ -1428,5 +1588,26 @@ mod tests {
         assert!(parse_color("12345").is_err());
         assert_eq!(parse_amount(-1.0, 1.0)("-0.5"), Ok(-0.5));
         assert!(parse_amount(0.0, 3.0)("4").is_err());
+    }
+
+    #[test]
+    fn reads_added_subtitles_and_cuts_chapters() {
+        let dir = std::env::temp_dir().join(format!("telecine-cli-subs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.srt");
+        std::fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHi\n").unwrap();
+        let track = added_sub(&format!("{}:ger:forced", path.display())).unwrap();
+        assert_eq!((track.language_code(), track.is_forced(), track.is_default()), (Some("ger"), true, false));
+        let track = added_sub(&path.display().to_string()).unwrap();
+        assert_eq!((track.language_code(), track.len()), (None, 1));
+        assert!(added_sub(&format!("{}:eng", dir.join("missing.srt").display())).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let secs = Duration::from_secs;
+        let chapter = |s: u64, title: &str| telecine::Chapter::new(secs(s), title);
+        let list = [chapter(0, "A"), chapter(10, "B"), chapter(20, "C")];
+        let cut = cut_chapters(&list, secs(12), Some(secs(20)));
+        assert_eq!(cut, [telecine::Chapter::new(secs(0), "B")]);
+        assert_eq!(cut_chapters(&list, secs(0), None), list);
     }
 }

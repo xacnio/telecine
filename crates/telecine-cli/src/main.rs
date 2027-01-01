@@ -191,6 +191,9 @@ fn container_for(path: &Path, fragmented: bool) -> Option<Container> {
         ("mkv" | "mka", _) => Container::Mkv,
         ("webm", _) => Container::WebM,
         ("ts" | "m2ts" | "mts", _) => Container::Ts,
+        // An HLS playlist: MPEG-TS segments, or fragmented MP4 ones.
+        ("m3u8", false) => Container::Ts,
+        ("m3u8", true) => Container::Mp4Fragmented,
         _ => return None,
     })
 }

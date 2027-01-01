@@ -149,6 +149,10 @@ pub fn run(args: Args) -> Result<()> {
     let mut count = 0u64;
     let metadata = demuxer.metadata().to_vec();
     let cover = demuxer.cover().map(|c| (crate::picture::cover_kind(c), c.len()));
+    let chapters = match crate::is_url(&args.input) {
+        true => Vec::new(),
+        false => telecine::chapters(&args.input).unwrap_or_default(),
+    };
     if args.json {
         write!(out, "{{\"file\":{},\"duration\":", json_string(&name))?;
         match demuxer.duration() {
@@ -162,6 +166,14 @@ pub fn run(args: Args) -> Result<()> {
             Some((kind, bytes)) => write!(out, ",\"cover\":{{\"format\":{},\"bytes\":{bytes}}}", json_string(kind))?,
             None => write!(out, ",\"cover\":null")?,
         }
+        let list: Vec<String> = chapters
+            .iter()
+            .map(|c| {
+                let start = seconds((c.start.as_nanos() / 100) as i64);
+                format!("{{\"start\":{start},\"title\":{}}}", json_string(&c.title))
+            })
+            .collect();
+        write!(out, ",\"chapters\":[{}]", list.join(","))?;
         if args.packets {
             write!(out, ",\"packets\":[")?;
         }
@@ -240,6 +252,9 @@ pub fn run(args: Args) -> Result<()> {
     }
     if let Some((kind, bytes)) = cover {
         writeln!(out, "  cover: {kind}, {:.1} KB", bytes as f64 / 1024.0)?;
+    }
+    for (i, chapter) in chapters.iter().enumerate() {
+        writeln!(out, "  chapter {}: {} {}", i + 1, clock((chapter.start.as_nanos() / 100) as i64), chapter.title)?;
     }
     for track in &tracks {
         let mut line = format!("  track {}: {}", track.id, describe(track));
