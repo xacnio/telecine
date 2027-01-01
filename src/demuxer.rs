@@ -1768,6 +1768,7 @@ struct Mp4Track {
     /// Decoding time the next fragment without a `tfdt` starts at.
     next: u64,
     video: Option<VideoCodec>,
+    pcm: demux::PcmStorage,
 }
 
 /// One sample, placed from the start of its `moof`, or of the file for
@@ -1902,8 +1903,9 @@ impl Mp4 {
     }
 
     /// A sample as a packet.
-    fn packet(&self, s: &Placed, data: Vec<u8>) -> Option<Packet> {
+    fn packet(&self, s: &Placed, mut data: Vec<u8>) -> Option<Packet> {
         let track = self.tracks.get(&s.track)?;
+        track.pcm.convert(&mut data);
         let scale = track.timescale;
         let dts = s.dts as i64 - track.delay;
         let pts = dts + s.composition as i64;
@@ -2001,7 +2003,14 @@ impl Mp4 {
                 Media::Subtitle { codec } => (TrackKind::Subtitle { codec }, None),
             };
             let audio = matches!(kind, TrackKind::Audio { .. });
-            self.table.extend(sample_table(&trak[8..], info.id));
+            // PCM that QuickTime lists frame by frame is read a chunk at a time.
+            let frame = match (&kind, pcm_format(&info.config)) {
+                (TrackKind::Audio { codec: AudioCodec::Pcm, channels, .. }, Some((bits, _))) => {
+                    bits / 8 * *channels as u32
+                }
+                _ => 0,
+            };
+            self.table.extend(sample_table(&trak[8..], info.id, frame));
             // Audio the edit list leaves out is the encoder's priming and padding.
             let audio_start = (audio && info.delay > 0).then_some(0);
             // The edit counts Layer III's 529 decoder samples, which the
@@ -2023,6 +2032,7 @@ impl Mp4 {
                 defaults: defaults.get(&info.id).copied().unwrap_or_default(),
                 next: 0,
                 video,
+                pcm: info.pcm,
             });
             tracks.push(Track { id: info.id, kind, config: info.config, language, audio_start, audio_end });
         }
@@ -2182,7 +2192,10 @@ fn movie_duration(moov: &[u8]) -> Option<i64> {
 }
 
 /// The samples a track's `stbl` lists, placed in the file.
-fn sample_table(trak: &[u8], track: u32) -> Vec<Placed> {
+/// The samples a `moov` lists for a track. `frame`: bytes of a PCM
+/// frame, for PCM tracks; their samples of single frames are joined up
+/// within each chunk.
+fn sample_table(trak: &[u8], track: u32, frame: u32) -> Vec<Placed> {
     let stbl = find(trak, b"mdia")
         .and_then(|mdia| find(&mdia[8..], b"minf"))
         .and_then(|minf| find(&minf[8..], b"stbl"))
@@ -2194,6 +2207,8 @@ fn sample_table(trak: &[u8], track: u32) -> Vec<Placed> {
     // `stsz` has the fixed size where the count goes in other tables.
     let (count, sizes) = (u32_at(stsz, 0).unwrap_or(0) as usize, stsz.get(4..).unwrap_or_default());
     let count = if fixed == 0 { count.min(sizes.len() / 4) } else { count.min(1 << 22) };
+    // QuickTime's PCM may say a size of 1 for each frame.
+    let fixed = if fixed != 0 && (fixed as u32) < frame { frame as usize } else { fixed };
     let size_of = |i: usize| if fixed != 0 { fixed as u32 } else { u32_at(sizes, i * 4).unwrap_or(0) };
     let offsets: Vec<u64> = if let Some((n, data)) = table(b"stco") {
         data.as_chunks::<4>().0.iter().take(n).map(|b| u32::from_be_bytes(*b) as u64).collect()
@@ -2245,6 +2260,24 @@ fn sample_table(trak: &[u8], track: u32) -> Vec<Placed> {
                 i += 1;
             }
         }
+    }
+    if frame > 0 && fixed as u32 == frame {
+        // Runs of frames next to each other, up to 4096 a packet.
+        let mut joined: Vec<Placed> = Vec::with_capacity(out.len() / 1024 + 1);
+        for s in out {
+            match joined.last_mut() {
+                Some(last)
+                    if last.offset + last.size as u64 == s.offset
+                        && last.size < 4096 * frame
+                        && last.dts + last.duration as u64 == s.dts =>
+                {
+                    last.size += s.size;
+                    last.duration += s.duration;
+                }
+                _ => joined.push(s),
+            }
+        }
+        return joined;
     }
     // Without `stss` every sample is a keyframe.
     if let Some((n, stss)) = table(b"stss") {

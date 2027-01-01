@@ -348,6 +348,41 @@ pub(crate) struct TrackInfo {
     pub delay: u64,
     /// How long the one edit presents, in the movie's timescale.
     pub edit: Option<u64>,
+    /// How PCM samples are stored, where packets need them changed.
+    pub pcm: PcmStorage,
+}
+
+/// PCM samples stored other than as packets carry them: little endian,
+/// 8-bit ones unsigned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PcmStorage {
+    #[default]
+    AsPackets,
+    /// Big endian samples of this many bytes.
+    BigEndian(usize),
+    /// Signed 8-bit samples.
+    Signed8,
+}
+
+impl PcmStorage {
+    /// Turns stored samples into what packets carry.
+    pub fn convert(self, data: &mut [u8]) {
+        match self {
+            Self::AsPackets => {}
+            Self::BigEndian(bytes) => data.chunks_exact_mut(bytes.max(1)).for_each(<[u8]>::reverse),
+            Self::Signed8 => data.iter_mut().for_each(|b| *b ^= 0x80),
+        }
+    }
+
+    /// Storage of `bits` wide samples, in big endian or not; 8-bit ones signed or not.
+    fn of(bits: u32, big: bool, signed: bool) -> Self {
+        match bits {
+            8 if signed => Self::Signed8,
+            8 => Self::AsPackets,
+            _ if big => Self::BigEndian(bits as usize / 8),
+            _ => Self::AsPackets,
+        }
+    }
 }
 
 /// The first child box of `body` named `name`, whole.
@@ -388,8 +423,9 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
     let fourcc: [u8; 4] = entry.get(4..8)?.try_into().ok()?;
     let sound = [
         b"mp4a", b".mp3", b"Opus", b"fLaC", b"alac", b"ac-3", b"ec-3", b"dtsc", b"dtsh", b"dtsl", b"dtse", b"ipcm",
-        b"fpcm",
+        b"fpcm", b"lpcm", b"sowt", b"twos", b"NONE", b"raw ", b"in24", b"in32", b"fl32", b"fl64",
     ];
+    let mut pcm = PcmStorage::AsPackets;
     let (media, config) = if sound.contains(&&fourcc) {
         let mut channels = u16::from_be_bytes(entry.get(24..26)?.try_into().ok()?);
         let mut sample_rate = u32_at(entry, 32)? >> 16;
@@ -411,12 +447,33 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
             b"fLaC" => (AudioCodec::Flac, find(boxes, b"dfLa")?.get(16..50)?.to_vec()),
             b".mp3" => (AudioCodec::Mp3, Vec::new()),
             // Little endian samples of the size `pcmC` gives.
+            // Samples of the size `pcmC` gives, little endian where its flag says.
             b"ipcm" | b"fpcm" => {
                 let pcmc = find(boxes, b"pcmC")?;
-                if pcmc.get(12)? & 1 == 0 {
-                    return None;
-                }
-                (AudioCodec::Pcm, crate::demuxer::pcm_config(*pcmc.get(13)? as u32, &fourcc == b"fpcm"))
+                let (bits, float) = (*pcmc.get(13)? as u32, &fourcc == b"fpcm");
+                pcm = PcmStorage::of(bits, pcmc.get(12)? & 1 == 0, true);
+                (AudioCodec::Pcm, crate::demuxer::pcm_config(bits, float))
+            }
+            // QuickTime's: the flags of a version 2 description, or the
+            // format and the entry's sample size, big endian unless an
+            // `enda` says otherwise.
+            b"lpcm" => {
+                let (bits, flags) = (u32_at(entry, 56)?, u32_at(entry, 60)?);
+                pcm = PcmStorage::of(bits, flags & 2 != 0, flags & 4 != 0);
+                (AudioCodec::Pcm, crate::demuxer::pcm_config(bits, flags & 1 != 0))
+            }
+            b"sowt" | b"twos" | b"NONE" | b"raw " | b"in24" | b"in32" | b"fl32" | b"fl64" => {
+                let bits = match &fourcc {
+                    b"in24" => 24,
+                    b"in32" | b"fl32" => 32,
+                    b"fl64" => 64,
+                    b"raw " => 8,
+                    _ => u16::from_be_bytes(entry.get(26..28)?.try_into().ok()?) as u32,
+                };
+                let enda = find(boxes, b"wave").and_then(|w| find(w.get(8..)?, b"enda")).or_else(|| find(boxes, b"enda"));
+                let little = &fourcc == b"sowt" || enda.and_then(|e| e.get(9)).is_some_and(|&b| b != 0);
+                pcm = PcmStorage::of(bits, !little, &fourcc != b"raw ");
+                (AudioCodec::Pcm, crate::demuxer::pcm_config(bits, matches!(&fourcc, b"fl32" | b"fl64")))
             }
             b"alac" => {
                 // The cookie after the box's header and flags; QuickTime
@@ -507,7 +564,7 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
             _ => Some(u64::from_be_bytes(elst.get(16..24)?.try_into().ok()?)),
         })
         .filter(|&d| d > 0);
-    Some(TrackInfo { id, timescale, media, config, name, delay, edit })
+    Some(TrackInfo { id, timescale, media, config, name, delay, edit, pcm })
 }
 
 /// An `OpusHead` from a `dOps` body.

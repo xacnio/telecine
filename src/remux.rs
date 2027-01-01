@@ -62,6 +62,75 @@ pub(crate) fn qt_ftyp() -> Vec<u8> {
     b.data
 }
 
+/// `init` with its PCM sample entries (`ipcm`, `fpcm`) as QuickTime has
+/// them: `lpcm` in a version 2 sound description, a frame a packet.
+pub(crate) fn qt_pcm(init: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(init.len());
+    for (kind, _, item) in children(init) {
+        match &kind {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                let body = qt_pcm(&item[8..]);
+                out.extend_from_slice(&(body.len() as u32 + 8).to_be_bytes());
+                out.extend_from_slice(&kind);
+                out.extend_from_slice(&body);
+            }
+            b"stsd" if item.len() >= 16 => {
+                let mut body = item[8..16].to_vec();
+                for (kind, _, entry) in children(&item[16..]) {
+                    match (&kind, lpcm(entry)) {
+                        (b"ipcm" | b"fpcm", Some(lpcm)) => body.extend_from_slice(&lpcm),
+                        _ => body.extend_from_slice(entry),
+                    }
+                }
+                out.extend_from_slice(&(body.len() as u32 + 8).to_be_bytes());
+                out.extend_from_slice(b"stsd");
+                out.extend_from_slice(&body);
+            }
+            _ => out.extend_from_slice(item),
+        }
+    }
+    out
+}
+
+/// An `lpcm` sound description for an `ipcm` or `fpcm` entry.
+fn lpcm(entry: &[u8]) -> Option<Vec<u8>> {
+    let channels = u16::from_be_bytes(entry.get(24..26)?.try_into().ok()?) as u32;
+    let rate = u32_at(entry, 32)? >> 16;
+    let pcmc = demux::find(entry.get(36..)?, b"pcmC")?;
+    let (little, bits) = (pcmc.get(12)? & 1 != 0, *pcmc.get(13)? as u32);
+    let float = entry.get(4..8)? == b"fpcm";
+    // Float, big endian, signed integer, packed.
+    let flags = float as u32 | (!little as u32) << 1 | ((!float && bits > 8) as u32) << 2 | 8;
+    let mut b = Boxes::default();
+    let lpcm = b.open(b"lpcm");
+    b.zeros(6);
+    b.u16(1);
+    b.u16(2);
+    b.zeros(6);
+    b.u16(3);
+    b.u16(16);
+    b.u16(0xfffe);
+    b.u16(0);
+    b.u32(0x0001_0000);
+    b.u32(72);
+    b.u64((rate as f64).to_bits());
+    b.u32(channels);
+    b.u32(0x7f00_0000);
+    b.u32(bits);
+    b.u32(flags);
+    b.u32(bits / 8 * channels);
+    b.u32(1);
+    b.close(lpcm);
+    Some(b.data)
+}
+
+/// Bytes of a frame of an `lpcm` track in `stsd`, whose samples the
+/// tables list one frame each.
+fn lpcm_frame(stsd: &[u8]) -> Option<u32> {
+    let entry = children(stsd.get(16..)?).next()?.2;
+    (entry.get(4..8)? == b"lpcm" && u32_at(entry, 68)? == 1).then(|| u32_at(entry, 64)).flatten().filter(|&b| b > 0)
+}
+
 /// Writes `src`, a fragmented MP4 from this crate, to `dst` as a regular file.
 /// Returns its size.
 pub(crate) fn progressive(src: &mut File, dst: &Path, container: Container) -> Result<u64> {
@@ -340,8 +409,14 @@ fn runs<T: PartialEq + Copy>(values: &[T]) -> Vec<(u32, T)> {
 
 fn stbl(b: &mut Boxes, body: &[u8], table: &Table, co64: bool) {
     let stbl = b.open(b"stbl");
-    if let Some((_, _, stsd)) = children(body).find(|(kind, ..)| kind == b"stsd") {
+    let stsd = children(body).find(|(kind, ..)| kind == b"stsd").map(|(_, _, stsd)| stsd);
+    if let Some(stsd) = stsd {
         b.raw(stsd);
+    }
+    if let Some(frame) = stsd.and_then(lpcm_frame) {
+        pcm_tables(b, table, frame, co64);
+        b.close(stbl);
+        return;
     }
 
     let stts = b.full(b"stts", 0, 0);
@@ -405,6 +480,11 @@ fn stbl(b: &mut Boxes, body: &[u8], table: &Table, co64: bool) {
     }
     b.close(stsz);
 
+    chunk_offsets(b, table, co64);
+    b.close(stbl);
+}
+
+fn chunk_offsets(b: &mut Boxes, table: &Table, co64: bool) {
     let offsets = b.full(if co64 { b"co64" } else { b"stco" }, 0, 0);
     b.u32(table.chunk_offsets.len() as u32);
     for &offset in &table.chunk_offsets {
@@ -415,5 +495,37 @@ fn stbl(b: &mut Boxes, body: &[u8], table: &Table, co64: bool) {
         }
     }
     b.close(offsets);
-    b.close(stbl);
+}
+
+/// The tables of a QuickTime PCM track: a sample each frame of `frame`
+/// bytes, the packets' frames in their chunks.
+fn pcm_tables(b: &mut Boxes, table: &Table, frame: u32, co64: bool) {
+    let mut sizes = table.sizes.iter();
+    let chunks: Vec<u32> =
+        table.chunk_samples.iter().map(|&n| sizes.by_ref().take(n as usize).map(|&s| s / frame).sum()).collect();
+    let total: u32 = chunks.iter().sum();
+    let stts = b.full(b"stts", 0, 0);
+    b.u32(1);
+    b.u32(total);
+    b.u32(1);
+    b.close(stts);
+    let stsc = b.full(b"stsc", 0, 0);
+    let mut entries: Vec<(u32, u32)> = Vec::new();
+    for (i, &count) in chunks.iter().enumerate() {
+        if entries.last().is_none_or(|&(_, last)| last != count) {
+            entries.push((i as u32 + 1, count));
+        }
+    }
+    b.u32(entries.len() as u32);
+    for (first, count) in entries {
+        b.u32(first);
+        b.u32(count);
+        b.u32(1);
+    }
+    b.close(stsc);
+    let stsz = b.full(b"stsz", 0, 0);
+    b.u32(frame);
+    b.u32(total);
+    b.close(stsz);
+    chunk_offsets(b, table, co64);
 }

@@ -221,9 +221,10 @@ impl Mp4File {
         let ftyp = u32::from_be_bytes(init[..4].try_into().unwrap()) as usize;
         match container {
             Container::Mov | Container::MovFragmented => {
-                // The init segment starts with its `ftyp`; QuickTime wants its own.
+                // The init segment starts with its `ftyp`; QuickTime wants its own,
+                // and its own PCM sample entries.
                 sink.write(&remux::qt_ftyp())?;
-                sink.write(&init[ftyp..])?;
+                sink.write(&remux::qt_pcm(&init[ftyp..]))?;
             }
             _ => sink.write(init)?,
         }
