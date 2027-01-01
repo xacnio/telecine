@@ -127,6 +127,12 @@ pub(crate) struct Imdct {
 
 impl Imdct {
     pub fn new(m: usize) -> Self {
+        // 2/N with N = 2m, the standard's IMDCT scale.
+        Self::scaled(m, OUTPUT_SCALE / m as f64)
+    }
+
+    /// With `scale` in place of the AAC output scale.
+    pub fn scaled(m: usize, scale: f64) -> Self {
         let twiddle = (0..m / 2)
             .map(|k| {
                 let a = -PI * (k as f64 + 0.125) / m as f64;
@@ -137,8 +143,7 @@ impl Imdct {
             m,
             fft: Fft::new(m / 2),
             twiddle,
-            // 2/N with N = 2m, the standard's IMDCT scale.
-            scale: (OUTPUT_SCALE / m as f64) as f32,
+            scale: scale as f32,
             re: vec![0.0; m / 2],
             im: vec![0.0; m / 2],
             dct: vec![0.0; m],

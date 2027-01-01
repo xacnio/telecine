@@ -129,6 +129,10 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
                         text(&mut entry, 0x86, "A_ALAC");
                         element(&mut entry, 0x63A2, &track.config);
                     }
+                    AudioCodec::Vorbis => {
+                        text(&mut entry, 0x86, "A_VORBIS");
+                        element(&mut entry, 0x63A2, &track.config);
+                    }
                 }
                 if track.delay > 0 {
                     uint(&mut entry, 0x56AA, track.delay * 1_000_000_000 / track.timescale.max(1) as u64);

@@ -21,7 +21,7 @@
 mod bits;
 mod config;
 pub(crate) mod encode;
-mod filterbank;
+pub(crate) mod filterbank;
 mod huffman;
 mod huffman_tables;
 mod ics;

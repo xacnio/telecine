@@ -32,6 +32,8 @@ pub enum AudioCodec {
     Pcm,
     /// Apple Lossless: read and decoded only.
     Alac,
+    /// Vorbis: read and decoded only.
+    Vorbis,
 }
 
 /// How the encoder spends bits.

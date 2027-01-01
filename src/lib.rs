@@ -104,6 +104,7 @@ mod ts;
 mod tuning;
 mod webp;
 mod vp9;
+mod vorbis;
 // What the VideoToolbox decoder does without system calls, tested everywhere.
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(windows, allow(dead_code))]

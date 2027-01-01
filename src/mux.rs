@@ -385,6 +385,7 @@ impl Writer<'_> {
                 AudioCodec::Pcm if pcm.is_some_and(|(_, float)| float) => b"fpcm",
                 AudioCodec::Pcm => b"ipcm",
                 AudioCodec::Alac => b"alac",
+                AudioCodec::Vorbis => return Err(Error::Unsupported("Vorbis in MP4 output".into())),
             });
             b.zeros(6);
             b.u16(1);
@@ -408,6 +409,7 @@ impl Writer<'_> {
                     b.raw(&audio.config);
                     b.close(alac);
                 }
+                AudioCodec::Vorbis => {}
                 AudioCodec::Flac => {
                     let dfla = b.full(b"dfLa", 0, 0);
                     // The last metadata block: STREAMINFO.

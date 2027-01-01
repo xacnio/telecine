@@ -1,7 +1,8 @@
 //! Audio decoding to f32 PCM, optionally converted to another rate and
-//! channel count on the way out. PCM, FLAC, AAC (LC, HE-AAC, HE-AAC v2)
-//! and MPEG audio are decoded here, Opus with libopus; on Windows, the AAC
-//! this decoder doesn't take goes to the decoder Windows ships.
+//! channel count on the way out. PCM, FLAC, ALAC, Vorbis, AAC (LC, HE-AAC,
+//! HE-AAC v2) and MPEG audio are decoded here, Opus with libopus; on
+//! Windows, the AAC this decoder doesn't take goes to the decoder Windows
+//! ships.
 
 use std::collections::VecDeque;
 #[cfg(windows)]
@@ -325,9 +326,10 @@ fn open(codec: AudioCodec, config: &[u8]) -> Result<(IMFTransform, Format, bool)
     }
 }
 
-/// Audio decoding to f32 PCM. PCM, FLAC, AAC (LC, HE-AAC, HE-AAC v2) and
-/// MPEG audio (MP3, MP2) are decoded here, Opus with libopus when built with
-/// the `opus` feature. Parametric stereo is decoded in its baseline form.
+/// Audio decoding to f32 PCM. PCM, FLAC, ALAC, Vorbis, AAC (LC, HE-AAC,
+/// HE-AAC v2) and MPEG audio (MP3, MP2) are decoded here, Opus with libopus
+/// when built with the `opus` feature. Parametric stereo is decoded in its
+/// baseline form.
 ///
 /// Feed it packets with [`decode`](Self::decode), take what's ready with
 /// [`receive`](Self::receive). Give an output format to have the audio
@@ -356,6 +358,9 @@ pub struct AudioDecoder {
     ready: VecDeque<AudioFrame>,
     /// Time the next output starts at when a decoder gives none.
     next: Option<i64>,
+    /// Where the output last carried on from, the samples since and their
+    /// rate: the next time counts from there, so rounding doesn't add up.
+    run: (i64, i64, i64),
     /// Time of the first input since the start or a reset: the MP3 decoder
     /// times its first output by a later input.
     first_input: Option<i64>,
@@ -408,6 +413,7 @@ impl AudioDecoder {
             resampler: None,
             ready: VecDeque::new(),
             next: None,
+            run: (0, 0, 0),
             first_input: None,
             audible: (None, None),
         };
@@ -477,7 +483,9 @@ impl AudioDecoder {
         if data.is_empty() {
             return Ok(());
         }
-        if self.next.is_none() {
+        // Vorbis gives nothing for its first packet, and the next one's sound
+        // starts at that one's time.
+        if self.next.is_none() && !matches!(self.backend, Backend::Native(Native::Vorbis(_))) {
             self.first_input.get_or_insert(time);
         }
         let samples = match &mut self.backend {
@@ -524,6 +532,7 @@ impl AudioDecoder {
             #[cfg(feature = "opus")]
             Backend::Opus(opus) => opus.reset(),
             Backend::Native(Native::Aac(aac)) => aac.decoder.reset(),
+            Backend::Native(Native::Vorbis(vorbis)) => vorbis.reset(),
             Backend::Native(Native::Mpeg(mpeg)) => {
                 mpeg.decoder.reset();
                 mpeg.skip = None;
@@ -589,7 +598,11 @@ impl AudioDecoder {
         };
         let mut frame = AudioFrame { samples, time, sample_rate: rate, channels };
         let rate = rate.max(1) as i64;
-        self.next = Some(time + frame.len() as i64 * HNS_PER_SEC / rate);
+        if self.next != Some(time) || self.run.2 != rate {
+            self.run = (time, 0, rate);
+        }
+        self.run.1 += frame.len() as i64;
+        self.next = Some(self.run.0 + self.run.1 * HNS_PER_SEC / rate);
         // Samples from `time` to `to`, rounded.
         let length = frame.len() as i64;
         let count = |to: i64| (((to - time) * rate + HNS_PER_SEC / 2).div_euclid(HNS_PER_SEC)).clamp(0, length) as usize;
@@ -685,6 +698,7 @@ enum Native {
     Aac(Box<AacDecoder>),
     Mpeg(Box<MpegDecoder>),
     Alac(Box<AlacDecoder>),
+    Vorbis(Box<crate::vorbis::VorbisDecoder>),
 }
 
 /// AAC and the length of its last frame, for a broken one.
@@ -758,6 +772,10 @@ impl Native {
                 let config = crate::alac::AlacConfig::parse(config).ok_or_else(|| Error::Unsupported("ALAC needs its config".into()))?;
                 Self::Alac(Box::new(AlacDecoder { decoder: crate::alac::AlacDecoder::new(config), config }))
             }
+            AudioCodec::Vorbis => {
+                let setup = crate::vorbis::Setup::parse(config).ok_or_else(|| Error::Unsupported("Vorbis needs its three headers".into()))?;
+                Self::Vorbis(Box::new(crate::vorbis::VorbisDecoder::new(setup)))
+            }
             _ => return Ok(None),
         }))
     }
@@ -787,6 +805,11 @@ impl Native {
                 let channels = alac.config.channels as usize;
                 Ok(alac.decoder.decode(data).unwrap_or_else(|_| vec![0.; alac.config.frame_length as usize * channels]))
             }
+            // A broken packet is left out; the next starts over.
+            Self::Vorbis(vorbis) => Ok(vorbis.decode(data).unwrap_or_else(|_| {
+                vorbis.reset();
+                Vec::new()
+            })),
             Self::Mpeg(mpeg) => {
                 // A packet that isn't MPEG audio is left out.
                 let mut samples = mpeg.decoder.decode(data).unwrap_or_default();

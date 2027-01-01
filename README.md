@@ -13,7 +13,7 @@ lists every gap.
 - **Recording**: a monitor, a window or part of either, kept on the GPU from capture to encoder.
 - **Encoding**: H.264, HEVC and AV1 on NVIDIA, AMD and Intel GPUs or on the CPU.
 - **Audio**: system sound, one app, microphones, each as its own track or mixed;
-  AAC (HE-AAC v2 included), MP3, Opus, FLAC and ALAC decoded, and AAC, MP3 and FLAC encoded, by code of its own on every system.
+  AAC (HE-AAC v2 included), MP3, Opus, Vorbis, FLAC and ALAC decoded, and AAC, MP3 and FLAC encoded, by code of its own on every system.
 - **Files**: MP4, MOV, Matroska, WebM and MPEG-TS that stay playable after a crash.
 - **Replay buffer**: keep the last N seconds and save them at any time.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
@@ -39,7 +39,7 @@ lists every gap.
 | Audio codecs | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC |
 | Files, replay buffer, streaming | Yes | Yes | Yes |
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
-| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, FLAC, ALAC, PCM) | Yes: D3D11, Media Foundation and NVDEC in export | Yes: VideoToolbox, H.264 also on the CPU | Yes: NVDEC, VA-API, the CPU |
+| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, PCM) | Yes: D3D11, Media Foundation and NVDEC in export | Yes: VideoToolbox, H.264 also on the CPU | Yes: NVDEC, VA-API, the CPU |
 | Export | Yes | Yes: VideoToolbox, SVT-AV1 on Intel Macs | Yes: VA-API H.264, x264, x265, SVT-AV1 |
 | Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL; no JPEG XR | Yes, codecs of its own; no HEIC, opening AVIF, camera raw or JPEG XR |
 | Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
@@ -87,8 +87,8 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   interlaced video, High 10, 4:2:2 or 4:4:4. GPU decoders may take them.
 - Video codecs other than H.264, HEVC, VP9 and AV1 (MPEG-2, VC-1, VP8 video,
   ProRes and others) are not decoded; VP9 is not encoded.
-- Audio codecs other than AAC, MP3, MP2, Opus, FLAC, ALAC and PCM (AC-3,
-  E-AC-3, DTS, Vorbis and others) are not decoded. The AAC encoder makes AAC-LC
+- Audio codecs other than AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC and PCM
+  (AC-3, E-AC-3, DTS and others) are not decoded. The AAC encoder makes AAC-LC
   only, not HE-AAC.
 
 ## Features in detail
@@ -189,7 +189,7 @@ into scaled BGRA, HDR tone mapped to SDR.
 | `Demuxer` | Reads packets as they arrive (HLS, DASH, live), from any `Read`, or from a file or ranged reader with seeking |
 | `VideoDecoder` | Decodes H.264, HEVC (10-bit and HDR10/HLG included), VP9 and AV1; see [Video decoding](#video-decoding) |
 | `FrameReader` | Turns decoded frames into scaled BGRA for previews, tone mapping HDR to SDR |
-| `AudioDecoder` | Turns AAC (LC, HE-AAC and HE-AAC v2 with parametric stereo), MP3 and MP2, Opus, FLAC, ALAC (Apple Lossless, from MP4, MOV and Matroska) and PCM into f32 PCM at the rate and channel count you ask for, with decoders of its own on every system. HE-AAC and parametric stereo match the ISO conformance references to the limit of their 24-bit samples |
+| `AudioDecoder` | Turns AAC (LC, HE-AAC and HE-AAC v2 with parametric stereo), MP3 and MP2, Opus, Vorbis, FLAC, ALAC (Apple Lossless, from MP4, MOV and Matroska) and PCM into f32 PCM at the rate and channel count you ask for, with decoders of its own on every system. HE-AAC and parametric stereo match the ISO conformance references to the limit of their 24-bit samples |
 | `save_audio` | Saves a track as WAV, FLAC, AAC or MP3; a track already in the target codec is copied |
 | `subtitle_text`, `parse_subtitles` | Text subtitle tracks come out as packets that `subtitle_text` reads; `parse_subtitles` reads .srt and .vtt files |
 | `SubtitleDecoder` | Turns PGS, VobSub and DVB subtitle packets into BGRA pictures placed on the video, with when they show and go |
@@ -210,6 +210,7 @@ into scaled BGRA, HDR tone mapped to SDR.
 | AAC | Yes | Audio tracks (`save_audio`) |
 | WAV | Yes | Audio tracks (`save_audio`) |
 | FLAC | Yes | Audio tracks (`save_audio`) |
+| Ogg | Yes: Opus, Vorbis, FLAC | No |
 
 Text subtitle tracks are read from Matroska (SubRip, ASS, WebVTT) and from MP4
 (timed text, WebVTT). Picture subtitles are read from Matroska (PGS, VobSub,
@@ -432,7 +433,7 @@ It builds in third-party code under these licenses:
 [NOTICE](NOTICE) holds their copyright notices and license texts. This
 software is based in part on the work of the Independent JPEG Group.
 
-The codecs written here (AAC and MP3 decoders and encoders, FLAC, H.264, VP8 and VP8L WebP, JPEG XL, JPEG,
+The codecs written here (AAC and MP3 decoders and encoders, FLAC, Vorbis, H.264, VP8 and VP8L WebP, JPEG XL, JPEG,
 PNG and deflate, GIF, TIFF, BMP, HEIF, PGS, VobSub and DVB subtitles) name the specifications and code they
 follow in their source files.
 

@@ -8,6 +8,7 @@
 mod compare;
 mod elementary;
 mod lossless;
+mod ogg;
 mod webm;
 
 pub(crate) use elementary::mpeg_length;
@@ -65,7 +66,8 @@ pub struct Track {
     /// The decoder configuration: `avcC`, `hvcC` or `av1C` for MP4 and
     /// Matroska video (give it to
     /// [`VideoDecoder::configure`](crate::VideoDecoder::configure)), the
-    /// `AudioSpecificConfig` for AAC, `OpusHead` for Opus. Empty for MPEG-TS
+    /// `AudioSpecificConfig` for AAC, `OpusHead` for Opus, the three headers
+    /// in Xiph lacing for Vorbis, the magic cookie for ALAC. Empty for MPEG-TS
     /// video and VP9, whose decoders need none.
     pub config: Vec<u8>,
     /// ISO 639-2 language code, when the stream gives one.
@@ -181,6 +183,7 @@ enum Format {
     Audio(Box<elementary::Elementary>),
     Wav(Box<lossless::Wav>),
     Flac(Box<lossless::Flac>),
+    Ogg(Box<ogg::Ogg>),
 }
 
 /// How far [`Demuxer::new`] reads ahead for the tracks' sizes and formats.
@@ -210,10 +213,12 @@ impl<R: Read> Demuxer<R> {
             Format::Wav(Box::new(lossless::Wav::new()))
         } else if lossless::is_flac(&head) {
             Format::Flac(Box::new(lossless::Flac::new()))
+        } else if ogg::is_ogg(&head) {
+            Format::Ogg(Box::new(ogg::Ogg::new()))
         } else if elementary::detect(&head).is_some() {
             Format::Audio(Box::new(elementary::Elementary::new(&head)))
         } else {
-            return Err(Error::Unsupported("the stream is none of MPEG-TS, MP4, WebM, MP3, AAC, WAV or FLAC".into()));
+            return Err(Error::Unsupported("the stream is none of MPEG-TS, MP4, WebM, Ogg, MP3, AAC, WAV or FLAC".into()));
         };
         // The bytes looked at are handed out again from the start.
         input.prefix = head;
@@ -243,6 +248,7 @@ impl<R: Read> Demuxer<R> {
             Format::Audio(audio) => audio.duration,
             Format::Wav(wav) => wav.duration,
             Format::Flac(flac) => flac.duration,
+            Format::Ogg(ogg) => ogg.duration,
         }
     }
 
@@ -284,6 +290,7 @@ impl<R: Read> Demuxer<R> {
             Format::Mp4(mp4) => mp4.seen_moov,
             Format::Mkv(mkv) => mkv.seen_tracks && self.tracks.iter().all(complete),
             Format::Audio(_) | Format::Wav(_) | Format::Flac(_) => !self.tracks.is_empty(),
+            Format::Ogg(ogg) => ogg.ready,
         }
     }
 
@@ -300,6 +307,7 @@ impl<R: Read> Demuxer<R> {
             Format::Flac(flac) => {
                 (flac.step(&mut self.input, &mut self.tracks, &mut self.queue)?, std::mem::take(&mut flac.changed))
             }
+            Format::Ogg(ogg) => (ogg.step(&mut self.input, &mut self.tracks, &mut self.queue)?, std::mem::take(&mut ogg.changed)),
         };
         if changed {
             self.version += 1;
@@ -337,6 +345,9 @@ impl<R: Read + Seek> Demuxer<R> {
         demuxer.input.length = Some(length);
         if matches!(demuxer.format, Format::Ts(_)) {
             demuxer.measure()?;
+        }
+        if let Format::Ogg(ogg) = &mut demuxer.format {
+            ogg.measure(&mut demuxer.input, &mut demuxer.tracks)?;
         }
         Ok(demuxer)
     }
@@ -462,16 +473,17 @@ impl<R: Read + Seek> Demuxer<R> {
     /// Goes to the last keyframe of the first video track at or before
     /// `time` (100 ns units), or the first keyframe, and returns its time.
     /// Other tracks start there too, audio one frame early so its decoder
-    /// gets the first frame right. For MP4, MOV, MPEG-TS, Matroska, WAV and
-    /// FLAC opened with [`open`](Self::open): MP4 and MOV by their index, WAV
-    /// exactly, the others by reading parts of the file. Reset the decoders
-    /// after it.
+    /// gets the first frame right. For MP4, MOV, MPEG-TS, Matroska, WAV,
+    /// FLAC and Ogg opened with [`open`](Self::open): MP4 and MOV by their
+    /// index, WAV exactly, the others by reading parts of the file. Reset the
+    /// decoders after it.
     pub fn seek(&mut self, time: i64) -> Result<i64> {
         let unsupported =
-            || Error::Unsupported("seeking takes MP4, MOV, MPEG-TS, Matroska, WAV or FLAC opened with Demuxer::open".into());
+            || Error::Unsupported("seeking takes MP4, MOV, MPEG-TS, Matroska, WAV, FLAC or Ogg opened with Demuxer::open".into());
         let lossless = match &mut self.format {
             Format::Wav(wav) => Some(wav.seek(&mut self.input, time)?),
             Format::Flac(flac) => Some(flac.seek(&mut self.input, time)?),
+            Format::Ogg(ogg) => Some(ogg.seek(&mut self.input, time)?),
             _ => None,
         };
         if let Some(at) = lossless {
@@ -627,6 +639,15 @@ impl<R: Read> Input<R> {
             window.drain(..window.len().saturating_sub(pattern.len() - 1));
         }
         Ok(false)
+    }
+
+    /// Hands `data`, just read, out again.
+    fn unread(&mut self, data: &[u8]) {
+        let mut prefix = data.to_vec();
+        prefix.extend_from_slice(&self.prefix[self.at.min(self.prefix.len())..]);
+        self.prefix = prefix;
+        self.at = 0;
+        self.position -= data.len() as u64;
     }
 
     /// Reads everything left.

@@ -82,7 +82,7 @@ impl SoundEncoder {
             #[cfg(not(feature = "opus"))]
             AudioCodec::Opus => return Err(Error::Unsupported("Opus needs the opus feature".into())),
             AudioCodec::Pcm => return Err(Error::Unsupported("nothing encodes PCM".into())),
-            AudioCodec::Alac => return Err(Error::Unsupported("nothing encodes ALAC".into())),
+            AudioCodec::Alac | AudioCodec::Vorbis => return Err(Error::Unsupported(format!("nothing encodes {codec:?}"))),
         };
         crate::mf::startup()?;
         crate::mf::com_any();
