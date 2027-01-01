@@ -186,12 +186,10 @@ mod tests {
     /// What the CPU encoders save opens again, transparency included, at
     /// an odd size.
     #[test]
-    #[cfg(any(feature = "svt-av1", feature = "x265"))]
     fn saves_and_opens() {
         let codecs = [
             #[cfg(feature = "svt-av1")]
             (VideoCodec::Av1, super::super::Format::Avif),
-            #[cfg(feature = "x265")]
             (VideoCodec::Hevc, super::super::Format::Heif),
         ];
         for (codec, format) in codecs {
@@ -200,7 +198,7 @@ mod tests {
     }
 
     /// The same through a VA-API encoder: without the CPU encoders built,
-    /// nothing else saves these.
+    /// nothing else saves AVIF (HEIC falls back to this crate's encoder).
     #[test]
     #[cfg(all(target_os = "linux", not(any(feature = "svt-av1", feature = "x265"))))]
     #[ignore = "needs a VA-API GPU"]

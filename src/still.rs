@@ -1,6 +1,6 @@
 //! Pictures as AV1 or HEVC frames, for AVIF and HEIC files: encoded on the
-//! GPU, and decoded on it, or on the CPU, where Windows has no extension
-//! for them.
+//! GPU (HEVC on the CPU where it has no encoder), and decoded on it, or on
+//! the CPU, where Windows has no extension for them.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -32,20 +32,30 @@ pub(crate) fn heif(picture: &Picture, codec: VideoCodec, quality: u8) -> Result<
     let alpha = picture.pixels.iter().skip(3).step_by(4).any(|&a| a < 255).then(|| nv12(picture, coded, true));
     let qp = quantizer(codec, quality);
     // On a thread of its own, so the work is in the MTA whatever the caller's thread is.
-    let (color, alpha) = std::thread::scope(|scope| {
+    // Alpha a little finer than colour: edges show its errors.
+    let alpha_qp = qp.saturating_sub(qp / 6);
+    let gpu = std::thread::scope(|scope| {
         scope
             .spawn(|| -> Result<(Item, Option<Item>)> {
                 crate::mf::com_thread()?;
                 crate::mf::startup()?;
                 let gpu = Gpu::new()?;
                 let color = encode(&gpu, codec, coded, &color, qp)?;
-                // Alpha a little finer than colour: edges show its errors.
-                let alpha = alpha.map(|planes| encode(&gpu, codec, coded, &planes, qp.saturating_sub(qp / 6))).transpose()?;
+                let alpha = alpha.as_deref().map(|planes| encode(&gpu, codec, coded, planes, alpha_qp)).transpose()?;
                 Ok((color, alpha))
             })
             .join()
             .map_err(|_| Error::Stopped("the picture encoder"))?
-    })?;
+    });
+    let (color, alpha) = match gpu {
+        Ok(items) => items,
+        // HEVC on the CPU where the GPU has no encoder for it.
+        Err(_) if codec == VideoCodec::Hevc => (
+            crate::hevcenc::heif_item(&color, coded, qp)?,
+            alpha.map(|planes| crate::hevcenc::heif_item(&planes, coded, alpha_qp)).transpose()?,
+        ),
+        Err(err) => return Err(err),
+    };
     Ok(crate::heif::write(codec, &color, alpha.as_ref(), (w, h)))
 }
 

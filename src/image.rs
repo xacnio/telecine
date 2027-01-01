@@ -310,13 +310,14 @@ impl Picture {
     /// JPEG XR is written by this crate on every system: 8-bit, lossless at
     /// quality 100, with 4:4:4 colour from 50 and 4:2:0 below.
     ///
-    /// On Windows, AVIF and HEIC are encoded on the GPU (AV1 also on the
-    /// CPU when built with SVT-AV1), at most 8192 pixels a side. On macOS,
-    /// JPEG, TIFF and HEIC are written by ImageIO, AVIF too where it can;
-    /// where it can't, AVIF and HEIC go to SVT-AV1 and x265 when built with
-    /// them. On Linux, this crate writes them all: AVIF when built with
-    /// SVT-AV1 (the `svt-av1` feature), HEIC and HEIF with x265 (the `x265`
-    /// feature).
+    /// AVIF and HEIC are at most 8192 pixels a side. On Windows they are
+    /// encoded on the GPU, else AV1 on the CPU when built with SVT-AV1 and
+    /// HEVC with this crate's own encoder. On macOS, JPEG, TIFF and HEIC are
+    /// written by ImageIO, AVIF too where it can; where it can't, AVIF goes
+    /// to SVT-AV1 when built with it and HEIC to this crate's encoder. On
+    /// Linux, this crate writes them all: AVIF and HEIC on a VA-API GPU that
+    /// encodes them, else AVIF when built with SVT-AV1 (the `svt-av1`
+    /// feature) and HEIC with its own encoder.
     pub fn save(&self, path: &Path) -> Result<()> {
         self.save_with_quality(path, 90)
     }

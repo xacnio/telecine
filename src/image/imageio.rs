@@ -184,7 +184,7 @@ pub(super) fn save(picture: &Picture, path: &Path, quality: u8) -> Result<()> {
         let _ = std::fs::remove_file(path);
     }
     match result {
-        // A Mac without the encoder may have the CPU's, when built in.
+        // A Mac without the encoder has the CPU's: this crate's for HEIC, SVT-AV1 for AVIF when built in.
         Err(err) if matches!(format, Format::Avif | Format::Heif) => {
             native::save(picture, path, quality).map_err(|own| Error::Unsupported(format!("{}; {}", reason(&err), reason(&own))))
         }
