@@ -825,7 +825,12 @@ impl Native {
             // A packet with no sync frame is left out; broken frames come out
             // as silence.
             Self::Ac3(ac3) => Ok(ac3.decode(data).unwrap_or_default()),
-            Self::Dts(dts) => Ok(dts.decode(data).unwrap_or_default()),
+            Self::Dts(dts) => match dts.decode(data) {
+                Err(crate::dts::Fault::Unpublished(tool)) => Err(Error::Unsupported(format!(
+                    "the DTS stream uses {tool}, whose tables aren't in the public specification"
+                ))),
+                got => Ok(got.unwrap_or_default()),
+            },
             Self::Mpeg(mpeg) => {
                 // A packet that isn't MPEG audio is left out.
                 let mut samples = mpeg.decoder.decode(data).unwrap_or_default();

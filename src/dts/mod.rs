@@ -4,8 +4,8 @@
 //! coding, the 32-band interpolation filter banks, the LFE channel and the
 //! 6.1 channel extension (XCh). Streams in 14-bit words or little endian
 //! order are packed first. The annex's vector tables for ADPCM prediction
-//! and high frequency subbands aren't published: predicted subbands keep
-//! their residual and vector coded ones stay silent. Of DTS-HD only the
+//! and high frequency subbands aren't published, so a frame that uses
+//! either is refused rather than decoded wrong. Of DTS-HD only the
 //! core is decoded; the 96 kHz, XBR, XXCH, lossless and LBR extensions are
 //! left out, and so is dynamic range compression.
 
@@ -21,9 +21,23 @@ use crate::ac3::{output, Place};
 mod tables;
 use tables::*;
 
-/// A broken or unsupported frame.
+/// A frame that doesn't parse.
 #[derive(Debug)]
 pub(crate) struct Broken;
+
+/// Why a frame isn't decoded.
+#[derive(Debug)]
+pub(crate) enum Fault {
+    Broken,
+    /// The frame uses this tool, whose tables annex D.10 leaves out.
+    Unpublished(&'static str),
+}
+
+impl From<Broken> for Fault {
+    fn from(_: Broken) -> Self {
+        Self::Broken
+    }
+}
 
 const SYNC: u32 = 0x7ffe_8001;
 /// The extension substream of DTS-HD.
@@ -419,8 +433,16 @@ impl Set {
         Ok(())
     }
 
+    /// Refuses vector coded subbands while their table is missing.
+    fn vectors(&self) -> Result<(), Fault> {
+        if HF_VQ.is_empty() && (0..self.channels).any(|ch| self.vq[ch] < self.subs[ch]) {
+            return Err(Fault::Unpublished("high frequency vector coding"));
+        }
+        Ok(())
+    }
+
     /// Side information from `PMODE` to the joint scale factors.
-    fn side(&self, r: &mut Bits, ssc: usize) -> Result<Vec<Side>, Broken> {
+    fn side(&self, r: &mut Bits, ssc: usize) -> Result<Vec<Side>, Fault> {
         let n = self.channels;
         let mut sides: Vec<Side> = (0..n)
             .map(|_| Side {
@@ -436,6 +458,9 @@ impl Set {
             for b in 0..self.subs[ch] {
                 pmode[ch][b] = r.flag();
             }
+        }
+        if ADPCM.is_empty() && pmode.iter().flatten().any(|&p| p) {
+            return Err(Fault::Unpublished("ADPCM prediction"));
         }
         for ch in 0..n {
             for b in 0..self.subs[ch] {
@@ -453,7 +478,7 @@ impl Set {
                     _ => r.get(5) as usize,
                 };
                 if sides[ch].abits[b] > 26 {
-                    return Err(Broken);
+                    return Err(Fault::Broken);
                 }
             }
         }
@@ -500,7 +525,7 @@ impl Set {
                         book @ 0..=4 => codes().scales[book].level(r)?,
                         5 => r.signed(6),
                         6 => r.signed(7),
-                        _ => return Err(Broken),
+                        _ => return Err(Fault::Broken),
                     } + 64;
                     sides[ch].join[b] = *JOINT.get(index as usize).ok_or(Broken)?;
                 }
@@ -751,10 +776,11 @@ impl DtsDecoder {
     }
 
     /// The frames in `data` to interleaved samples in speaker mask order. A
-    /// DTS-HD extension substream after a core frame is passed over, and a
-    /// broken frame comes out as silence.
-    pub fn decode(&mut self, data: &[u8]) -> Result<Vec<f32>, Broken> {
-        let packing = Packing::of(data).ok_or(Broken)?;
+    /// DTS-HD extension substream after a core frame is passed over, a
+    /// broken frame comes out as silence and one that needs a missing table
+    /// fails the whole call.
+    pub fn decode(&mut self, data: &[u8]) -> Result<Vec<f32>, Fault> {
+        let packing = Packing::of(data).ok_or(Fault::Broken)?;
         let data = packing.pack(data);
         let mut out = Vec::new();
         let mut at = 0;
@@ -774,7 +800,11 @@ impl DtsDecoder {
                         }));
                     }
                 }
-                Err(Broken) => {
+                Err(Fault::Unpublished(tool)) => {
+                    self.reset();
+                    return Err(Fault::Unpublished(tool));
+                }
+                Err(Fault::Broken) => {
                     let channels = self.format.map_or(output(&h.places(false)).len(), |f| f.1 as usize);
                     out.resize(out.len() + 32 * h.blocks * channels, 0.0);
                     self.reset();
@@ -784,11 +814,11 @@ impl DtsDecoder {
                 at += size;
             }
         }
-        if any { Ok(out) } else { Err(Broken) }
+        if any { Ok(out) } else { Err(Fault::Broken) }
     }
 
     /// One core frame to samples by channel in the order of `places`.
-    fn frame(&mut self, frame: &[u8], h: &Header) -> Result<(Vec<Vec<f32>>, Vec<Place>), Broken> {
+    fn frame(&mut self, frame: &[u8], h: &Header) -> Result<(Vec<Vec<f32>>, Vec<Place>), Fault> {
         let mut r = Bits::new(frame);
         r.skip(32 + 1 + 5);
         let crc = r.flag();
@@ -813,13 +843,14 @@ impl DtsDecoder {
         let sums = r.flag();
         r.skip(4);
         if version > 7 {
-            return Err(Broken);
+            return Err(Fault::Broken);
         }
         let subframes = r.get(4) as usize + 1;
         let set = Set::parse(&mut r, crc, &[])?;
+        set.vectors()?;
         let primary = CHANNELS[h.amode as usize];
         if set.channels != primary {
-            return Err(Broken);
+            return Err(Fault::Broken);
         }
         let lossless = rate == 0x1f;
         let blocks = h.blocks;
@@ -833,7 +864,7 @@ impl DtsDecoder {
             let ssc = r.get(2) as usize + 1;
             if r.get(3) != 0 || t + 8 * ssc > blocks {
                 // Partial subsubframes end only termination frames.
-                return Err(Broken);
+                return Err(Fault::Broken);
             }
             let sides = set.side(&mut r, ssc)?;
             if dynf {
@@ -858,7 +889,7 @@ impl DtsDecoder {
             t += 8 * ssc;
         }
         if t != blocks || r.over() {
-            return Err(Broken);
+            return Err(Fault::Broken);
         }
         let mut xch = false;
         if h.extension == Some(0)
@@ -867,8 +898,9 @@ impl DtsDecoder {
             let mut x = Bits::new(&frame[at..]);
             x.skip(32 + 10 + 4);
             let ext = Set::parse(&mut x, crc, &set.subs[..primary])?;
+            ext.vectors()?;
             if ext.channels != 1 {
-                return Err(Broken);
+                return Err(Fault::Broken);
             }
             let mut t = 0;
             for &ssc in &sscs {
@@ -880,7 +912,7 @@ impl DtsDecoder {
                 t += 8 * ssc;
             }
             if x.over() {
-                return Err(Broken);
+                return Err(Fault::Broken);
             }
             xch = true;
         }
@@ -1026,6 +1058,50 @@ mod tests {
         assert!(matches!(kind, crate::TrackKind::Audio { codec: crate::AudioCodec::Dts, channels: 6, .. }));
         assert_eq!(format, (48_000, 6));
         assert_eq!(got, decode_file(SINE).2);
+    }
+
+    /// The first frame of the test file with `change` made to its bits at
+    /// the audio coding header and at the first subframe's `PMODE`.
+    fn changed_frame(change: impl Fn(&mut [u8], usize, usize)) -> Vec<u8> {
+        let h = Header::parse(SINE).unwrap();
+        let mut frame = SINE[..h.size].to_vec();
+        // The frame header without its CRC, then `SUBFS`.
+        let coding = 108;
+        assert_eq!(frame[4] & 0x02, 0);
+        let mut r = Bits::new(&frame);
+        r.skip(coding);
+        Set::parse(&mut r, false, &[]).unwrap();
+        // `SSC` and `PSC` come before the first `PMODE`.
+        let pmode = r.at + 5;
+        change(&mut frame, coding, pmode);
+        frame
+    }
+
+    #[test]
+    fn refuses_frames_that_need_unpublished_tables() {
+        assert!(DtsDecoder::new().decode(&changed_frame(|_, _, _| ())).is_ok());
+        // Prediction in the first subband of the first channel.
+        let predicted = changed_frame(|f, _, at| f[at / 8] |= 0x80 >> (at % 8));
+        let got = DtsDecoder::new().decode(&predicted);
+        assert!(matches!(got, Err(Fault::Unpublished("ADPCM prediction"))), "{got:?}");
+        // Vector coding from the second subband of the first channel on,
+        // its `VQSUB` after `PCHS` and the five channels' `SUBS`.
+        let vectors = changed_frame(|f, coding, _| {
+            for at in coding + 3 + 5 * 5..coding + 3 + 5 * 6 {
+                f[at / 8] &= !(0x80 >> (at % 8));
+            }
+        });
+        let got = DtsDecoder::new().decode(&vectors);
+        assert!(matches!(got, Err(Fault::Unpublished("high frequency vector coding"))), "{got:?}");
+        // Through the audio decoder the stream fails as unsupported.
+        let mut stream = predicted;
+        stream.extend(&SINE[stream.len()..]);
+        let mut demuxer = crate::Demuxer::open(std::io::Cursor::new(stream)).unwrap();
+        let track = demuxer.tracks()[0].clone();
+        let mut decoder = crate::AudioDecoder::for_track(&track, None).unwrap();
+        let packet = demuxer.read().unwrap().unwrap();
+        let got = decoder.decode(&packet.data, packet.pts);
+        assert!(matches!(&got, Err(crate::Error::Unsupported(m)) if m.contains("ADPCM")), "{got:?}");
     }
 
     #[test]

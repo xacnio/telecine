@@ -51,7 +51,8 @@ pub enum AudioCodec {
     Ac3,
     /// E-AC-3: read and decoded only.
     Eac3,
-    /// DTS: read and decoded only, the core of DTS-HD included.
+    /// DTS: read, and its core decoded when it needs none of the unpublished
+    /// tables; not encoded.
     Dts,
 }
 

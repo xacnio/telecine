@@ -13,7 +13,7 @@ lists every gap.
 - **Recording**: a monitor, a window or part of either, kept on the GPU from capture to encoder.
 - **Encoding**: H.264, HEVC and AV1 on NVIDIA, AMD and Intel GPUs or on the CPU; VP9 on the CPU with an encoder of its own.
 - **Audio**: system sound, one app, microphones, each as its own track or mixed;
-  AAC (HE-AAC v2 included), MP3, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3 and the DTS core decoded, and AAC (HE-AAC v2 included), MP3 and FLAC encoded, by code of its own on every system.
+  AAC (HE-AAC v2 included), MP3, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3 and some DTS ([gaps](#whats-missing)) decoded, and AAC (HE-AAC v2 included), MP3 and FLAC encoded, by code of its own on every system.
 - **Files**: MP4, MOV, Matroska, WebM and MPEG-TS that stay playable after a crash.
 - **Replay buffer**: keep the last N seconds and save them at any time.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
@@ -39,7 +39,7 @@ lists every gap.
 | Audio codecs | AAC, HE-AAC, HE-AAC v2, Opus, MP3, FLAC | AAC, HE-AAC, HE-AAC v2, Opus, MP3, FLAC | AAC, HE-AAC, HE-AAC v2, Opus, MP3, FLAC |
 | Files, replay buffer, streaming | Yes | Yes | Yes |
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
-| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, DTS core, PCM) | Yes: D3D11, the CPU, Media Foundation and NVDEC in export | Yes: VideoToolbox, the CPU | Yes: NVDEC, VA-API, the CPU |
+| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, some DTS, PCM) | Yes: D3D11, the CPU, Media Foundation and NVDEC in export | Yes: VideoToolbox, the CPU | Yes: NVDEC, VA-API, the CPU |
 | Export | Yes | Yes: VideoToolbox, SVT-AV1, VP9 | Yes: VA-API H.264, x264, x265, SVT-AV1, VP9 |
 | Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL, JPEG XR | Yes, codecs of its own, HEIC and AVIF through the video decoders, camera raw through LibRaw |
 | Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
@@ -121,14 +121,15 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   coupling is rebuilt from its amplitudes only (its angle and chaos fields are
   reserved in the current standard); on the one public sample found, about a
   third of its frames still fail to parse and come out silent.
-- DTS is decoded from its core only, up to 5.1 and 6.1 with the XCh channel.
-  The DTS-HD extensions (96 kHz, XBR, XXCH, lossless and LBR) are left out,
-  and so is dynamic range compression. The standard doesn't publish the vector
-  tables of its ADPCM prediction and of its high frequency subbands: predicted
-  subbands keep only their residual and vector coded ones stay silent, so most
-  DTS from discs sounds wrong. DTS in MPEG-TS under stream type 0x06 is found
-  only by its descriptor or registration. DTS isn't encoded, and is written
-  only to Matroska and, from MP4, to MP4.
+- DTS is decoded only when a stream uses neither ADPCM prediction nor high
+  frequency vector coding: the standard doesn't publish the tables of either,
+  and a frame that needs them fails as unsupported rather than sounding wrong.
+  Disc and broadcast streams usually use them, so most real DTS doesn't
+  decode yet. Of the rest only the core is decoded, up to 5.1 and 6.1 with
+  the XCh channel; the DTS-HD extensions (96 kHz, XBR, XXCH, lossless and
+  LBR) are left out, and so is dynamic range compression. DTS in MPEG-TS
+  under stream type 0x06 is found only by its descriptor or registration. DTS
+  isn't encoded, and is written only to Matroska and, from MP4, to MP4.
 
 ## Features in detail
 
@@ -259,7 +260,7 @@ into scaled BGRA, HDR tone mapped to SDR.
 | `Demuxer` | Reads packets as they arrive (HLS, DASH, live), from any `Read`, or from a file or ranged reader with seeking |
 | `VideoDecoder` | Decodes H.264, HEVC (10-bit and HDR10/HLG included), VP8, VP9, AV1, MPEG-1 and MPEG-2; see [Video decoding](#video-decoding) |
 | `FrameReader` | Turns decoded frames into scaled BGRA for previews, tone mapping HDR to SDR |
-| `AudioDecoder` | Turns AAC (LC, HE-AAC and HE-AAC v2 with parametric stereo), MP3 and MP2, Opus, Vorbis, FLAC, ALAC (Apple Lossless, from MP4, MOV and Matroska), AC-3 and E-AC-3 (up to 7.1, with spectral extension and the adaptive hybrid transform), the DTS core (up to 6.1; see [What's missing](#whats-missing)) and PCM into f32 PCM at the rate and channel count you ask for, with decoders of its own on every system. HE-AAC and parametric stereo match the ISO conformance references to the limit of their 24-bit samples |
+| `AudioDecoder` | Turns AAC (LC, HE-AAC and HE-AAC v2 with parametric stereo), MP3 and MP2, Opus, Vorbis, FLAC, ALAC (Apple Lossless, from MP4, MOV and Matroska), AC-3 and E-AC-3 (up to 7.1, with spectral extension and the adaptive hybrid transform), the DTS core (up to 6.1, and only streams without prediction or vector coding; see [What's missing](#whats-missing)) and PCM into f32 PCM at the rate and channel count you ask for, with decoders of its own on every system. HE-AAC and parametric stereo match the ISO conformance references to the limit of their 24-bit samples |
 | `save_audio` | Saves a track as WAV, FLAC, AAC or MP3; a track already in the target codec is copied |
 | `subtitle_text`, `parse_subtitles` | Text subtitle tracks come out as packets that `subtitle_text` reads; `parse_subtitles` reads .srt and .vtt files |
 | `SubtitleDecoder` | Turns PGS, VobSub and DVB subtitle packets into BGRA pictures placed on the video, with when they show and go |

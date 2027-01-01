@@ -3,11 +3,11 @@
 #![allow(clippy::excessive_precision)]
 
 /// ADPCM prediction coefficients times 2^13 by vector index, D.10.1. The
-/// annex leaves the table out, so predicted subbands keep their residual.
+/// annex leaves the table out; frames that use prediction are refused.
 pub(super) const ADPCM: &[[i16; 4]] = &[];
 
 /// High frequency subband vectors times 2^4 by index, D.10.2. Left out of
-/// the annex as well: these subbands stay silent.
+/// the annex as well; frames that use them are refused.
 pub(super) const HF_VQ: &[[i8; 32]] = &[];
 
 /// Scale factors of the 6-bit table, D.1.1; the last index is invalid.
