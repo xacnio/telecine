@@ -91,8 +91,6 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   DTS, Vorbis, ALAC and others) are not decoded. The AAC encoder makes AAC-LC
   only, not HE-AAC.
 - Bitmap subtitles (PGS, VobSub, DVB) are not read; only text ones are.
-- Matroska's discard padding is not read: Opus and MP3 tracks of MKV and
-  WebM files decode, and copy to MP3, with the encoder's padding at the end.
 
 ## Features in detail
 

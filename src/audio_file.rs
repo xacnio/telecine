@@ -33,6 +33,11 @@ pub struct AudioStats {
 /// Bitrate of the AAC and MP3 that [`save_audio`] encodes.
 const LOSSY_KBPS: u32 = 192;
 
+/// Where track `id` ends, as far as the demuxer knows by now.
+fn end_of<R: std::io::Read>(demuxer: &Demuxer<R>, id: u32) -> Option<i64> {
+    demuxer.tracks().iter().find(|t| t.id == id).and_then(|t| t.audio_end)
+}
+
 /// Saves audio track `track` (0 for the first) of `source` as WAV, FLAC, AAC
 /// (ADTS) or MP3, by `target`'s extension. A track already in that format is
 /// copied; other tracks are decoded, to 16-bit WAV (24-bit from 24-bit FLAC),
@@ -94,7 +99,7 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
                     // samples from the first frame.
                     let at = |time: i64| (((time - first) as i128 * sample_rate as i128 + HNS_PER_SEC as i128 / 2) / HNS_PER_SEC as i128).max(0) as u64;
                     let total = mp3.total();
-                    let gaps = info.audio_start.map(|start| (at(start), info.audio_end.map_or(0, |end| total.saturating_sub(at(end)))));
+                    let gaps = info.audio_start.map(|start| (at(start), end_of(&demuxer, info.id).map_or(0, |end| total.saturating_sub(at(end)))));
                     mp3.finish(&mut out, gaps)?;
                 }
                 // MPEG-2 layer III frames below 32 kHz hold half as many.
@@ -160,6 +165,7 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
                 };
                 while let Some(packet) = demuxer.read()? {
                     if packet.track == info.id {
+                        decoder.set_audio_end(end_of(&demuxer, info.id));
                         decoder.decode(&packet.data, packet.pts)?;
                         feed(&mut decoder, &mut encoder, &mut out)?;
                     }
@@ -199,6 +205,7 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
                 };
                 while let Some(packet) = demuxer.read()? {
                     if packet.track == info.id {
+                        decoder.set_audio_end(end_of(&demuxer, info.id));
                         decoder.decode(&packet.data, packet.pts)?;
                         feed(&mut decoder, &mut out)?;
                     }

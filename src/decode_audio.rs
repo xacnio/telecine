@@ -459,6 +459,13 @@ impl AudioDecoder {
         }
     }
 
+    /// Leaves out what decodes after `end`: a [`Track::audio_end`] the
+    /// demuxer learned only while reading, such as Matroska's discard padding
+    /// on the last block.
+    pub fn set_audio_end(&mut self, end: Option<i64>) {
+        self.audible.1 = end;
+    }
+
     /// Rate and channels of what [`receive`](Self::receive) gives.
     pub fn output_format(&self) -> (u32, u16) {
         self.target.unwrap_or((self.format.rate, self.format.channels))

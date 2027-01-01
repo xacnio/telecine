@@ -22,6 +22,7 @@ const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
 const BLOCK_DURATION: u32 = 0x9B;
 const REFERENCE_BLOCK: u32 = 0xFB;
+const DISCARD_PADDING: u32 = 0x75A2;
 const TRACK_ENTRY: u32 = 0xAE;
 const TRACK_NUMBER: u32 = 0xD7;
 const CODEC_ID: u32 = 0x86;
@@ -45,6 +46,13 @@ struct MkvTrack {
     /// Waits for a keyframe to learn the size.
     vp9_size: bool,
     sample_rate: u32,
+    audio: Option<AudioCodec>,
+    /// What the decoder leaves out itself, in 100 ns units: Opus's codec
+    /// delay, Layer III's 529 samples.
+    decoder_delay: i64,
+    /// Where the next audio frame starts, counted from the frames before,
+    /// which block times round.
+    flow: Option<i64>,
 }
 
 #[derive(Default)]
@@ -106,6 +114,14 @@ fn vint(data: &[u8], size: bool) -> Option<(u64, usize)> {
 
 fn uint(body: &[u8]) -> u64 {
     body.iter().take(8).fold(0, |n, &b| n << 8 | b as u64)
+}
+
+fn sint(body: &[u8]) -> i64 {
+    let bits = body.len().min(8) as u32 * 8;
+    if bits == 0 {
+        return 0;
+    }
+    ((uint(body) << (64 - bits)) as i64) >> (64 - bits)
 }
 
 fn float(body: &[u8]) -> f64 {
@@ -181,17 +197,18 @@ impl Mkv {
             }),
             TRACKS => self.tracks(&body, tracks),
             CLUSTER_TIME => self.cluster_time = uint(&body) as i64,
-            SIMPLE_BLOCK => self.block(&body, None, None, tracks, queue),
+            SIMPLE_BLOCK => self.block(&body, None, None, 0, tracks, queue),
             BLOCK_GROUP => {
-                let (mut block, mut duration, mut referenced) = (None, None, false);
+                let (mut block, mut duration, mut referenced, mut discard) = (None, None, false, 0);
                 children(&body, |id, b| match id {
                     BLOCK => block = Some(b),
                     BLOCK_DURATION => duration = Some(uint(b)),
                     REFERENCE_BLOCK => referenced = true,
+                    DISCARD_PADDING => discard = sint(b),
                     _ => {}
                 });
                 if let Some(block) = block {
-                    self.block(block, Some(!referenced), duration, tracks, queue);
+                    self.block(block, Some(!referenced), duration, discard, tracks, queue);
                 }
             }
             _ => {}
@@ -261,7 +278,13 @@ impl Mkv {
                 return;
             }
             let vp9_size = video == Some(VideoCodec::Vp9) && width == 0;
-            self.tracks.insert(number, MkvTrack { default_duration, vp9_size, sample_rate: rate.round() as u32 });
+            let decoder_delay = match audio {
+                Some(AudioCodec::Opus) => codec_delay as i64 / 100,
+                Some(AudioCodec::Mp3) if rate > 0.0 => (529.0 * 1e7 / rate).round() as i64,
+                _ => 0,
+            };
+            let sample_rate = rate.round() as u32;
+            self.tracks.insert(number, MkvTrack { default_duration, vp9_size, sample_rate, audio, decoder_delay, flow: None });
             let language = language.filter(|l| l != "und");
             // The codec delay of MP3 counts Layer III's 529 decoder samples,
             // which the decoder leaves out itself.
@@ -279,6 +302,7 @@ impl Mkv {
         block: &[u8],
         key: Option<bool>,
         duration: Option<u64>,
+        discard: i64,
         tracks: &mut [Track],
         queue: &mut VecDeque<Packet>,
     ) {
@@ -311,6 +335,30 @@ impl Mkv {
             Some(d) if frames.len() == 1 => ns(d as i64),
             _ => each,
         };
+        // Audio frames counted on from the ones before, as block times are
+        // rounded to the timecode scale.
+        let tick = ns(1).max(1);
+        let mut last_at = start;
+        if let Some(codec) = track.audio {
+            for (i, frame) in frames.iter().enumerate() {
+                let pts = start + each * i as i64;
+                let at = track.flow.filter(|f| (f - pts).abs() <= tick).unwrap_or(pts);
+                last_at = at;
+                track.flow = audio_length(codec, frame, track.sample_rate).map(|l| at + l);
+            }
+        }
+        // Padding at the end of the block (nanoseconds) marks where the
+        // sound ends: the last frame's whole length less it. Writers may
+        // already shorten the block's duration by it.
+        if discard > 0
+            && let Some(codec) = track.audio
+            && let Some(last) = frames.last()
+            && let Some(t) = tracks.iter_mut().find(|t| t.id == number)
+        {
+            let whole = audio_length(codec, last, track.sample_rate).unwrap_or(each.max(length));
+            t.audio_end = Some(last_at + whole - discard / 100 - track.decoder_delay);
+            self.changed = true;
+        }
         for (i, frame) in frames.into_iter().enumerate() {
             if track.vp9_size
                 && key
@@ -336,6 +384,40 @@ impl Mkv {
             });
         }
     }
+}
+
+/// How long an audio frame plays, in 100 ns units, when its codec says.
+fn audio_length(codec: AudioCodec, frame: &[u8], rate: u32) -> Option<i64> {
+    let samples = |count: i64| (rate > 0).then(|| count * 10_000_000 / rate as i64);
+    match codec {
+        AudioCodec::Opus => opus_length(frame),
+        AudioCodec::Aac => samples(1024),
+        AudioCodec::Mp3 => {
+            // MPEG-1 Layer III holds 1152 samples, MPEG-2 and 2.5 half as many.
+            let header = frame.get(1)?;
+            samples(if header >> 3 & 3 == 3 { 1152 } else { 576 })
+        }
+        _ => None,
+    }
+}
+
+/// How long an Opus packet plays, in 100 ns units, from its TOC byte
+/// (RFC 6716, section 3.1).
+fn opus_length(packet: &[u8]) -> Option<i64> {
+    let toc = *packet.first()?;
+    let config = toc >> 3;
+    // Frame lengths in tenths of a millisecond.
+    let frame = match config {
+        0..=11 => [100, 200, 400, 600][config as usize % 4],
+        12..=15 => [100, 200][config as usize % 2],
+        _ => [25, 50, 100, 200][config as usize % 4],
+    };
+    let count = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => (*packet.get(1)? & 0x3f) as i64,
+    };
+    Some(frame * count * 1000)
 }
 
 /// The frames of a block: one, or several laced.
@@ -388,4 +470,55 @@ fn lace(data: &[u8], lacing: u8) -> Option<Vec<&[u8]>> {
     }
     frames.push(data.get(at..)?);
     Some(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_signed_numbers() {
+        assert_eq!(sint(&[0x7f]), 127);
+        assert_eq!(sint(&[0xff]), -1);
+        assert_eq!(sint(&[0xff, 0x38]), -200);
+        assert_eq!(sint(&[0x00, 0xce, 0x00, 0x00]), 13_500_416);
+    }
+
+    #[test]
+    fn times_opus_packets() {
+        // CELT 20 ms, one frame; SILK 60 ms, two; CELT 2.5 ms, four coded.
+        assert_eq!(opus_length(&[31 << 3]), Some(200_000));
+        assert_eq!(opus_length(&[3 << 3 | 1]), Some(1_200_000));
+        assert_eq!(opus_length(&[16 << 3 | 3, 4]), Some(100_000));
+    }
+
+    /// The last block's padding ends the sound where the frames counted on
+    /// from the first say, less what the decoder leaves out itself.
+    #[test]
+    fn discard_padding_ends_the_track() {
+        let mut mkv = Mkv { scale: 1_000_000, ..Default::default() };
+        let delay = 65_000;
+        let track = MkvTrack {
+            default_duration: 20_000_000,
+            vp9_size: false,
+            sample_rate: 48_000,
+            audio: Some(AudioCodec::Opus),
+            decoder_delay: delay,
+            flow: None,
+        };
+        mkv.tracks.insert(1, track);
+        let kind = TrackKind::Audio { codec: AudioCodec::Opus, sample_rate: 48_000, channels: 1 };
+        let mut tracks = vec![Track { id: 1, kind, config: Vec::new(), language: None, audio_start: None, audio_end: None }];
+        let mut queue = VecDeque::new();
+        // Track 1, a time, no flags, a 20 ms CELT packet.
+        let block = |ms: i16| [[0x81].as_slice(), &ms.to_be_bytes(), &[0, 31 << 3, 0]].concat();
+        // Three 20 ms frames, then the padded last one.
+        for frame in 0..3 {
+            mkv.block(&block(frame * 20), Some(true), None, 0, &mut tracks, &mut queue);
+        }
+        assert_eq!(tracks[0].audio_end, None);
+        mkv.block(&block(60), Some(true), Some(7), 13_500_000, &mut tracks, &mut queue);
+        assert_eq!(tracks[0].audio_end, Some(600_000 + 200_000 - 135_000 - delay));
+        assert!(mkv.changed);
+    }
 }

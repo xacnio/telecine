@@ -255,7 +255,10 @@ impl Cut<'_> {
         loop {
             let packet = demuxer.read()?;
             match &packet {
-                Some(packet) if packet.track == self.track.id => decoder.decode(&packet.data, packet.pts)?,
+                Some(packet) if packet.track == self.track.id => {
+                    decoder.set_audio_end(demuxer.tracks().iter().find(|t| t.id == self.track.id).and_then(|t| t.audio_end));
+                    decoder.decode(&packet.data, packet.pts)?
+                }
                 Some(_) => continue,
                 None => decoder.flush()?,
             }
