@@ -116,8 +116,10 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   content. FLV and RTMP don't carry VP9; MPEG-TS doesn't either.
 - Audio codecs other than AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3,
   E-AC-3 and PCM (DTS, TrueHD and others) are not decoded, and DVD LPCM and
-  DTS in MPEG program streams are not read. E-AC-3 frames with
-  enhanced coupling come out silent.
+  DTS in MPEG program streams are not read. E-AC-3 enhanced
+  coupling is rebuilt from its amplitudes only (its angle and chaos fields are
+  reserved in the current standard); on the one public sample found, about a
+  third of its frames still fail to parse and come out silent.
 
 ## Features in detail
 

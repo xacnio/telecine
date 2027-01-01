@@ -4,9 +4,10 @@
 //! block-switched inverse transform with its Kaiser-Bessel derived window;
 //! for E-AC-3 also spectral extension, the adaptive hybrid transform with
 //! its vector and gain adaptive quantization, and dependent substreams
-//! that carry the channels of 6.1 and 7.1. Enhanced coupling and the
-//! reduced sample rates are not decoded; transient pre-noise processing is
-//! left out.
+//! that carry the channels of 6.1 and 7.1, and enhanced coupling by its
+//! amplitudes, the process of the current edition, whose angle and chaos
+//! fields are reserved and skipped. The reduced sample rates are not
+//! decoded; transient pre-noise processing is left out.
 
 // Index loops follow the syntax and the pseudo code of the specification.
 #![allow(clippy::needless_range_loop)]
@@ -332,6 +333,33 @@ const DEFAULT_CPL_BANDS: [bool; 18] = {
     b[17] = true;
     b
 };
+/// Default enhanced coupling band structure (Table E.1.13), by sub-band.
+const DEFAULT_ECPL_BANDS: [bool; 22] = {
+    let mut b = [false; 22];
+    let mut sub = 9;
+    while sub < 22 {
+        b[sub] = !matches!(sub, 10 | 12 | 14 | 18);
+        sub += 1;
+    }
+    b
+};
+
+/// First bin of each enhanced coupling sub-band (Table E.2.9).
+const ECPL_START: [usize; 23] = [
+    13, 19, 25, 31, 37, 49, 61, 73, 85, 97, 109, 121, 133, 145, 157, 169, 181, 193, 205, 217, 229, 241, 253,
+];
+
+/// An enhanced coupling amplitude, `ecplampmanttab / 32 >> ecplampexptab`
+/// (Table E.2.10); 31 is silence.
+fn ecpl_amplitude(code: u32) -> f32 {
+    const MANT: [u8; 5] = [0x20, 0x1b, 0x17, 0x13, 0x10];
+    match code {
+        31.. => 0.0,
+        0..5 => MANT[code as usize] as f32 / 32.0,
+        _ => MANT[((code - 5) % 4 + 1) as usize] as f32 / 32.0 / (1 << ((code - 5) / 4 + 1)) as f32,
+    }
+}
+
 const DEFAULT_SPX_BANDS: [bool; 18] = {
     let mut b = [false; 18];
     b[8] = true;
@@ -739,6 +767,8 @@ struct Channel {
     coupled: bool,
     /// Coupling coordinate of each coupling sub-band.
     coords: [f32; 18],
+    /// Amplitude of each enhanced coupling sub-band.
+    ecpl_amps: [f32; 22],
     in_spx: bool,
     /// Spectral extension coordinate, and noise and signal blend of each band.
     spx_coords: [f32; 17],
@@ -766,6 +796,7 @@ impl Default for Channel {
             delta: Vec::new(),
             coupled: false,
             coords: [0.0; 18],
+            ecpl_amps: [0.0; 22],
             in_spx: false,
             spx_coords: [0.0; 17],
             blend: [(0.0, 0.0); 17],
@@ -800,8 +831,9 @@ impl Channel {
         let mut excite = [0i32; 50];
         let (mut fast, mut slow);
         let begin = if first == 0 {
-            // The LFE's last band has no next band to compare with.
-            let lfe = last == 7;
+            // A channel's last band has no next band to compare with: the
+            // LFE's, and that of a channel in enhanced coupling that ends
+            // below band 22.
             let mut low = low_comp(0, band_psd[0], band_psd[1], 0);
             excite[0] = band_psd[0] - fast_gain - low;
             low = low_comp(low, band_psd[1], band_psd[2], 1);
@@ -809,7 +841,7 @@ impl Channel {
             let mut next = 7;
             (fast, slow) = (0, 0);
             for band in 2..7 {
-                let cut = lfe && band == 6;
+                let cut = band + 1 >= last;
                 if !cut {
                     low = low_comp(low, band_psd[band], band_psd[band + 1], band);
                 }
@@ -822,7 +854,7 @@ impl Channel {
                 }
             }
             for band in next..last.min(22) {
-                if !(lfe && band == 6) {
+                if band + 1 < last {
                     low = low_comp(low, band_psd[band], band_psd[band + 1], band);
                 }
                 fast = (fast - a.fast_decay).max(band_psd[band] - fast_gain);
@@ -879,19 +911,30 @@ struct Coupling {
     /// Phase flag of each sub-band.
     phase: [bool; 18],
     leak: (i32, i32),
+    /// Enhanced coupling; `begin` and `end` then count its sub-bands, and its
+    /// begin frequency code sets the rematrixing bands.
+    enhanced: bool,
+    ecpl_code: u32,
+    ecpl_joined: [bool; 22],
 }
 
 impl Coupling {
     /// The bands: their first sub-band and sub-band count.
     fn bands(&self) -> Vec<(usize, usize)> {
+        let joined: &[bool] = if self.enhanced { &self.ecpl_joined } else { &self.joined };
         let mut bands: Vec<(usize, usize)> = Vec::new();
         for sub in self.begin..self.end {
             match bands.last_mut() {
-                Some(band) if self.joined[sub] => band.1 += 1,
+                Some(band) if joined[sub] => band.1 += 1,
                 _ => bands.push((sub, 1)),
             }
         }
         bands
+    }
+
+    /// First bin of a sub-band.
+    fn bin(&self, sub: usize) -> usize {
+        if self.enhanced { ECPL_START[sub] } else { 37 + 12 * sub }
     }
 }
 
@@ -1189,6 +1232,7 @@ impl Stream {
             self.first_spx = [true; 5];
             self.first_leak = true;
             self.coupling.joined = DEFAULT_CPL_BANDS;
+            self.coupling.ecpl_joined = DEFAULT_ECPL_BANDS;
             self.spx.joined = DEFAULT_SPX_BANDS;
         }
         for ch in 0..7 {
@@ -1222,27 +1266,46 @@ impl Stream {
             let cpl = &mut self.coupling;
             cpl.on = if e { f.cpl_in_use[blk] } else { r.flag() };
             if cpl.on {
-                // Enhanced coupling is not decoded.
-                if e && r.flag() {
-                    return Err(Broken);
-                }
+                cpl.enhanced = e && r.flag();
                 for ch in 0..nf {
                     self.ch[ch].coupled = (e && acmod == 2) || r.flag();
                 }
-                cpl.phase_on = acmod == 2 && r.flag();
-                let begin = r.get(4) as usize;
-                let end = if e && self.spx.on { self.spx.begin - 1 } else { r.get(4) as usize + 3 };
-                if end <= begin {
-                    return Err(Broken);
-                }
-                (cpl.begin, cpl.end) = (begin, end);
-                if !e || r.flag() {
-                    for sub in begin + 1..end {
-                        cpl.joined[sub] = r.flag();
+                if cpl.enhanced {
+                    cpl.phase_on = false;
+                    let code = r.get(4);
+                    let begin = match code {
+                        0..3 => code * 2,
+                        3..13 => code + 2,
+                        _ => code * 2 - 10,
+                    } as usize;
+                    // With spectral extension the coupled range ends where it begins.
+                    let end = if self.spx.on { self.spx.begin + 3 } else { r.get(4) as usize + 7 };
+                    if end <= begin || end > 22 {
+                        return Err(Broken);
+                    }
+                    (cpl.begin, cpl.end, cpl.ecpl_code) = (begin, end, code);
+                    if r.flag() {
+                        for sub in (begin + 1).max(9)..end {
+                            cpl.ecpl_joined[sub] = r.flag();
+                        }
+                    }
+                } else {
+                    cpl.phase_on = acmod == 2 && r.flag();
+                    let begin = r.get(4) as usize;
+                    let end = if e && self.spx.on { self.spx.begin - 1 } else { r.get(4) as usize + 3 };
+                    if end <= begin {
+                        return Err(Broken);
+                    }
+                    (cpl.begin, cpl.end) = (begin, end);
+                    if !e || r.flag() {
+                        for sub in begin + 1..end {
+                            cpl.joined[sub] = r.flag();
+                        }
                     }
                 }
+                let (start, end) = (cpl.bin(cpl.begin), cpl.bin(cpl.end));
                 let c = &mut self.ch[CPL];
-                (c.start, c.end) = (37 + 12 * begin, 37 + 12 * end);
+                (c.start, c.end) = (start, end);
             } else {
                 for ch in 0..nf {
                     self.ch[ch].coupled = false;
@@ -1250,12 +1313,42 @@ impl Stream {
                 }
                 self.first_leak = true;
                 cpl.phase_on = false;
+                cpl.enhanced = false;
             }
         } else if first && !e {
             return Err(Broken);
         }
         let cpl = self.coupling;
-        if cpl.on {
+        if cpl.on && cpl.enhanced {
+            // Angle interpolation, angles and chaos, and transient flags are
+            // reserved fields now, with the widths of the 2008 edition; the
+            // 2017 edition's 9 * (bands - 1) doesn't parse real streams.
+            let bands = cpl.bands();
+            r.skip(1);
+            let mut first_in = true;
+            for ch in 0..nf {
+                if !self.ch[ch].coupled {
+                    self.first_cpl[ch] = true;
+                    continue;
+                }
+                let forced = std::mem::take(&mut self.first_cpl[ch]);
+                let amplitudes = forced || r.flag();
+                let reserved = !first_in && (forced || r.flag());
+                if amplitudes {
+                    let c = &mut self.ch[ch];
+                    for &(sub, count) in &bands {
+                        c.ecpl_amps[sub..sub + count].fill(ecpl_amplitude(r.get(5)));
+                    }
+                }
+                if reserved {
+                    r.skip(9 * bands.len());
+                }
+                if !first_in {
+                    r.skip(1);
+                }
+                first_in = false;
+            }
+        } else if cpl.on {
             let bands = cpl.bands();
             let mut any = false;
             for ch in 0..nf {
@@ -1287,7 +1380,13 @@ impl Stream {
         }
         if acmod == 2 {
             if (e && first) || r.flag() {
-                let bands = if cpl.on {
+                let bands = if cpl.on && cpl.enhanced {
+                    match cpl.ecpl_code {
+                        0..3 => cpl.ecpl_code as usize,
+                        3 | 4 => 3,
+                        _ => 4,
+                    }
+                } else if cpl.on {
                     match cpl.begin {
                         0 => 2,
                         1 | 2 => 3,
@@ -1330,7 +1429,7 @@ impl Stream {
         for ch in 0..nf {
             let c = &mut self.ch[ch];
             if c.coupled {
-                c.end = 37 + 12 * cpl.begin;
+                c.end = cpl.bin(cpl.begin);
             } else if spx.on && c.in_spx {
                 c.end = 25 + 12 * spx.begin;
             } else if c.strategy != 0 {
@@ -1646,11 +1745,11 @@ impl Stream {
                 continue;
             }
             for sub in cpl.begin..cpl.end {
-                let mut co = self.ch[ch].coords[sub] * 8.0;
-                if stereo && ch == 1 && cpl.phase[sub] {
+                let mut co = if cpl.enhanced { self.ch[ch].ecpl_amps[sub] } else { self.ch[ch].coords[sub] * 8.0 };
+                if stereo && ch == 1 && cpl.phase_on && cpl.phase[sub] {
                     co = -co;
                 }
-                for bin in 37 + 12 * sub..49 + 12 * sub {
+                for bin in cpl.bin(sub)..cpl.bin(sub + 1) {
                     let value = if self.ch[CPL].bap[bin] == 0 {
                         if self.ch[ch].dither { self.dither() * scale(self.ch[CPL].exp[bin]) } else { 0.0 }
                     } else {
@@ -1659,7 +1758,7 @@ impl Stream {
                     self.ch[ch].coef[bin] = value * co;
                 }
             }
-            let end = 37 + 12 * cpl.end;
+            let end = cpl.bin(cpl.end);
             self.ch[ch].coef[end..].fill(0.0);
         }
     }
@@ -2025,6 +2124,45 @@ mod tests {
         for (channel, freq) in [440.0, 660.0].into_iter().enumerate() {
             let p = purity(&got, 2, channel, freq, 44_100.0);
             assert!(p > 0.98, "channel {channel}: {p}");
+        }
+    }
+
+    #[test]
+    fn enhanced_coupling_amplitudes_and_bands() {
+        // Table E.2.10: 1.5 dB steps from 0 dB, 31 is silence.
+        assert_eq!(ecpl_amplitude(0), 1.0);
+        assert_eq!(ecpl_amplitude(4), 0.5);
+        assert_eq!(ecpl_amplitude(5), 27.0 / 64.0);
+        assert_eq!(ecpl_amplitude(30), 23.0 / 32.0 / 128.0);
+        assert_eq!(ecpl_amplitude(31), 0.0);
+        for code in 1..31 {
+            let db = 20.0 * (ecpl_amplitude(code) / ecpl_amplitude(code - 1)).log10();
+            assert!((-1.9..-1.1).contains(&db), "{code}: {db}");
+        }
+        // The default structure over all 22 sub-bands makes 13 bands.
+        let mut cpl = Coupling { enhanced: true, begin: 0, end: 22, ecpl_joined: DEFAULT_ECPL_BANDS, ..Default::default() };
+        assert_eq!(cpl.bands().len(), 13);
+        assert_eq!((cpl.bin(0), cpl.bin(4), cpl.bin(22)), (13, 37, 253));
+        // Each coupled channel is the coupling channel times its amplitude.
+        (cpl.begin, cpl.end, cpl.on) = (2, 9, true);
+        let mut s = Stream::new();
+        s.coupling = cpl;
+        s.ch[CPL].coef = [1.0; 256];
+        s.ch[CPL].bap = [1; 256];
+        for ch in 0..2 {
+            s.ch[ch].coupled = true;
+            s.ch[ch].coef = [3.0; 256];
+            for sub in 0..22 {
+                s.ch[ch].ecpl_amps[sub] = ecpl_amplitude((sub + ch) as u32);
+            }
+        }
+        s.decouple(2, true);
+        for ch in 0..2 {
+            let c = &s.ch[ch].coef;
+            assert_eq!(c[24], 3.0);
+            assert_eq!((c[25], c[30], c[31]), (ecpl_amplitude(2 + ch as u32), ecpl_amplitude(2 + ch as u32), ecpl_amplitude(3 + ch as u32)));
+            assert_eq!(c[96], ecpl_amplitude(8 + ch as u32));
+            assert_eq!(c[97], 0.0);
         }
     }
 
