@@ -1,5 +1,6 @@
-//! Bare audio files: MPEG audio (MP3 and layers I and II) and AAC in ADTS
-//! frames, with an ID3v2 tag in front or not.
+//! Bare audio files: MPEG audio (MP3 and layers I and II), AAC in ADTS
+//! frames, with an ID3v2 tag in front or not, and AC-3 and E-AC-3 sync
+//! frames.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -13,6 +14,14 @@ const TRACK: u32 = 1;
 
 const ADTS_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 
+/// What a bare audio file holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Mpeg,
+    Aac,
+    Ac3,
+}
+
 /// One frame's header, read.
 struct Frame {
     length: usize,
@@ -21,8 +30,9 @@ struct Frame {
     samples: i64,
     rate: u32,
     channels: u16,
-    /// The AAC `AudioSpecificConfig`; empty for MPEG audio.
+    /// The AAC `AudioSpecificConfig`; empty for the others.
     config: Vec<u8>,
+    codec: AudioCodec,
 }
 
 fn adts(h: &[u8]) -> Option<Frame> {
@@ -45,6 +55,7 @@ fn adts(h: &[u8]) -> Option<Frame> {
         rate,
         channels: if channel_config == 7 { 8 } else { channel_config as u16 },
         config: vec![(profile << 3) | (rate_index >> 1), ((rate_index & 1) << 7) | (channel_config << 3)],
+        codec: AudioCodec::Aac,
     })
 }
 
@@ -80,7 +91,23 @@ fn mpeg(h: &[u8]) -> Option<Frame> {
         _ if v1 => (144 * bits / rate as usize + padding, 1152),
         _ => (72 * bits / rate as usize + padding, 576),
     };
-    Some(Frame { length, header: 0, samples, rate, channels: if h[3] >> 6 == 3 { 1 } else { 2 }, config: Vec::new() })
+    let channels = if h[3] >> 6 == 3 { 1 } else { 2 };
+    Some(Frame { length, header: 0, samples, rate, channels, config: Vec::new(), codec: AudioCodec::Mp3 })
+}
+
+/// An AC-3 or E-AC-3 sync frame that starts a programme: an independent
+/// frame of substream 0. Its length leaves out the frames that follow it.
+fn ac3(h: &[u8]) -> Option<Frame> {
+    let header = crate::ac3::Header::parse(h).filter(|h| h.kind != 1 && h.substream == 0)?;
+    Some(Frame {
+        length: header.size,
+        header: 0,
+        samples: 256 * header.blocks as i64,
+        rate: header.rate,
+        channels: 0,
+        config: Vec::new(),
+        codec: if header.eac3 { AudioCodec::Eac3 } else { AudioCodec::Ac3 },
+    })
 }
 
 /// Bytes of the MPEG audio frame `h` starts, if it starts one.
@@ -132,16 +159,10 @@ pub(super) fn tag_length(head: &[u8]) -> u64 {
     10 + size + footer
 }
 
-/// Whether `head` starts a bare audio file, and whether it's AAC.
-pub(super) fn detect(head: &[u8]) -> Option<bool> {
-    if tag_length(head) > 0 {
-        // The frames come after the tag; which kind shows at the first one.
-        return Some(false);
-    }
-    if adts(head).is_some() {
-        return Some(true);
-    }
-    mpeg(head).is_some().then_some(false)
+/// Whether `head` starts a bare audio file.
+pub(super) fn detect(head: &[u8]) -> bool {
+    // After a tag, the kind shows at the first frame.
+    tag_length(head) > 0 || adts(head).is_some() || mpeg(head).is_some() || ac3(head).is_some()
 }
 
 pub(super) struct Elementary {
@@ -152,8 +173,8 @@ pub(super) struct Elementary {
     skip: u64,
     /// Bytes read and not yet used.
     buffer: Vec<u8>,
-    /// AAC rather than MPEG audio, once the first frame told.
-    aac: Option<bool>,
+    /// What the file holds, once the first frame told.
+    kind: Option<Kind>,
     samples: i64,
     first: bool,
     /// What the Xing frame said: frame count, encoder delay and padding.
@@ -162,7 +183,7 @@ pub(super) struct Elementary {
 
 impl Elementary {
     pub fn new(head: &[u8]) -> Self {
-        Self { changed: false, duration: None, skip: tag_length(head), buffer: Vec::new(), aac: None, samples: 0, first: true, vbr: None }
+        Self { changed: false, duration: None, skip: tag_length(head), buffer: Vec::new(), kind: None, samples: 0, first: true, vbr: None }
     }
 
     /// Reads until `buffer` holds `n` bytes; false if the stream ends first.
@@ -191,36 +212,62 @@ impl Elementary {
             if !self.fill(input, 9)? {
                 return Ok(false);
             }
-            let header = match self.aac {
-                Some(true) => adts(&self.buffer),
-                Some(false) => mpeg(&self.buffer),
-                None => adts(&self.buffer).or_else(|| mpeg(&self.buffer)),
+            let header = match self.kind {
+                Some(Kind::Aac) => adts(&self.buffer),
+                Some(Kind::Mpeg) => mpeg(&self.buffer),
+                Some(Kind::Ac3) => ac3(&self.buffer),
+                None => adts(&self.buffer).or_else(|| mpeg(&self.buffer)).or_else(|| ac3(&self.buffer)),
             };
-            let Some(frame) = header else {
-                // Lost sync, or a tag between frames: on to the next sync byte.
-                let next = self.buffer.iter().skip(1).position(|&b| b == 0xff).map_or(self.buffer.len(), |i| i + 1);
+            let Some(mut frame) = header else {
+                // Lost sync, or a tag or another programme between frames: on
+                // to the next sync byte.
+                let sync = |b: u8| match self.kind {
+                    Some(Kind::Ac3) => b == 0x0b,
+                    Some(_) => b == 0xff,
+                    None => b == 0xff || b == 0x0b,
+                };
+                let next = self.buffer.iter().skip(1).position(|&b| sync(b)).map_or(self.buffer.len(), |i| i + 1);
                 self.buffer.drain(..next);
                 continue;
             };
             if !self.fill(input, frame.length)? {
                 return Ok(false);
             }
+            let kind = match frame.codec {
+                AudioCodec::Aac => Kind::Aac,
+                AudioCodec::Mp3 => Kind::Mpeg,
+                _ => Kind::Ac3,
+            };
+            if kind == Kind::Ac3 {
+                // The dependent frames and other programmes up to the next
+                // programme start go with it.
+                loop {
+                    if !self.fill(input, frame.length + 6)? {
+                        break;
+                    }
+                    let Some(next) = crate::ac3::Header::parse(&self.buffer[frame.length..]) else { break };
+                    if (next.kind != 1 && next.substream == 0) || !self.fill(input, frame.length + next.size)? {
+                        break;
+                    }
+                    if next.eac3 {
+                        frame.codec = AudioCodec::Eac3;
+                    }
+                    frame.length += next.size;
+                }
+                let (_, channels) = crate::ac3::stream_format(&self.buffer[..frame.length]).unwrap_or_default();
+                frame.channels = channels;
+            }
             let data: Vec<u8> = self.buffer.drain(..frame.length).collect();
-            let aac = !frame.config.is_empty();
-            if self.aac.is_none() {
-                self.aac = Some(aac);
+            if self.kind.is_none() {
+                self.kind = Some(kind);
             }
             let first = std::mem::take(&mut self.first);
-            if first && !aac && let Some(info) = vbr_info(&data) {
+            if first && kind == Kind::Mpeg && let Some(info) = vbr_info(&data) {
                 self.duration = info.frames.map(|n| to_hns(n as i64 * frame.samples, frame.rate));
                 self.vbr = Some(info);
                 continue;
             }
-            let kind = TrackKind::Audio {
-                codec: if aac { AudioCodec::Aac } else { AudioCodec::Mp3 },
-                sample_rate: frame.rate,
-                channels: frame.channels,
-            };
+            let kind = TrackKind::Audio { codec: frame.codec, sample_rate: frame.rate, channels: frame.channels };
             if tracks.first().is_none_or(|t| t.kind != kind || t.config != frame.config) {
                 let gaps = self.vbr.as_ref().and_then(|v| Some((v.frames, v.gaps?)));
                 *tracks = vec![Track {

@@ -372,7 +372,7 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
     // stsd: header, version and flags, entry count, then the entry.
     let entry = children(stbl.get(16..)?).next()?.2;
     let fourcc: [u8; 4] = entry.get(4..8)?.try_into().ok()?;
-    let (media, config) = if matches!(&fourcc, b"mp4a" | b".mp3" | b"Opus" | b"fLaC" | b"alac") {
+    let (media, config) = if matches!(&fourcc, b"mp4a" | b".mp3" | b"Opus" | b"fLaC" | b"alac" | b"ac-3" | b"ec-3") {
         let mut channels = u16::from_be_bytes(entry.get(24..26)?.try_into().ok()?);
         let mut sample_rate = u32_at(entry, 32)? >> 16;
         // QuickTime sound descriptions grow with their version.
@@ -400,6 +400,15 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
                 let config = crate::alac::AlacConfig::parse(&cookie)?;
                 (sample_rate, channels) = (config.sample_rate, config.channels as u16);
                 (AudioCodec::Alac, cookie)
+            }
+            b"ac-3" | b"ec-3" => {
+                let eac3 = &fourcc == b"ec-3";
+                // The entry's channel count is often just 2; the box tells.
+                let body = find(boxes, if eac3 { b"dec3" } else { b"dac3" }).and_then(|b| b.get(8..)).unwrap_or_default();
+                if let Some(format) = crate::ac3::specific_format(eac3, body) {
+                    (sample_rate, channels) = format;
+                }
+                (if eac3 { AudioCodec::Eac3 } else { AudioCodec::Ac3 }, body.to_vec())
             }
             _ => match audio_config(esds?.get(12..)?)? {
                 (0x6b | 0x69, _) => (AudioCodec::Mp3, Vec::new()),

@@ -215,10 +215,10 @@ impl<R: Read> Demuxer<R> {
             Format::Flac(Box::new(lossless::Flac::new()))
         } else if ogg::is_ogg(&head) {
             Format::Ogg(Box::new(ogg::Ogg::new()))
-        } else if elementary::detect(&head).is_some() {
+        } else if elementary::detect(&head) {
             Format::Audio(Box::new(elementary::Elementary::new(&head)))
         } else {
-            return Err(Error::Unsupported("the stream is none of MPEG-TS, MP4, WebM, Ogg, MP3, AAC, WAV or FLAC".into()));
+            return Err(Error::Unsupported("the stream is none of MPEG-TS, MP4, WebM, Ogg, MP3, AAC, AC-3, WAV or FLAC".into()));
         };
         // The bytes looked at are handed out again from the start.
         input.prefix = head;
@@ -695,8 +695,37 @@ enum Content {
     Adts,
     /// MPEG-1/2 audio, layer 3 or below.
     Mpeg,
+    /// AC-3 or E-AC-3 sync frames.
+    Ac3,
     /// Picture subtitles, a packet a PES.
     Subtitles(SubtitleCodec),
+}
+
+/// Bytes of the AC-3 programme `data` starts: an independent frame of
+/// substream 0 and the frames up to the next one or the end. 0 if `data`
+/// starts none, `None` if it isn't all there yet.
+fn ac3_programme(data: &[u8]) -> Option<usize> {
+    if data.len() < 6 {
+        return None;
+    }
+    let Some(h) = crate::ac3::Header::parse(data).filter(|h| h.kind != 1 && h.substream == 0) else { return Some(0) };
+    let mut length = h.size;
+    loop {
+        match data.len().checked_sub(length)? {
+            0 => return Some(length),
+            1..6 => return None,
+            _ => {}
+        }
+        match crate::ac3::Header::parse(&data[length..]) {
+            Some(next) if next.kind == 1 || next.substream != 0 => {
+                if data.len() < length + next.size {
+                    return None;
+                }
+                length += next.size;
+            }
+            _ => return Some(length),
+        }
+    }
 }
 
 /// An elementary stream of the program.
@@ -1122,6 +1151,50 @@ impl Ts {
                 stream.carry = bytes[at..].to_vec();
                 stream.next_audio = time;
             }
+            Content::Ac3 => {
+                let mut bytes = std::mem::take(&mut stream.carry);
+                let from_pes = pts.map(|t| (t, 0));
+                let mut time = if bytes.is_empty() { from_pes.or(stream.next_audio) } else { stream.next_audio.or(from_pes) };
+                bytes.extend_from_slice(&data);
+                let mut first = discontinuity;
+                let mut at = 0;
+                while let Some(length) = ac3_programme(&bytes[at..]) {
+                    if length == 0 {
+                        at += 1;
+                        continue;
+                    }
+                    let frames = &bytes[at..at + length];
+                    let Some(h) = crate::ac3::Header::parse(frames) else { break };
+                    let (rate, count) = crate::ac3::stream_format(frames).unwrap_or((h.rate, 2));
+                    let eac3 = h.eac3 || length > h.size;
+                    if let TrackKind::Audio { codec, sample_rate, channels } = &mut track.kind
+                        && (*sample_rate, *channels) != (rate, count)
+                    {
+                        (*sample_rate, *channels) = (rate, count);
+                        if eac3 {
+                            *codec = AudioCodec::Eac3;
+                        }
+                        *changed = true;
+                    }
+                    let samples_in = 256 * h.blocks as i64;
+                    let (base, samples) = time.unwrap_or((0, 0));
+                    let t = hns(base) + to_hns(samples, rate);
+                    keys.note(pid as u32, t, stream.pes_at);
+                    queue.push_back(Packet {
+                        track: pid as u32,
+                        data: frames.to_vec(),
+                        pts: t,
+                        dts: t,
+                        duration: to_hns(samples_in, rate),
+                        keyframe: true,
+                        discontinuity: std::mem::take(&mut first),
+                    });
+                    time = Some((base, samples + samples_in));
+                    at += length;
+                }
+                stream.carry = bytes[at..].to_vec();
+                stream.next_audio = time;
+            }
         }
     }
 
@@ -1206,6 +1279,7 @@ impl Ts {
             at += 5 + info_len;
             let mut language = None;
             let mut registration = [0u8; 4];
+            let mut ac3 = None;
             // DVB subtitles: their pages.
             let mut subtitling = None;
             let mut d = 0;
@@ -1217,6 +1291,8 @@ impl Ts {
                     0x0a if body.len() >= 3 => {
                         language = Some(String::from_utf8_lossy(&body[..3]).into_owned()).filter(|l| l != "und")
                     }
+                    0x6a => ac3 = Some(AudioCodec::Ac3),
+                    0x7a => ac3 = Some(AudioCodec::Eac3),
                     0x59 if body.len() >= 8 => {
                         language = Some(String::from_utf8_lossy(&body[..3]).into_owned()).filter(|l| l != "und");
                         subtitling = Some(body[4..8].to_vec());
@@ -1231,20 +1307,27 @@ impl Ts {
                 0x06 if &registration == b"HEVC" => Content::Hevc,
                 0x0f => Content::Adts,
                 0x03 | 0x04 => Content::Mpeg,
+                0x81 | 0x87 => Content::Ac3,
+                0x06 if ac3.is_some() || &registration == b"AC-3" || &registration == b"EAC3" => Content::Ac3,
                 0x90 => Content::Subtitles(SubtitleCodec::Pgs),
                 0x06 if subtitling.is_some() => Content::Subtitles(SubtitleCodec::Dvb),
                 _ => continue,
             };
-            found.push((pid, content, language, subtitling.unwrap_or_default()));
+            let ac3 = match (stream_type, &registration) {
+                (0x87, _) | (_, b"EAC3") => AudioCodec::Eac3,
+                _ => ac3.unwrap_or(AudioCodec::Ac3),
+            };
+            found.push((pid, content, language, subtitling.unwrap_or_default(), ac3));
         }
         let mut old = std::mem::take(&mut self.streams);
         let old_tracks = std::mem::take(tracks);
-        for (pid, content, language, config) in found {
+        for (pid, content, language, config, ac3) in found {
             let kind = match content {
                 Content::H264 => TrackKind::Video { codec: VideoCodec::H264, width: 0, height: 0 },
                 Content::Hevc => TrackKind::Video { codec: VideoCodec::Hevc, width: 0, height: 0 },
                 Content::Adts => TrackKind::Audio { codec: AudioCodec::Aac, sample_rate: 0, channels: 0 },
                 Content::Mpeg => TrackKind::Audio { codec: AudioCodec::Mp3, sample_rate: 0, channels: 0 },
+                Content::Ac3 => TrackKind::Audio { codec: ac3, sample_rate: 0, channels: 0 },
                 Content::Subtitles(codec) => TrackKind::Subtitle { codec },
             };
             // A stream that stays keeps what was learned of it.

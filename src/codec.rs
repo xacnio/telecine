@@ -34,6 +34,10 @@ pub enum AudioCodec {
     Alac,
     /// Vorbis: read and decoded only.
     Vorbis,
+    /// AC-3: read and decoded only.
+    Ac3,
+    /// E-AC-3: read and decoded only.
+    Eac3,
 }
 
 /// How the encoder spends bits.

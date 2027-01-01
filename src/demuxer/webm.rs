@@ -278,6 +278,8 @@ impl Mkv {
                 "A_FLAC" => Some(AudioCodec::Flac),
                 "A_ALAC" => Some(AudioCodec::Alac),
                 "A_VORBIS" => Some(AudioCodec::Vorbis),
+                "A_AC3" | "A_AC3/BSID9" | "A_AC3/BSID10" => Some(AudioCodec::Ac3),
+                "A_EAC3" => Some(AudioCodec::Eac3),
                 _ => None,
             };
             let subtitle = match codec {

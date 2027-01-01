@@ -1,6 +1,6 @@
 //! Audio decoding to f32 PCM, optionally converted to another rate and
 //! channel count on the way out. PCM, FLAC, ALAC, Vorbis, AAC (LC, HE-AAC,
-//! HE-AAC v2) and MPEG audio are decoded here, Opus with libopus; on
+//! HE-AAC v2), MPEG audio, AC-3 and E-AC-3 are decoded here, Opus with libopus; on
 //! Windows, the AAC this decoder doesn't take goes to the decoder Windows
 //! ships.
 
@@ -327,7 +327,7 @@ fn open(codec: AudioCodec, config: &[u8]) -> Result<(IMFTransform, Format, bool)
 }
 
 /// Audio decoding to f32 PCM. PCM, FLAC, ALAC, Vorbis, AAC (LC, HE-AAC,
-/// HE-AAC v2) and MPEG audio (MP3, MP2) are decoded here, Opus with libopus
+/// HE-AAC v2), MPEG audio (MP3, MP2), AC-3 and E-AC-3 are decoded here, Opus with libopus
 /// when built with the `opus` feature. Parametric stereo is decoded in its
 /// baseline form.
 ///
@@ -493,11 +493,16 @@ impl AudioDecoder {
             Backend::Opus(opus) => opus.decode(data)?,
             Backend::Native(native) => {
                 let samples = native.decode(data, self.format.channels)?;
-                // Implicit HE-AAC shows its rate and channels with its first frame.
-                if let Native::Aac(aac) = native
-                    && aac.format() != (self.format.rate, self.format.channels)
+                // Implicit HE-AAC, and AC-3 whose container told less, show
+                // their rate and channels with their first frame.
+                let format = match native {
+                    Native::Aac(aac) => Some(aac.format()),
+                    Native::Ac3(ac3) => ac3.format(),
+                    _ => None,
+                };
+                if let Some((rate, channels)) = format
+                    && (rate, channels) != (self.format.rate, self.format.channels)
                 {
-                    let (rate, channels) = aac.format();
                     self.format = Format::new(rate, channels);
                     self.resampler = self.make_resampler();
                 }
@@ -533,6 +538,7 @@ impl AudioDecoder {
             Backend::Opus(opus) => opus.reset(),
             Backend::Native(Native::Aac(aac)) => aac.decoder.reset(),
             Backend::Native(Native::Vorbis(vorbis)) => vorbis.reset(),
+            Backend::Native(Native::Ac3(ac3)) => ac3.reset(),
             Backend::Native(Native::Mpeg(mpeg)) => {
                 mpeg.decoder.reset();
                 mpeg.skip = None;
@@ -699,6 +705,7 @@ enum Native {
     Mpeg(Box<MpegDecoder>),
     Alac(Box<AlacDecoder>),
     Vorbis(Box<crate::vorbis::VorbisDecoder>),
+    Ac3(Box<crate::ac3::Ac3Decoder>),
 }
 
 /// AAC and the length of its last frame, for a broken one.
@@ -776,6 +783,7 @@ impl Native {
                 let setup = crate::vorbis::Setup::parse(config).ok_or_else(|| Error::Unsupported("Vorbis needs its three headers".into()))?;
                 Self::Vorbis(Box::new(crate::vorbis::VorbisDecoder::new(setup)))
             }
+            AudioCodec::Ac3 | AudioCodec::Eac3 => Self::Ac3(Box::new(crate::ac3::Ac3Decoder::new())),
             _ => return Ok(None),
         }))
     }
@@ -810,6 +818,9 @@ impl Native {
                 vorbis.reset();
                 Vec::new()
             })),
+            // A packet with no sync frame is left out; broken frames come out
+            // as silence.
+            Self::Ac3(ac3) => Ok(ac3.decode(data).unwrap_or_default()),
             Self::Mpeg(mpeg) => {
                 // A packet that isn't MPEG audio is left out.
                 let mut samples = mpeg.decoder.decode(data).unwrap_or_default();

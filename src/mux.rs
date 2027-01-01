@@ -386,6 +386,12 @@ impl Writer<'_> {
                 AudioCodec::Pcm => b"ipcm",
                 AudioCodec::Alac => b"alac",
                 AudioCodec::Vorbis => return Err(Error::Unsupported("Vorbis in MP4 output".into())),
+                // The sample entry needs the box a source MP4 gave.
+                AudioCodec::Ac3 | AudioCodec::Eac3 if audio.config.is_empty() => {
+                    return Err(Error::Unsupported("AC-3 in MP4 output from anything but MP4".into()));
+                }
+                AudioCodec::Ac3 => b"ac-3",
+                AudioCodec::Eac3 => b"ec-3",
             });
             b.zeros(6);
             b.u16(1);
@@ -410,6 +416,11 @@ impl Writer<'_> {
                     b.close(alac);
                 }
                 AudioCodec::Vorbis => {}
+                AudioCodec::Ac3 | AudioCodec::Eac3 => {
+                    let specific = b.open(if audio.codec == AudioCodec::Ac3 { b"dac3" } else { b"dec3" });
+                    b.raw(&audio.config);
+                    b.close(specific);
+                }
                 AudioCodec::Flac => {
                     let dfla = b.full(b"dfLa", 0, 0);
                     // The last metadata block: STREAMINFO.

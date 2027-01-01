@@ -210,6 +210,8 @@ fn audio_fourcc(codec: AudioCodec) -> &'static [u8; 4] {
         AudioCodec::Pcm => b"lpcm",
         AudioCodec::Alac => b"alac",
         AudioCodec::Vorbis => b"vorb",
+        AudioCodec::Ac3 => b"ac-3",
+        AudioCodec::Eac3 => b"ec-3",
     }
 }
 

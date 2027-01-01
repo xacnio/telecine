@@ -35,6 +35,7 @@ mod codec;
 mod demux;
 mod demuxer;
 mod error;
+mod ac3;
 mod alac;
 mod flac;
 mod frame;
