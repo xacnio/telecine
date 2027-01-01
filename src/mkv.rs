@@ -84,6 +84,9 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
                     b"av01" => "V_AV1",
                     b"vp09" => "V_VP9",
                     b"vp08" => "V_VP8",
+                    // The sequence header as the private data.
+                    b"mp2v" if crate::mpeg2::is_mpeg1(&track.config) => "V_MPEG1",
+                    b"mp2v" => "V_MPEG2",
                     _ => return Err(Error::Unsupported("a video codec Matroska output can't carry".into())),
                 };
                 text(&mut entry, 0x86, codec);
@@ -111,7 +114,12 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
                         text(&mut entry, 0x86, "A_AAC");
                         element(&mut entry, 0x63A2, &track.config);
                     }
-                    AudioCodec::Mp3 => text(&mut entry, 0x86, "A_MPEG/L3"),
+                    // The layer from the frame header the track holds, if any.
+                    AudioCodec::Mp3 => text(&mut entry, 0x86, match track.config.get(1).map(|b| b >> 1 & 3) {
+                        Some(3) => "A_MPEG/L1",
+                        Some(2) => "A_MPEG/L2",
+                        _ => "A_MPEG/L3",
+                    }),
                     AudioCodec::Opus => {
                         text(&mut entry, 0x86, "A_OPUS");
                         element(&mut entry, 0x63A2, &track.config);
@@ -125,7 +133,11 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
                         private.extend_from_slice(&track.config);
                         element(&mut entry, 0x63A2, &private);
                     }
-                    AudioCodec::Pcm => return Err(Error::Unsupported("PCM in Matroska output".into())),
+                    AudioCodec::Pcm => match crate::demuxer::pcm_format(&track.config) {
+                        Some((_, true)) => text(&mut entry, 0x86, "A_PCM/FLOAT/IEEE"),
+                        Some(_) => text(&mut entry, 0x86, "A_PCM/INT/LIT"),
+                        None => return Err(Error::Unsupported("PCM of an unknown format in Matroska output".into())),
+                    },
                     AudioCodec::Alac => {
                         text(&mut entry, 0x86, "A_ALAC");
                         element(&mut entry, 0x63A2, &track.config);
@@ -153,6 +165,11 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
                     float(&mut audio, 0xB5, *sample_rate as f64);
                 }
                 uint(&mut audio, 0x9F, *channels as u64);
+                if *codec == AudioCodec::Pcm
+                    && let Some((bits, _)) = crate::demuxer::pcm_format(&track.config)
+                {
+                    uint(&mut audio, 0x6264, bits as u64);
+                }
                 element(&mut entry, 0xE1, &audio);
             }
         }
@@ -186,16 +203,17 @@ pub(crate) struct MkvSink {
 }
 
 impl MkvSink {
-    /// Starts `path`; as WebM when `webm`, which takes AV1, VP8 or VP9 and Opus only.
+    /// Starts `path`; as WebM when `webm`, which takes AV1, VP8 or VP9 and
+    /// Opus or Vorbis only.
     pub fn create(path: &Path, init: &[u8], webm: bool) -> Result<Self> {
         let tracks = demux::tracks(init).ok_or(Error::Unsupported("an MP4 header this crate can't read".into()))?;
         let fits_webm = |t: &TrackInfo| match &t.media {
             Media::Video { fourcc, .. } => matches!(fourcc, b"av01" | b"vp08" | b"vp09"),
-            Media::Audio { codec, .. } => *codec == AudioCodec::Opus,
+            Media::Audio { codec, .. } => matches!(codec, AudioCodec::Opus | AudioCodec::Vorbis),
             Media::Subtitle { .. } => false,
         };
         if webm && !tracks.iter().all(fits_webm) {
-            return Err(Error::Unsupported("WebM carries AV1, VP8 or VP9 video and Opus sound only".into()));
+            return Err(Error::Unsupported("WebM carries AV1, VP8 or VP9 video and Opus or Vorbis sound only".into()));
         }
         let mut head = Vec::new();
         let mut ebml = Vec::new();

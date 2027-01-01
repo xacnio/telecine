@@ -874,6 +874,7 @@ pub(crate) fn begin(
             width,
             height,
             fps: cfg.fps,
+            video_config: Vec::new(),
             audio: audio.tracks.clone(),
             trim: 0,
         };

@@ -18,6 +18,9 @@ use crate::output::{self, Container, Outputs};
 use crate::stream::{Stream, StreamStats};
 use crate::VideoCodec;
 
+/// Audio packets held until the first video keyframe.
+const EARLY_PACKETS: usize = 256;
+
 /// Sets up a [`PacketRecorder`].
 pub struct PacketRecorderBuilder {
     video: Track,
@@ -99,27 +102,16 @@ impl PacketRecorderBuilder {
         let TrackKind::Video { codec, width, height } = self.video.kind else {
             return Err(Error::Unsupported("the first track has to be video".into()));
         };
-        if !matches!(codec, VideoCodec::H264 | VideoCodec::Hevc) {
-            return Err(Error::Unsupported("only H.264 and HEVC packets are recorded".into()));
-        }
         let mut audio = Vec::new();
         for (i, track) in self.audio.iter().enumerate() {
-            match track.kind {
-                TrackKind::Audio { codec: AudioCodec::Aac, sample_rate, channels } if sample_rate > 0 && !track.config.is_empty() => {
-                    audio.push(AudioTrack {
-                        name: track.language.clone().unwrap_or_else(|| format!("Track {}", i + 1)),
-                        codec: AudioCodec::Aac,
-                        // HE-AAC frames hold 2048 samples at the output rate.
-                        frame: if crate::aac::sbr_config(&track.config) { 2048 } else { 1024 },
-                        sample_rate,
-                        channels: channels.max(1) as u32,
-                        bitrate: 0,
-                        config: track.config.clone(),
-                        delay: 0,
-                    });
-                }
-                _ => return Err(Error::Unsupported(format!("audio track {} isn't AAC with a known format", track.id))),
-            }
+            let name = track.language.clone().unwrap_or_else(|| format!("Track {}", i + 1));
+            let described = copied(track, name)?;
+            self.container.check(codec, Some(described.codec))?;
+            self.container.carries(&described)?;
+            audio.push(described);
+        }
+        if audio.is_empty() {
+            self.container.check(codec, None)?;
         }
         let edits = matches!(self.container, Container::Mp4 | Container::Mp4Fragmented | Container::Mov | Container::MovFragmented);
         if self.trim > 0 && (!edits || self.replay_secs.is_some()) {
@@ -137,7 +129,9 @@ impl PacketRecorderBuilder {
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(1024);
         // Audio from one packet before the trim, so its decoder warms up.
         let audio_from = audio.iter().map(|a| (self.trim - a.frame as i64 * HNS_PER_SEC / a.sample_rate as i64).max(0)).collect();
-        let cfg = MuxConfig { codec, kbps: 0, width, height, fps: self.fps, audio, trim: self.trim };
+        let sizes = audio.iter().map(Sizes::new).collect();
+        let video_config = self.video.config.clone();
+        let cfg = MuxConfig { codec, kbps: 0, width, height, fps: self.fps, video_config, audio, trim: self.trim };
         let writer = {
             let (outputs, stats) = (outputs.clone(), stats.clone());
             std::thread::Builder::new()
@@ -156,7 +150,15 @@ impl PacketRecorderBuilder {
             video_id: self.video.id,
             audio_ids: self.audio.iter().map(|t| t.id).collect(),
             audio_from,
-            length_prefixed: !self.video.config.is_empty(),
+            sizes,
+            length_prefixed: matches!(codec, VideoCodec::H264 | VideoCodec::Hevc) && !self.video.config.is_empty(),
+            config: self.video.config,
+            key: None,
+            early: Vec::new(),
+            lead: vec![0; self.audio.len()],
+            reorder: None,
+            audio_starts: self.audio.iter().map(|t| t.audio_start).collect(),
+            trim: self.trim,
             parameter_sets,
             origin: None,
             offset: 0,
@@ -168,11 +170,16 @@ impl PacketRecorderBuilder {
     }
 }
 
-/// Records packets that are already coded: H.264 or HEVC video and AAC
-/// audio, as a [`Demuxer`](crate::Demuxer) reads them. Writes a file
-/// (fragmented MP4, MOV or Matroska), keeps a replay buffer and streams over
-/// RTMP, the same outputs as [`Recorder`](crate::Recorder), with nothing
-/// decoded or encoded.
+/// Records packets that are already coded, as a [`Demuxer`](crate::Demuxer)
+/// reads them. Writes a file (MP4, MOV, Matroska, WebM or MPEG-TS), keeps a
+/// replay buffer and streams over RTMP, the same outputs as
+/// [`Recorder`](crate::Recorder), with nothing decoded or encoded.
+///
+/// Any video codec the demuxer reads is taken, and audio in AAC, MP3, MP2,
+/// Opus, FLAC, Vorbis, ALAC, AC-3, E-AC-3, DTS or PCM, where the container
+/// carries it: [`PacketRecorderBuilder::start`] fails on a track it can't.
+/// MP4 and MOV take AC-3, E-AC-3 and DTS only from an MP4 or MOV source,
+/// whose track holds the configuration they need.
 ///
 /// Recording starts at the first video keyframe; times start at 0 there.
 /// Jumps in the source's clock ([`Packet::discontinuity`]) are closed up, so
@@ -202,7 +209,24 @@ pub struct PacketRecorder {
     audio_ids: Vec<u32>,
     /// Per audio track, the first time kept on the file's timeline.
     audio_from: Vec<i64>,
+    /// Per audio track, how long its packets are.
+    sizes: Vec<Sizes>,
     length_prefixed: bool,
+    /// The video track's decoder configuration.
+    config: Vec<u8>,
+    /// The first keyframe's time, while packets after it are held.
+    key: Option<i64>,
+    /// Audio read before the first keyframe, then everything from it on
+    /// until it begins.
+    early: Vec<Packet>,
+    /// Per audio track, how far its times go late, as the file hides the
+    /// sound before the first keyframe.
+    lead: Vec<i64>,
+    /// Decode times for video whose source gives none.
+    reorder: Option<Reorder>,
+    /// Per audio track, where its sound starts, if the source says.
+    audio_starts: Vec<Option<i64>>,
+    trim: i64,
     /// From the track's `avcC`/`hvcC`, put in front of keyframes.
     parameter_sets: Vec<Vec<u8>>,
     /// Source time recording starts at.
@@ -243,11 +267,26 @@ impl PacketRecorder {
             return Ok(());
         }
         let Some(origin) = self.origin else {
-            if !(video && packet.keyframe) {
-                return Ok(());
+            // Held from the first keyframe until the sound reaches it: sound
+            // stored around the keyframe may start before it.
+            if let Some(key) = self.key {
+                self.early.push(packet.clone());
+                let reached = |id: &u32| self.early.iter().any(|p| p.track == *id && p.pts >= key);
+                let late = packet.pts - key > HNS_PER_SEC || self.early.len() > EARLY_PACKETS;
+                if late || self.audio_ids.iter().all(reached) {
+                    self.begin()?;
+                }
+            } else if video && packet.keyframe {
+                self.key = Some(packet.pts);
+                self.early.retain(|p| p.pts > packet.pts - HNS_PER_SEC);
+                self.early.push(packet.clone());
+                self.reorder = (packet.dts == packet.pts
+                    && matches!(self.codec, VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Mpeg2))
+                    .then(Reorder::default);
+            } else if audio.is_some() && self.early.len() < EARLY_PACKETS {
+                self.early.push(packet.clone());
             }
-            self.origin = Some(packet.pts);
-            return self.write(packet);
+            return Ok(());
         };
         let place = |t: i64, offset: i64| t - origin + offset;
         // A jump in the source clock: carry on one frame after the latest time.
@@ -255,25 +294,89 @@ impl PacketRecorder {
             self.offset = self.last + HNS_PER_SEC / self.fps as i64 - (packet.pts - origin);
         }
         let (pts, dts) = (place(packet.pts, self.offset), place(packet.dts, self.offset));
-        let message = if video {
+        let Some(audio) = audio else {
+            let frame = HNS_PER_SEC / self.fps.max(1) as i64;
+            let dts = self.reorder.as_mut().map_or(dts, |r| r.dts(pts, frame));
             let mut data = std::mem::take(&mut self.scratch);
             data.clear();
             self.annex_b(packet, &mut data);
-            MuxMsg::Video(mux::Packet { pts, dts, key: packet.keyframe, data })
-        } else {
-            let audio = audio.unwrap();
-            if pts < self.audio_from[audio] {
-                return Ok(());
-            }
-            MuxMsg::Audio(audio, mux::Packet { pts, dts: pts, key: true, data: packet.data.clone() })
+            self.last = self.last.max(pts);
+            return self.send(MuxMsg::Video(mux::Packet { pts, dts, key: packet.keyframe, data }));
         };
-        self.last = self.last.max(pts);
-        self.send(message)
+        // One frame a sample: MPEG-TS and MPEG-PS packets can hold several.
+        let frames = split(self.sizes[audio].codec, &packet.data);
+        let duration = if frames.len() == 1 { packet.duration } else { 0 };
+        let mut at = pts;
+        for frame in frames {
+            let samples = self.sizes[audio].samples(frame, duration);
+            let time = at;
+            at += samples as i64 * HNS_PER_SEC / self.sizes[audio].rate as i64;
+            let from = self.audio_from[audio];
+            // Too early, unless it adds no sound, like Vorbis' first packet.
+            if time < from && samples > 0 {
+                self.sizes[audio].restart();
+                continue;
+            }
+            let time = time.max(from) + self.lead[audio];
+            self.last = self.last.max(time);
+            let sample = mux::Packet { pts: time, dts: time, key: true, data: frame.to_vec() };
+            self.send(MuxMsg::AudioSized(audio, sample, samples))?;
+        }
+        Ok(())
     }
 
-    /// The packet's video as Annex B, which the writer takes, with the
-    /// track's parameter sets in front of keyframes.
+    /// Starts at the keyframe held with the packets after it.
+    fn begin(&mut self) -> Result<()> {
+        let Some(origin) = self.key.take() else { return Ok(()) };
+        self.origin = Some(origin);
+        if self.trim == 0 {
+            self.lead_in(origin)?;
+        }
+        for early in std::mem::take(&mut self.early) {
+            self.write(&early)?;
+        }
+        Ok(())
+    }
+
+    /// Sound that starts before the first keyframe at `origin` and plays on
+    /// past it is kept: the file hides its start.
+    fn lead_in(&mut self, origin: i64) -> Result<()> {
+        for (i, id) in self.audio_ids.clone().into_iter().enumerate() {
+            let (codec, rate) = (self.sizes[i].codec, self.sizes[i].rate as i64);
+            let to_samples = |t: i64| ((t as i128 * rate as i128 + HNS_PER_SEC as i128 / 2) / HNS_PER_SEC as i128) as u32;
+            let mut samples = 0;
+            // The packet before the keyframe, which also primes the decoder.
+            let before = |p: &&Packet| p.track == id && p.pts < origin && to_samples(origin - p.pts) > 0;
+            let start = self.early.iter().filter(before).map(|p| p.pts).max();
+            // Vorbis' first packet adds no sound: its time isn't the sound's.
+            if codec != AudioCodec::Vorbis
+                && let Some(start) = start.filter(|&s| to_samples(origin - s) <= self.sizes[i].frame)
+            {
+                samples = to_samples(origin - start);
+                self.lead[i] = samples as i64 * HNS_PER_SEC / rate;
+                self.audio_from[i] = start - origin;
+            }
+            // MP3 whose container tells where the sound starts: the encoder's
+            // delay is hidden too, with the decoder's 529 samples.
+            if codec == AudioCodec::Mp3
+                && let Some(start) = self.audio_starts[i].filter(|&s| s > origin)
+            {
+                samples += to_samples(start - origin) + 529;
+            }
+            if samples > 0 {
+                self.send(MuxMsg::AudioDelay(i, samples))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The packet's video as the writer takes it: H.264 and HEVC as Annex B
+    /// with the track's parameter sets in front of keyframes, MPEG video
+    /// with its sequence header in front of them.
     fn annex_b(&self, packet: &Packet, out: &mut Vec<u8>) {
+        if self.codec == VideoCodec::Mpeg2 && packet.keyframe && !packet.data.starts_with(&[0, 0, 1, 0xb3]) {
+            out.extend_from_slice(&self.config);
+        }
         if !self.length_prefixed {
             out.extend_from_slice(&packet.data);
             return;
@@ -358,6 +461,9 @@ impl PacketRecorder {
     }
 
     fn close(&mut self) -> Result<()> {
+        if self.tx.is_some() {
+            self.begin()?;
+        }
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(MuxMsg::VideoEnd);
             for track in 0..self.audio_ids.len() {
@@ -378,10 +484,202 @@ impl Drop for PacketRecorder {
     }
 }
 
+/// How the writer describes a copied audio track.
+fn copied(track: &Track, name: String) -> Result<AudioTrack> {
+    let TrackKind::Audio { codec, sample_rate, channels } = track.kind else {
+        return Err(Error::Unsupported(format!("track {} isn't audio", track.id)));
+    };
+    let unknown = || Error::Unsupported(format!("audio track {} has no known format yet", track.id));
+    if sample_rate == 0 {
+        return Err(unknown());
+    }
+    let frame = match codec {
+        // HE-AAC frames hold 2048 samples at the output rate.
+        AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 if track.config.is_empty() => return Err(unknown()),
+        AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 if crate::aac::sbr_config(&track.config) => 2048,
+        AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 => 1024,
+        AudioCodec::Mp3 => match track.mpeg_audio_layer() {
+            Some(1) => 384,
+            Some(3) | None if sample_rate < 32_000 => 576,
+            _ => 1152,
+        },
+        AudioCodec::Ac3 | AudioCodec::Eac3 => 1536,
+        AudioCodec::Dts => 512,
+        AudioCodec::Opus => 960,
+        AudioCodec::Vorbis => 1024,
+        AudioCodec::Flac => crate::flac::StreamInfo::parse(&track.config).ok_or_else(unknown)?.max_block,
+        AudioCodec::Alac => crate::alac::AlacConfig::parse(&track.config).ok_or_else(unknown)?.frame_length,
+        AudioCodec::Pcm => 1024,
+    };
+    if matches!(codec, AudioCodec::Opus | AudioCodec::Vorbis | AudioCodec::Pcm) && track.config.is_empty() {
+        return Err(unknown());
+    }
+    // FLAC as the writer takes it: the STREAMINFO body alone.
+    let config = match track.config.strip_prefix(b"fLaC") {
+        Some(blocks) if codec == AudioCodec::Flac => blocks.get(4..38).ok_or_else(unknown)?.to_vec(),
+        _ => track.config.clone(),
+    };
+    Ok(AudioTrack {
+        name,
+        codec,
+        frame,
+        // Opus plays at 48 kHz, whatever rate went in.
+        sample_rate: if codec == AudioCodec::Opus { 48_000 } else { sample_rate },
+        channels: channels.max(1) as u32,
+        bitrate: 0,
+        config,
+        // The packets' times are where the sound starts, after Opus' pre-skip.
+        delay: match (codec, track.config.get(10..12)) {
+            (AudioCodec::Opus, Some(&[low, high])) => u16::from_le_bytes([low, high]) as u32,
+            _ => 0,
+        },
+    })
+}
+
+/// The frames of an MPEG audio, AC-3, E-AC-3 or DTS packet; other packets
+/// whole. An E-AC-3 frame keeps the dependent frames after it, a DTS frame
+/// its extension substream.
+fn split(codec: AudioCodec, data: &[u8]) -> Vec<&[u8]> {
+    let length = |rest: &[u8]| -> Option<usize> {
+        match codec {
+            AudioCodec::Mp3 => crate::demuxer::mpeg_length(rest),
+            AudioCodec::Ac3 | AudioCodec::Eac3 => crate::ac3::Header::parse(rest).map(|h| h.size),
+            AudioCodec::Dts if rest.starts_with(&[0x7f, 0xfe, 0x80, 0x01]) => {
+                let core = crate::dts::Header::parse(rest)?.size;
+                Some(core + rest.get(core..).and_then(crate::dts::hd_size).unwrap_or(0))
+            }
+            _ => None,
+        }
+    };
+    let mut frames = Vec::new();
+    let mut rest = data;
+    while !rest.is_empty() {
+        let mut end = match length(rest) {
+            Some(len) if len > 0 && len <= rest.len() => len,
+            _ => rest.len(),
+        };
+        // E-AC-3: dependent frames join it.
+        while end < rest.len()
+            && codec == AudioCodec::Eac3
+            && let Some(len) = crate::ac3::Header::parse(&rest[end..]).filter(|h| h.kind == 1).map(|h| h.size)
+        {
+            end = (end + len).min(rest.len());
+        }
+        frames.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    frames
+}
+
+/// Packets of reordered video whose source keeps presentation times alone
+/// may come before this many others they show after.
+const REORDER: usize = 4;
+
+/// Decode times from presentation times, for packets in decode order: the
+/// earliest time not yet used, from `REORDER` packets back.
+#[derive(Default)]
+struct Reorder {
+    times: std::collections::BinaryHeap<std::cmp::Reverse<i64>>,
+    seen: usize,
+    first: i64,
+}
+
+impl Reorder {
+    fn dts(&mut self, pts: i64, frame: i64) -> i64 {
+        if self.seen == 0 {
+            self.first = pts;
+        }
+        self.times.push(std::cmp::Reverse(pts));
+        self.seen += 1;
+        if self.seen <= REORDER {
+            return self.first - (REORDER + 1 - self.seen) as i64 * frame;
+        }
+        self.times.pop().map_or(pts, |t| t.0)
+    }
+}
+
+/// Samples per channel in each packet of a track.
+struct Sizes {
+    codec: AudioCodec,
+    rate: u32,
+    frame: u32,
+    /// PCM: bytes a sample of every channel takes.
+    pcm: u32,
+    /// Vorbis: the setup header and the block size before.
+    vorbis: Option<(Box<crate::vorbis::Setup>, Option<usize>)>,
+}
+
+impl Sizes {
+    fn new(track: &AudioTrack) -> Self {
+        let pcm = crate::demuxer::pcm_format(&track.config).map_or(0, |(bits, _)| bits.div_ceil(8) * track.channels);
+        let vorbis = (track.codec == AudioCodec::Vorbis)
+            .then(|| crate::vorbis::Setup::parse(&track.config))
+            .flatten()
+            .map(|setup| (Box::new(setup), None));
+        Self { codec: track.codec, rate: track.sample_rate, frame: track.frame, pcm, vorbis }
+    }
+
+    /// Packets before were left out: the next one decodes first.
+    fn restart(&mut self) {
+        if let Some((_, last)) = &mut self.vorbis {
+            *last = None;
+        }
+    }
+
+    /// Samples in the packet `data`, `duration` long if its stream says.
+    fn samples(&mut self, data: &[u8], duration: i64) -> u32 {
+        let counted = match self.codec {
+            AudioCodec::Mp3 => crate::mpeg_audio::Header::parse(data).ok().map(|h| match (h.layer, h.lsf) {
+                (1, _) => 384,
+                (3, true) => 576,
+                _ => 1152,
+            }),
+            AudioCodec::Ac3 | AudioCodec::Eac3 => crate::ac3::Header::parse(data).map(|h| h.blocks as u32 * 256),
+            AudioCodec::Dts => crate::dts::Packing::of(data)
+                .and_then(|packing| crate::dts::Header::parse(&packing.pack(&data[..data.len().min(32) & !1])))
+                .map(|h| h.blocks as u32 * 32),
+            AudioCodec::Opus => crate::demuxer::opus_length(data).map(|hns| (hns * 48_000 / HNS_PER_SEC) as u32),
+            AudioCodec::Flac => crate::flac::header(data).map(|h| h.block),
+            AudioCodec::Pcm => (self.pcm > 0).then(|| data.len() as u32 / self.pcm),
+            AudioCodec::Vorbis => self.vorbis.as_mut().and_then(|(setup, last)| {
+                let block = setup.block_of(data)?;
+                let samples = last.map_or(0, |last| last / 4 + block / 4);
+                *last = Some(block);
+                Some(samples as u32)
+            }),
+            AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 | AudioCodec::Alac => None,
+        };
+        let given = (duration > 0 && self.codec != AudioCodec::Aac)
+            .then(|| ((duration as i128 * self.rate as i128 + HNS_PER_SEC as i128 / 2) / HNS_PER_SEC as i128) as u32);
+        counted.or(given).unwrap_or(self.frame)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Demuxer;
+
+    #[test]
+    fn splits_mpeg_audio_into_frames() {
+        // MPEG-1 layer 2, 192 kbit/s, 48 kHz, mono: 576 bytes a frame.
+        let mut frame = vec![0xff, 0xfd, 0xa4, 0xc0];
+        frame.resize(576, 0);
+        let packet = [&frame[..], &frame[..], &frame[..100]].concat();
+        let frames = split(AudioCodec::Mp3, &packet);
+        assert_eq!(frames.iter().map(|f| f.len()).collect::<Vec<_>>(), [576, 576, 100]);
+        assert_eq!(split(AudioCodec::Aac, &packet).len(), 1);
+    }
+
+    #[test]
+    fn decode_times_come_before_their_pictures() {
+        // I P B B P B B, shown in order 0 3 1 2 6 4 5.
+        let mut reorder = Reorder::default();
+        let shown = [0, 3, 1, 2, 6, 4, 5];
+        let decoded: Vec<i64> = shown.iter().map(|&t| reorder.dts(t, 1)).collect();
+        assert!(decoded.windows(2).all(|w| w[0] < w[1]));
+        assert!(decoded.iter().zip(shown).all(|(&dts, pts)| dts <= pts));
+    }
 
     fn open(path: &Path) -> Demuxer<std::io::BufReader<std::fs::File>> {
         Demuxer::new(std::io::BufReader::new(std::fs::File::open(path).unwrap())).unwrap()

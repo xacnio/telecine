@@ -24,6 +24,8 @@ struct Stream {
     pid: u16,
     stream_type: u8,
     stream_id: u8,
+    /// Its descriptors in the program map.
+    descriptors: Vec<u8>,
     kind: Kind,
     timescale: u32,
     delay: i64,
@@ -34,10 +36,22 @@ enum Kind {
     /// Length-prefixed NAL units; the parameter sets and the access unit
     /// delimiter go in front of each picture.
     Video { hevc: bool, sets: Vec<Vec<u8>>, length: usize },
+    /// MPEG-1 or MPEG-2 video: the sequence header goes in front of
+    /// keyframes that lack it.
+    Mpeg { headers: Vec<u8> },
     /// Each frame gets an ADTS header from the AudioSpecificConfig.
     Aac { header: [u8; 7] },
-    Mp3,
-    Opus { channels: u8 },
+    /// Frames as they are: MPEG audio, AC-3, E-AC-3.
+    Plain,
+    Dts,
+    Opus,
+}
+
+impl Stream {
+    fn new(pid: u16, stream_type: u8, stream_id: u8, descriptors: Vec<u8>, kind: Kind, track: &TrackInfo) -> Self {
+        let (timescale, delay) = (track.timescale, track.delay as i64);
+        Self { pid, stream_type, stream_id, descriptors, kind, timescale, delay, counter: 0 }
+    }
 }
 
 /// An MPEG-TS file being written.
@@ -67,18 +81,7 @@ impl TsSink {
             .or(streams.first())
             .map_or(FIRST_PID, |(_, s)| s.pid);
         let pat = section(0, 1, &[0, 1, 0xE0 | (PMT_PID >> 8) as u8, PMT_PID as u8]);
-        let mut pmt = vec![0xE0 | (pcr_pid >> 8) as u8, pcr_pid as u8, 0xF0, 0];
-        for (_, s) in &streams {
-            let descriptors: Vec<u8> = match s.kind {
-                // Registration "Opus", and the channel count of mapping family 0.
-                Kind::Opus { channels } => vec![0x05, 4, b'O', b'p', b'u', b's', 0x7F, 2, 0x80, channels],
-                _ => Vec::new(),
-            };
-            pmt.extend_from_slice(&[s.stream_type, 0xE0 | (s.pid >> 8) as u8, s.pid as u8]);
-            pmt.extend_from_slice(&[0xF0 | (descriptors.len() >> 8) as u8, descriptors.len() as u8]);
-            pmt.extend_from_slice(&descriptors);
-        }
-        let pmt = section(2, 1, &pmt);
+        let pmt = pmt(&streams, pcr_pid);
         Ok(Self {
             out: BufWriter::with_capacity(4 << 20, File::create(path)?),
             offset: 0,
@@ -128,6 +131,22 @@ impl TsSink {
             return Ok(());
         }
         samples.sort_by_key(|s| s.0);
+        // DTS is registered as DTS1, DTS2 or DTS3 by its frames of 512, 1024
+        // or 2048 samples.
+        for &(_, _, index, _, bytes) in &samples {
+            let s = &mut self.streams[index].1;
+            if matches!(s.kind, Kind::Dts) && s.descriptors.is_empty() {
+                let packing = crate::dts::Packing::of(bytes);
+                let header = packing.and_then(|p| crate::dts::Header::parse(&p.pack(&bytes[..bytes.len().min(32) & !1])));
+                let name = match header.map_or(16, |h| h.blocks) {
+                    32 => b"DTS2",
+                    64 => b"DTS3",
+                    _ => b"DTS1",
+                };
+                s.descriptors = [&[0x05, 4][..], name].concat();
+                self.pmt = pmt(&self.streams, self.pcr_pid);
+            }
+        }
 
         let mut out = std::mem::take(&mut self.buffer);
         out.clear();
@@ -159,14 +178,32 @@ impl TsSink {
     }
 }
 
+/// The program map of `streams`.
+fn pmt(streams: &[(u32, Stream)], pcr_pid: u16) -> Vec<u8> {
+    let mut pmt = vec![0xE0 | (pcr_pid >> 8) as u8, pcr_pid as u8, 0xF0, 0];
+    for (_, s) in streams {
+        let descriptors = &s.descriptors;
+        pmt.extend_from_slice(&[s.stream_type, 0xE0 | (s.pid >> 8) as u8, s.pid as u8]);
+        pmt.extend_from_slice(&[0xF0 | (descriptors.len() >> 8) as u8, descriptors.len() as u8]);
+        pmt.extend_from_slice(descriptors);
+    }
+    section(2, 1, &pmt)
+}
+
 /// How `track` is carried, on `pid`.
 fn stream(track: &TrackInfo, pid: u16) -> Result<Stream> {
+    let mut descriptors = Vec::new();
     let (stream_type, stream_id, kind) = match &track.media {
         Media::Video { fourcc, .. } => {
             let hevc = match fourcc {
+                b"mp2v" => {
+                    let mpeg1 = crate::mpeg2::is_mpeg1(&track.config);
+                    let kind = Kind::Mpeg { headers: track.config.clone() };
+                    return Ok(Stream::new(pid, if mpeg1 { 0x01 } else { 0x02 }, 0xE0, Vec::new(), kind, track));
+                }
                 b"avc1" | b"avc3" => false,
                 b"hvc1" | b"hev1" => true,
-                _ => return Err(Error::Unsupported("MPEG-TS output carries H.264 and HEVC video".into())),
+                _ => return Err(Error::Unsupported("MPEG-TS output carries H.264, HEVC and MPEG-2 video".into())),
             };
             let (sets, length) = parameter_sets(&track.config, hevc)
                 .ok_or(Error::Unsupported("a video track without readable parameter sets".into()))?;
@@ -178,14 +215,30 @@ fn stream(track: &TrackInfo, pid: u16) -> Result<Stream> {
                 (0x0F, 0xC0, Kind::Aac { header })
             }
             // MPEG-2 audio below 32 kHz.
-            AudioCodec::Mp3 => (if *sample_rate < 32_000 { 0x04 } else { 0x03 }, 0xC0, Kind::Mp3),
-            AudioCodec::Opus if *channels <= 2 => (0x06, 0xBD, Kind::Opus { channels: *channels as u8 }),
+            AudioCodec::Mp3 => (if *sample_rate < 32_000 { 0x04 } else { 0x03 }, 0xC0, Kind::Plain),
+            AudioCodec::Opus if *channels <= 2 => {
+                // Registration "Opus", and the channel count of mapping family 0.
+                descriptors = vec![0x05, 4, b'O', b'p', b'u', b's', 0x7F, 2, 0x80, *channels as u8];
+                (0x06, 0xBD, Kind::Opus)
+            }
+            // As DVB carries them: private data with an AC-3 or enhanced AC-3
+            // descriptor that sets no flags.
+            AudioCodec::Ac3 => {
+                descriptors = vec![0x6A, 1, 0];
+                (0x06, 0xBD, Kind::Plain)
+            }
+            AudioCodec::Eac3 => {
+                descriptors = vec![0x7A, 1, 0];
+                (0x06, 0xBD, Kind::Plain)
+            }
+            // Registered by its frame length, once the first frame tells it.
+            AudioCodec::Dts => (0x06, 0xBD, Kind::Dts),
             AudioCodec::Opus => return Err(Error::Unsupported("Opus with more than two channels in MPEG-TS".into())),
             other => return Err(Error::Unsupported(format!("{other:?} in MPEG-TS output"))),
         },
         Media::Subtitle { .. } => return Err(Error::Unsupported("subtitles in MPEG-TS output".into())),
     };
-    Ok(Stream { pid, stream_type, stream_id, kind, timescale: track.timescale, delay: track.delay as i64, counter: 0 })
+    Ok(Stream::new(pid, stream_type, stream_id, descriptors, kind, track))
 }
 
 /// The parameter sets of an `avcC` or `hvcC`, and the NAL length size.
@@ -275,8 +328,16 @@ fn payload(kind: &Kind, key: bool, sample: &[u8]) -> Vec<u8> {
             out.extend_from_slice(sample);
             out
         }
-        Kind::Mp3 => sample.to_vec(),
-        Kind::Opus { .. } => {
+        Kind::Mpeg { headers } => {
+            let mut out = Vec::with_capacity(headers.len() + sample.len());
+            if key && !sample.starts_with(&[0, 0, 1, 0xB3]) {
+                out.extend_from_slice(headers);
+            }
+            out.extend_from_slice(sample);
+            out
+        }
+        Kind::Plain | Kind::Dts => sample.to_vec(),
+        Kind::Opus => {
             // The control header, then the size as runs of 255.
             let mut out = vec![0x7F, 0xE0];
             out.extend(std::iter::repeat_n(0xFF, sample.len() / 255));

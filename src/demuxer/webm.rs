@@ -37,6 +37,7 @@ const AUDIO: u32 = 0xE1;
 const SAMPLING_FREQUENCY: u32 = 0xB5;
 const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5;
 const CHANNELS: u32 = 0x9F;
+const BIT_DEPTH: u32 = 0x6264;
 
 /// Larger elements than this aren't held in memory: they're skipped.
 const MAX_ELEMENT: u64 = 64 << 20;
@@ -69,11 +70,16 @@ struct MkvTrack {
     flow: Option<i64>,
     /// Vorbis: its headers and the last block size, which its frames' lengths need.
     vorbis: Option<(Box<crate::vorbis::Setup>, Option<usize>)>,
+    /// PCM: bytes a sample of every channel takes.
+    pcm_bytes: usize,
 }
 
 impl MkvTrack {
     /// How long an audio frame plays, in 100 ns units, when its codec says.
     fn length(&mut self, codec: AudioCodec, frame: &[u8]) -> Option<i64> {
+        if self.pcm_bytes > 0 && self.sample_rate > 0 {
+            return Some((frame.len() / self.pcm_bytes) as i64 * 10_000_000 / self.sample_rate as i64);
+        }
         let Some((setup, last)) = &mut self.vorbis else { return audio_length(codec, frame, self.sample_rate) };
         let block = setup.block_of(frame)?;
         let samples = last.map_or(0, |last| last / 4 + block / 4);
@@ -258,7 +264,7 @@ impl Mkv {
             let (mut number, mut codec, mut config, mut language) = (0u32, "", Vec::new(), None);
             let (mut width, mut height, mut rate, mut channels, mut default_duration) = (0u32, 0u32, 0f64, 1u16, 0u64);
             let mut output_rate = 0f64;
-            let mut codec_delay = 0u64;
+            let (mut codec_delay, mut bits) = (0u64, 0u32);
             children(entry, |id, b| match id {
                 TRACK_NUMBER => number = uint(b) as u32,
                 CODEC_ID => codec = std::str::from_utf8(b).unwrap_or("").trim_end_matches('\0'),
@@ -275,6 +281,7 @@ impl Mkv {
                     SAMPLING_FREQUENCY => rate = float(b),
                     OUTPUT_SAMPLING_FREQUENCY => output_rate = float(b),
                     CHANNELS => channels = uint(b) as u16,
+                    BIT_DEPTH => bits = uint(b) as u32,
                     _ => {}
                 }),
                 _ => {}
@@ -298,6 +305,12 @@ impl Mkv {
                 "A_AC3" | "A_AC3/BSID9" | "A_AC3/BSID10" => Some(AudioCodec::Ac3),
                 "A_EAC3" => Some(AudioCodec::Eac3),
                 "A_DTS" | "A_DTS/EXPRESS" | "A_DTS/LOSSLESS" => Some(AudioCodec::Dts),
+                // Little endian samples of the track's bit depth.
+                "A_PCM/INT/LIT" | "A_PCM/FLOAT/IEEE" => {
+                    let float = codec == "A_PCM/FLOAT/IEEE";
+                    config = super::pcm_config(bits, float);
+                    super::pcm_format(&config).map(|_| AudioCodec::Pcm)
+                }
                 _ => None,
             };
             let subtitle = match codec {
@@ -341,7 +354,22 @@ impl Mkv {
                 _ => config,
             };
             let vorbis = (audio == Some(AudioCodec::Vorbis)).then(|| crate::vorbis::Setup::parse(&config)).flatten().map(|s| (Box::new(s), None));
-            self.tracks.insert(number, MkvTrack { default_duration, size_later, sample_rate, audio, decoder_delay, shift, flow: None, vorbis });
+            let pcm_bytes = match audio {
+                Some(AudioCodec::Pcm) => bits.div_ceil(8) as usize * channels as usize,
+                _ => 0,
+            };
+            let track = MkvTrack {
+                default_duration,
+                size_later,
+                sample_rate,
+                audio,
+                decoder_delay,
+                shift,
+                flow: None,
+                vorbis,
+                pcm_bytes,
+            };
+            self.tracks.insert(number, track);
             let language = language.filter(|l| l != "und");
             // The codec delay of MP3 counts Layer III's 529 decoder samples,
             // which the decoder leaves out itself.
@@ -411,6 +439,11 @@ impl Mkv {
                 track.flow = last_length.map(|l| at + l);
             }
         }
+        // A PCM block lasts as long as its samples.
+        let length = match last_length {
+            Some(l) if track.pcm_bytes > 0 && frames.len() == 1 => l,
+            _ => length,
+        };
         // Padding at the end of the block (nanoseconds) marks where the
         // sound ends: the last frame's whole length less it. Writers may
         // already shorten the block's duration by it.
@@ -467,7 +500,7 @@ fn audio_length(codec: AudioCodec, frame: &[u8], rate: u32) -> Option<i64> {
 
 /// How long an Opus packet plays, in 100 ns units, from its TOC byte
 /// (RFC 6716, section 3.1).
-pub(super) fn opus_length(packet: &[u8]) -> Option<i64> {
+pub(crate) fn opus_length(packet: &[u8]) -> Option<i64> {
     let toc = *packet.first()?;
     let config = toc >> 3;
     // Frame lengths in tenths of a millisecond.
@@ -587,6 +620,7 @@ mod tests {
             shift: 0,
             flow: None,
             vorbis: None,
+            pcm_bytes: 0,
         };
         mkv.tracks.insert(1, track);
         let kind = TrackKind::Audio { codec: AudioCodec::Opus, sample_rate: 48_000, channels: 1 };

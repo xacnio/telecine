@@ -14,7 +14,8 @@ mod ps;
 mod webm;
 
 pub(crate) use elementary::mpeg_length;
-pub(crate) use lossless::pcm_format;
+pub(crate) use lossless::{pcm_config, pcm_format};
+pub(crate) use webm::opus_length;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
@@ -266,6 +267,9 @@ impl<R: Read> Demuxer<R> {
         while !demuxer.known() && !demuxer.ended && demuxer.input.position < LOOK_AHEAD {
             demuxer.step()?;
         }
+        for packet in &demuxer.queue {
+            learn(&mut demuxer.tracks, packet);
+        }
         Ok(demuxer)
     }
 
@@ -310,31 +314,12 @@ impl<R: Read> Demuxer<R> {
                         self.skip = None;
                     }
                 }
-                self.learn(&packet);
+                learn(&mut self.tracks, &packet);
                 return Ok(Some(packet));
             }
             if self.ended || !self.step()? {
                 return Ok(None);
             }
-        }
-    }
-
-    /// Fills in the configuration of MPEG audio and video the container
-    /// didn't give, from the track's first packet.
-    fn learn(&mut self, packet: &Packet) {
-        let Some(track) = self.tracks.iter_mut().find(|t| t.id == packet.track && t.config.is_empty()) else { return };
-        match track.kind {
-            TrackKind::Audio { codec: AudioCodec::Mp3, .. } => {
-                if let Some(h) = packet.data.get(..4).filter(|h| h[0] == 0xff && h[1] & 0xe0 == 0xe0 && h[1] & 6 != 0) {
-                    track.config = h.to_vec();
-                }
-            }
-            TrackKind::Video { codec: VideoCodec::Mpeg2, .. } => {
-                if let Some(headers) = crate::mpeg2::sequence_headers(&packet.data) {
-                    track.config = headers;
-                }
-            }
-            _ => {}
         }
     }
 
@@ -748,6 +733,25 @@ fn sps_size(codec: VideoCodec, nal: &[u8]) -> Option<(u32, u32)> {
             Some((sps.width.saturating_sub(l + r), sps.height.saturating_sub(t + b)))
         }
         _ => None,
+    }
+}
+
+/// Fills in the configuration of MPEG audio and video the container
+/// didn't give, from the track's first packet.
+fn learn(tracks: &mut [Track], packet: &Packet) {
+    let Some(track) = tracks.iter_mut().find(|t| t.id == packet.track && t.config.is_empty()) else { return };
+    match track.kind {
+        TrackKind::Audio { codec: AudioCodec::Mp3, .. } => {
+            if let Some(h) = packet.data.get(..4).filter(|h| h[0] == 0xff && h[1] & 0xe0 == 0xe0 && h[1] & 6 != 0) {
+                track.config = h.to_vec();
+            }
+        }
+        TrackKind::Video { codec: VideoCodec::Mpeg2, .. } => {
+            if let Some(headers) = crate::mpeg2::sequence_headers(&packet.data) {
+                track.config = headers;
+            }
+        }
+        _ => {}
     }
 }
 

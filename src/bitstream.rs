@@ -87,8 +87,8 @@ pub(crate) fn to_sample(codec: VideoCodec, data: &[u8], sets: &mut ParameterSets
     if codec == VideoCodec::Av1 {
         return av1_sample(data, sets, out);
     }
-    // A VP8 or VP9 frame is its own sample; `vpcC` needs nothing from it.
-    if matches!(codec, VideoCodec::Vp9 | VideoCodec::Vp8) {
+    // VP8, VP9 and MPEG-2 frames are their own samples.
+    if matches!(codec, VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2) {
         return out.extend_from_slice(data);
     }
     for nal in nal_units(data) {
@@ -640,6 +640,32 @@ pub(crate) fn vpcc(width: u32, height: u32, fps: u32) -> Vec<u8> {
     // Bit depth 8, 4:2:0 with chroma between the luma rows, limited range;
     // BT.709 primaries, transfer and matrix; no initialization data.
     vec![1, 0, 0, 0, 0, level, 8 << 4, 1, 1, 1, 0, 0]
+}
+
+/// The profile and bit depth a VP8 or VP9 keyframe's header gives.
+pub(crate) fn vp_format(codec: VideoCodec, frame: &[u8]) -> Option<(u8, u8)> {
+    let first = *frame.first()?;
+    if codec == VideoCodec::Vp8 {
+        // The frame tag: a keyframe bit of 0, then the version.
+        return (first & 1 == 0).then_some((first >> 1 & 7, 8));
+    }
+    let bit = |at: usize| frame.get(at / 8).map(|b| b >> (7 - at % 8) & 1);
+    if first >> 6 != 2 {
+        return None;
+    }
+    let profile = (first >> 5 & 1) | (first >> 4 & 1) << 1;
+    let at = 4 + (profile == 3) as usize;
+    // Shown as is, or not a keyframe: no colour settings follow.
+    if bit(at)? == 1 || bit(at + 1)? == 1 {
+        return None;
+    }
+    // Past the show and error resilient flags and the sync code.
+    let depth = match profile {
+        0 | 1 => 8,
+        _ if bit(at + 4 + 24)? == 1 => 12,
+        _ => 10,
+    };
+    Some((profile, depth))
 }
 
 /// `av1C` box payload.

@@ -895,6 +895,7 @@ fn video_thread(
                 width,
                 height,
                 fps: cfg.fps,
+                video_config: Vec::new(),
                 audio: audio_tracks,
                 trim: 0,
             };

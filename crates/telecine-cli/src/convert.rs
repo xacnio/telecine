@@ -373,18 +373,13 @@ fn picture(args: &Args) -> Result<()> {
 fn copy(args: Args, stream: bool) -> Result<()> {
     let (mut demuxer, _) = crate::open_input(&args.input, args.hls_height)?;
     let tracks = demuxer.tracks().to_vec();
-    let video = tracks
-        .iter()
-        .find(|t| matches!(t.kind, TrackKind::Video { codec: VideoCodec::H264 | VideoCodec::Hevc, .. }))
-        .ok_or("copying needs H.264 or HEVC video")?
-        .clone();
+    let video = tracks.iter().find(|t| matches!(t.kind, TrackKind::Video { .. }));
+    let video = video.ok_or("copying needs a video track")?.clone();
     let mut audio = Vec::new();
     for track in tracks.iter().filter(|t| matches!(t.kind, TrackKind::Audio { .. })) {
         match track.kind {
-            TrackKind::Audio { codec: AudioCodec::Aac, sample_rate, .. } if sample_rate > 0 && !track.config.is_empty() => {
-                audio.push(track.clone())
-            }
-            _ => eprintln!("leaving out track {} ({}): only AAC audio is copied", track.id, describe(track)),
+            TrackKind::Audio { sample_rate, .. } if sample_rate > 0 => audio.push(track.clone()),
+            _ => eprintln!("leaving out track {} ({}): its format isn't known", track.id, describe(track)),
         }
     }
     let fps = if crate::is_url(&args.input) { None } else { demuxer_fps(&args.input) }.unwrap_or(60);

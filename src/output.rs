@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::clock::{rescale, HNS_PER_SEC};
 use crate::codec::{AudioCodec, VideoCodec};
 use crate::error::{Error, Result};
-use crate::mux::{mfra, VIDEO_TRACK};
+use crate::mux::{mfra, AudioTrack, VIDEO_TRACK};
 use crate::mkv::MkvSink;
 use crate::ts::TsSink;
 use crate::remux;
@@ -53,10 +53,12 @@ pub enum Container {
     MovFragmented,
     /// Matroska: playable up to the last half second after a crash.
     Mkv,
-    /// WebM: Matroska for the web, with AV1, VP8 or VP9 video and Opus sound.
+    /// WebM: Matroska for the web, with AV1, VP8 or VP9 video and Opus or
+    /// Vorbis sound.
     WebM,
-    /// MPEG transport stream, as broadcast and HLS use: H.264 or HEVC with
-    /// AAC, MP3 or Opus. Playable up to the last packet after a crash.
+    /// MPEG transport stream, as broadcast and HLS use: H.264, HEVC or MPEG-2
+    /// video with AAC, MP3, MP2, Opus, AC-3, E-AC-3 or DTS. Playable up to the
+    /// last packet after a crash.
     Ts,
 }
 
@@ -68,22 +70,39 @@ impl Container {
 
     /// Fails before anything is encoded when this container can't carry the codecs.
     pub(crate) fn check(self, video: VideoCodec, audio: Option<AudioCodec>) -> Result<()> {
+        use AudioCodec::*;
         match self {
             Self::WebM if !matches!(video, VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8) => {
                 Err(Error::Unsupported("WebM carries AV1, VP8 or VP9 video only".into()))
             }
-            Self::WebM if audio.is_some_and(|a| a != AudioCodec::Opus) => {
-                Err(Error::Unsupported("WebM carries Opus sound only".into()))
+            Self::WebM if audio.is_some_and(|a| !matches!(a, Opus | Vorbis)) => {
+                Err(Error::Unsupported("WebM carries Opus or Vorbis sound only".into()))
             }
-            Self::Ts if !matches!(video, VideoCodec::H264 | VideoCodec::Hevc) => {
-                Err(Error::Unsupported("MPEG-TS output carries H.264 and HEVC video".into()))
+            Self::Ts if !matches!(video, VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Mpeg2) => {
+                Err(Error::Unsupported("MPEG-TS output carries H.264, HEVC and MPEG-2 video".into()))
             }
-            Self::Ts
-                if audio.is_some_and(|a| {
-                    !matches!(a, AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 | AudioCodec::Mp3 | AudioCodec::Opus)
-                }) =>
-            {
-                Err(Error::Unsupported("MPEG-TS output carries AAC, MP3 or Opus sound".into()))
+            Self::Ts if audio.is_some_and(|a| !matches!(a, Aac | HeAac | HeAacV2 | Mp3 | Opus | Ac3 | Eac3 | Dts)) => {
+                Err(Error::Unsupported("MPEG-TS output carries AAC, MP3, MP2, Opus, AC-3, E-AC-3 or DTS sound".into()))
+            }
+            Self::Mp4 | Self::Mp4Fragmented | Self::Mov | Self::MovFragmented if audio == Some(Vorbis) => {
+                Err(Error::Unsupported("MP4 and MOV output don't carry Vorbis".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Fails when this container can't carry a copied audio track as it is.
+    pub(crate) fn carries(self, audio: &AudioTrack) -> Result<()> {
+        let mp4 = matches!(self, Self::Mp4 | Self::Mp4Fragmented | Self::Mov | Self::MovFragmented);
+        // Their sample entries need the configuration box an MP4 source has.
+        let from_mp4 =
+            |name: &str| Err(Error::Unsupported(format!("MP4 and MOV output take {name} only from MP4 or MOV")));
+        match audio.codec {
+            AudioCodec::Ac3 if mp4 && audio.config.is_empty() => from_mp4("AC-3"),
+            AudioCodec::Eac3 if mp4 && audio.config.is_empty() => from_mp4("E-AC-3"),
+            AudioCodec::Dts if mp4 && audio.config.len() < 14 => from_mp4("DTS"),
+            AudioCodec::Opus if self == Self::Ts && audio.channels > 2 => {
+                Err(Error::Unsupported("MPEG-TS output carries Opus in up to two channels".into()))
             }
             _ => Ok(()),
         }

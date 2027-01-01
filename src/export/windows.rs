@@ -115,7 +115,8 @@ impl Export {
         let writer = {
             let (outputs, stats) = (outputs.clone(), stats.clone());
             let audio = audio.described();
-            let cfg = MuxConfig { codec: self.codec, kbps: self.rate.nominal_kbps(), width, height, fps, audio, trim: 0 };
+            let kbps = self.rate.nominal_kbps();
+            let cfg = MuxConfig { codec: self.codec, kbps, width, height, fps, video_config: Vec::new(), audio, trim: 0 };
             std::thread::Builder::new()
                 .name("telecine export writer".into())
                 .spawn(move || mux::run(cfg, mux_rx, &outputs, &stats))

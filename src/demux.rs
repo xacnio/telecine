@@ -355,6 +355,20 @@ pub(crate) fn find<'a>(body: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
     children(body).find(|(kind, ..)| kind == name).map(|(_, _, b)| b)
 }
 
+/// An MPEG audio frame header of free bitrate, for the layer, rate and
+/// channels of a track.
+fn mpeg_audio_header(layer: u8, sample_rate: u32, channels: u16) -> Vec<u8> {
+    // Versions 3 (MPEG-1), 2 (MPEG-2) and 0 (MPEG-2.5) and their rates.
+    const RATES: [(u8, [u32; 3]); 3] =
+        [(3, [44_100, 48_000, 32_000]), (2, [22_050, 24_000, 16_000]), (0, [11_025, 12_000, 8_000])];
+    let (version, rate) = RATES
+        .iter()
+        .find_map(|(v, rates)| rates.iter().position(|&r| r == sample_rate).map(|i| (*v, i as u8)))
+        .unwrap_or((3, 0));
+    let mode = if channels == 1 { 0xc0 } else { 0 };
+    vec![0xff, 0xe0 | version << 3 | (4 - layer) << 1 | 1, rate << 2, mode]
+}
+
 /// The tracks of an init segment (`ftyp` + `moov`) this crate wrote.
 pub(crate) fn tracks(init: &[u8]) -> Option<Vec<TrackInfo>> {
     let moov = find(init, b"moov")?;
@@ -372,7 +386,10 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
     // stsd: header, version and flags, entry count, then the entry.
     let entry = children(stbl.get(16..)?).next()?.2;
     let fourcc: [u8; 4] = entry.get(4..8)?.try_into().ok()?;
-    let sound = [b"mp4a", b".mp3", b"Opus", b"fLaC", b"alac", b"ac-3", b"ec-3", b"dtsc", b"dtsh", b"dtsl", b"dtse"];
+    let sound = [
+        b"mp4a", b".mp3", b"Opus", b"fLaC", b"alac", b"ac-3", b"ec-3", b"dtsc", b"dtsh", b"dtsl", b"dtse", b"ipcm",
+        b"fpcm",
+    ];
     let (media, config) = if sound.contains(&&fourcc) {
         let mut channels = u16::from_be_bytes(entry.get(24..26)?.try_into().ok()?);
         let mut sample_rate = u32_at(entry, 32)? >> 16;
@@ -393,6 +410,14 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
             // The STREAMINFO block after its 4 byte header.
             b"fLaC" => (AudioCodec::Flac, find(boxes, b"dfLa")?.get(16..50)?.to_vec()),
             b".mp3" => (AudioCodec::Mp3, Vec::new()),
+            // Little endian samples of the size `pcmC` gives.
+            b"ipcm" | b"fpcm" => {
+                let pcmc = find(boxes, b"pcmC")?;
+                if pcmc.get(12)? & 1 == 0 {
+                    return None;
+                }
+                (AudioCodec::Pcm, crate::demuxer::pcm_config(*pcmc.get(13)? as u32, &fourcc == b"fpcm"))
+            }
             b"alac" => {
                 // The cookie after the box's header and flags; QuickTime
                 // puts the box inside a `wave`.
@@ -412,15 +437,21 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
                 (if eac3 { AudioCodec::Eac3 } else { AudioCodec::Ac3 }, body.to_vec())
             }
             // The stream's rate and channels come with its first frame.
-            b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => (AudioCodec::Dts, find(boxes, b"ddts")?.get(8..)?.to_vec()),
+            b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => {
+                (AudioCodec::Dts, find(boxes, b"ddts").and_then(|b| b.get(8..)).unwrap_or_default().to_vec())
+            }
             _ => match audio_config(esds?.get(12..)?)? {
                 (0x6b | 0x69, _) => (AudioCodec::Mp3, Vec::new()),
-                // MPEG-4 audio object types 32 to 34: MPEG-1/2 layers 1 to 3.
+                // MPEG-4 audio object types 32 to 34: MPEG-1/2 layers 1 to 3,
+                // kept as a frame header that tells the layer.
                 (0x40, config) if config.first().is_some_and(|&b| b >> 3 == 31)
                     && config.get(1).is_some_and(|&b| ((config[0] & 7) << 3 | b >> 5) <= 2) =>
                 {
-                    (AudioCodec::Mp3, Vec::new())
+                    let layer = ((config[0] & 7) << 3 | config[1] >> 5) + 1;
+                    (AudioCodec::Mp3, mpeg_audio_header(layer, sample_rate, channels))
                 }
+                // Vorbis headers, as this crate's writer passes them to Matroska.
+                (0xdd, config) => (AudioCodec::Vorbis, config),
                 // DTS and its DTS-HD forms by object type, with no `ddts` box.
                 (0xa9..=0xac, _) => (AudioCodec::Dts, Vec::new()),
                 (_, config) => (AudioCodec::Aac, config),
@@ -490,7 +521,7 @@ pub(crate) fn opus_head(dops: &[u8]) -> Option<Vec<u8>> {
 
 /// The object type and `DecoderSpecificInfo` (empty when there is none)
 /// inside an `esds` body's descriptors.
-fn audio_config(mut data: &[u8]) -> Option<(u8, Vec<u8>)> {
+pub(crate) fn audio_config(mut data: &[u8]) -> Option<(u8, Vec<u8>)> {
     let mut object = 0;
     // Tags: 3 ES, 4 DecoderConfig, 5 DecoderSpecificInfo.
     loop {

@@ -30,6 +30,11 @@ pub(crate) struct Packet {
 pub(crate) enum MuxMsg {
     Video(Packet),
     Audio(usize, Packet),
+    /// A packet and its samples per channel, where packets differ in length.
+    AudioSized(usize, Packet, u32),
+    /// More samples the file hides at the start of an audio track; only
+    /// before the first video packet.
+    AudioDelay(usize, u32),
     VideoEnd,
     AudioEnd(usize),
 }
@@ -41,6 +46,9 @@ pub(crate) struct MuxConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The source's decoder configuration, for copied video whose
+    /// keyframes don't carry it.
+    pub video_config: Vec<u8>,
     pub audio: Vec<AudioTrack>,
     /// 100 ns of the start an edit list hides: playback starts this far after
     /// the first keyframe.
@@ -51,7 +59,7 @@ pub(crate) struct MuxConfig {
 pub(crate) struct AudioTrack {
     pub name: String,
     pub codec: AudioCodec,
-    /// Samples per packet.
+    /// Samples per packet, or the usual count where they differ.
     pub frame: u32,
     pub sample_rate: u32,
     pub channels: u32,
@@ -84,62 +92,72 @@ struct VideoSample {
 /// Packets of one audio track waiting for their fragment.
 struct AudioQueue {
     rate: u32,
-    /// Samples per packet.
-    frame: u32,
-    packets: VecDeque<Packet>,
+    /// Packets and their samples per channel.
+    packets: VecDeque<(Packet, u32)>,
+    /// Samples queued.
+    queued: u64,
     /// Start of the first packet, 100 ns.
     base: Option<i64>,
-    /// Packets already written.
+    /// Samples already written.
     written: u64,
     done: bool,
 }
 
 impl AudioQueue {
-    fn frame_time(&self, base: i64, index: u64) -> i64 {
-        base + (index as i64 * self.frame as i64 * 10_000_000 / self.rate as i64)
+    fn sample_time(&self, base: i64, samples: u64) -> i64 {
+        base + (samples as i128 * HNS_PER_SEC as i128 / self.rate as i128) as i64
     }
 
     /// Where the queued audio ends, 100 ns.
     fn end(&self) -> i64 {
         match self.base {
-            Some(base) => self.frame_time(base, self.written + self.packets.len() as u64),
+            Some(base) => self.sample_time(base, self.written + self.queued),
             None => i64::MIN,
         }
+    }
+
+    fn push(&mut self, packet: Packet, samples: u32) {
+        self.base.get_or_insert(packet.pts);
+        self.queued += samples as u64;
+        self.packets.push_back((packet, samples));
     }
 
     /// Packets that start before `end`, all of them without one.
     fn take(&mut self, track: u32, end: Option<i64>) -> Option<AudioPart> {
         let base = self.base?;
         let mut packets = Vec::new();
-        while !self.packets.is_empty() {
+        let mut taken = 0u64;
+        while let Some(&(_, samples)) = self.packets.front() {
             if let Some(end) = end
-                && self.frame_time(base, self.written + packets.len() as u64) >= end
+                && self.sample_time(base, self.written + taken) >= end
             {
                 break;
             }
             packets.push(self.packets.pop_front().unwrap());
+            taken += samples as u64;
         }
         if packets.is_empty() {
             return None;
         }
-        let time = rescale(base, self.rate).max(0) as u64 + self.written * self.frame as u64;
-        self.written += packets.len() as u64;
-        Some(AudioPart { track, rate: self.rate, frame: self.frame, time, packets })
+        let time = rescale(base, self.rate).max(0) as u64 + self.written;
+        self.written += taken;
+        self.queued -= taken;
+        Some(AudioPart { track, rate: self.rate, time, packets })
     }
 }
 
 struct AudioPart {
     track: u32,
     rate: u32,
-    frame: u32,
     /// Decode time of the first packet, in the track's timescale.
     time: u64,
-    packets: Vec<Packet>,
+    packets: Vec<(Packet, u32)>,
 }
 
-pub(crate) fn run(cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outputs>, stats: &MuxStats) -> Result<()> {
+pub(crate) fn run(mut cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outputs>, stats: &MuxStats) -> Result<()> {
     let mut writer = Writer { sequence: 0, video_scale: cfg.fps * 1000, outputs, stats };
-    let mut sets = ParameterSets { av1_size: Some((cfg.width, cfg.height)), ..Default::default() };
+    let size = (cfg.width > 0 && cfg.height > 0).then_some((cfg.width, cfg.height));
+    let mut sets = ParameterSets { av1_size: size, ..Default::default() };
     let mut started = false;
     let mut gop: Vec<VideoSample> = Vec::new();
     let mut next: Vec<VideoSample> = Vec::new();
@@ -147,13 +165,9 @@ pub(crate) fn run(cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outputs>
     let mut audio: Vec<AudioQueue> = cfg
         .audio
         .iter()
-        .map(|t| AudioQueue {
-            rate: t.sample_rate,
-            frame: t.frame,
-            packets: VecDeque::new(),
-            base: None,
-            written: 0,
-            done: false,
+        .map(|t| {
+            let rate = t.sample_rate;
+            AudioQueue { rate, packets: VecDeque::new(), queued: 0, base: None, written: 0, done: false }
         })
         .collect();
     let mut video_done = false;
@@ -178,7 +192,7 @@ pub(crate) fn run(cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outputs>
                         continue;
                     }
                     bitstream::to_sample(cfg.codec, &packet.data, &mut sets, &mut scratch);
-                    writer.init(&cfg, &sets, delay.unwrap_or(0))?;
+                    writer.init(&cfg, &sets, &packet.data, delay.unwrap_or(0))?;
                     started = true;
                 } else {
                     bitstream::to_sample(cfg.codec, &packet.data, &mut sets, &mut scratch);
@@ -199,8 +213,12 @@ pub(crate) fn run(cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outputs>
                 }
                 if boundary.is_some() { next.push(sample) } else { gop.push(sample) }
             }
-            MuxMsg::Audio(track, packet) => {
-                // On the video's shifted timeline, like the file.
+            MuxMsg::Audio(..) | MuxMsg::AudioSized(..) => {
+                let (track, packet, samples) = match msg {
+                    MuxMsg::AudioSized(track, packet, samples) => (track, packet, samples),
+                    MuxMsg::Audio(track, packet) => (track, packet, cfg.audio.get(track).map_or(0, |t| t.frame)),
+                    _ => unreachable!(),
+                };
                 // On the video's shifted timeline, like the file, and early by the
                 // encoder delay, as FLV can't say to skip it.
                 if let (Some(delay), Some(info)) = (delay, cfg.audio.get(track)) {
@@ -208,10 +226,12 @@ pub(crate) fn run(cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outputs>
                     writer.outputs.lock().unwrap().stream_audio(track, packet.pts + delay - priming, &packet.data);
                 }
                 if let Some(queue) = audio.get_mut(track) {
-                    if queue.base.is_none() {
-                        queue.base = Some(packet.pts);
-                    }
-                    queue.packets.push_back(packet);
+                    queue.push(packet, samples);
+                }
+            }
+            MuxMsg::AudioDelay(track, samples) => {
+                if let Some(track) = cfg.audio.get_mut(track).filter(|_| !started) {
+                    track.delay += samples;
                 }
             }
             MuxMsg::VideoEnd => video_done = true,
@@ -263,15 +283,27 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     /// `delay`: 100 ns the video timeline starts late by.
-    fn init(&mut self, cfg: &MuxConfig, sets: &ParameterSets, delay: i64) -> Result<()> {
+    /// `key`: the first keyframe as it came. `delay`: 100 ns the video
+    /// timeline starts late by.
+    fn init(&mut self, cfg: &MuxConfig, sets: &ParameterSets, key: &[u8], delay: i64) -> Result<()> {
+        let given = (!cfg.video_config.is_empty()).then(|| cfg.video_config.clone());
         let config = match cfg.codec {
             VideoCodec::H264 => bitstream::avcc(sets),
             VideoCodec::Hevc => bitstream::hvcc(sets),
-            VideoCodec::Av1 => bitstream::av1c(sets),
-            VideoCodec::Vp9 | VideoCodec::Vp8 => Some(bitstream::vpcc(cfg.width, cfg.height, cfg.fps)),
-            VideoCodec::Mpeg2 => return Err(Error::Unsupported("MPEG-2 isn't written here".into())),
+            VideoCodec::Av1 => bitstream::av1c(sets).or(given),
+            // A copied `vpcC` as it was, else one from the keyframe.
+            VideoCodec::Vp9 | VideoCodec::Vp8 => given.filter(|c| c.len() >= 12 && c[0] == 1).or_else(|| {
+                let mut config = bitstream::vpcc(cfg.width, cfg.height, cfg.fps);
+                if let Some((profile, depth)) = bitstream::vp_format(cfg.codec, key) {
+                    config[4] = profile;
+                    config[6] = depth << 4 | (config[6] & 0x0f);
+                }
+                Some(config)
+            }),
+            // The sequence header and its extensions.
+            VideoCodec::Mpeg2 => crate::mpeg2::sequence_headers(key).or(given),
         }
-        .ok_or(Error::Unsupported("the encoder's first keyframe had no parameter sets".into()))?;
+        .ok_or(Error::Unsupported("the first keyframe had no parameter sets".into()))?;
 
         let mut b = Boxes::default();
         let ftyp = b.open(b"ftyp");
@@ -336,15 +368,20 @@ impl Writer<'_> {
         b.zeros(32);
         b.u16(0x0018);
         b.u16(0xffff);
-        let decoder = b.open(match cfg.codec {
-            VideoCodec::H264 => b"avcC",
-            VideoCodec::Hevc => b"hvcC",
-            VideoCodec::Av1 => b"av1C",
-            VideoCodec::Vp9 | VideoCodec::Vp8 => b"vpcC",
-            VideoCodec::Mpeg2 => b"esds",
-        });
-        b.raw(&config);
-        b.close(decoder);
+        if cfg.codec == VideoCodec::Mpeg2 {
+            // MPEG-1 or MPEG-2 Main video, as a visual stream.
+            let object = if crate::mpeg2::is_mpeg1(&config) { 0x6a } else { 0x61 };
+            esds(&mut b, object, 0x11, 0, Some(&config));
+        } else {
+            let decoder = b.open(match cfg.codec {
+                VideoCodec::H264 => b"avcC",
+                VideoCodec::Hevc => b"hvcC",
+                VideoCodec::Av1 => b"av1C",
+                _ => b"vpcC",
+            });
+            b.raw(&config);
+            b.close(decoder);
+        }
         // BT.709, limited range.
         let colr = b.open(b"colr");
         b.raw(b"nclx");
@@ -384,22 +421,20 @@ impl Writer<'_> {
             let pcm = crate::demuxer::pcm_format(&audio.config);
             let entry = b.open(match audio.codec {
                 AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 | AudioCodec::Mp3 => b"mp4a",
+                // Only ever on the way to Matroska, as object type 0xDD.
+                AudioCodec::Vorbis => b"mp4a",
                 AudioCodec::Opus => b"Opus",
                 AudioCodec::Flac => b"fLaC",
                 AudioCodec::Pcm if pcm.is_some_and(|(_, float)| float) => b"fpcm",
                 AudioCodec::Pcm => b"ipcm",
                 AudioCodec::Alac => b"alac",
-                AudioCodec::Vorbis => return Err(Error::Unsupported("Vorbis in MP4 output".into())),
-                // The sample entry needs the box a source MP4 gave.
-                AudioCodec::Ac3 | AudioCodec::Eac3 if audio.config.is_empty() => {
-                    return Err(Error::Unsupported("AC-3 in MP4 output from anything but MP4".into()));
-                }
+                // Without the box a source MP4 gave, only on the way to
+                // Matroska or MPEG-TS, which don't need it.
                 AudioCodec::Ac3 => b"ac-3",
                 AudioCodec::Eac3 => b"ec-3",
                 // The sample entry by the stream construction the box tells.
                 AudioCodec::Dts => match audio.config.get(13).map(|b| b >> 1 & 0x1f) {
-                    None => return Err(Error::Unsupported("DTS in MP4 output from anything but MP4".into())),
-                    Some(1 | 2 | 4) => b"dtsc",
+                    None | Some(1 | 2 | 4) => b"dtsc",
                     Some(17) => b"dtsl",
                     Some(18) => b"dtse",
                     Some(_) => b"dtsh",
@@ -415,7 +450,15 @@ impl Writer<'_> {
             b.u32(0);
             b.u32(audio.sample_rate << 16);
             match audio.codec {
-                AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 | AudioCodec::Mp3 => esds(&mut b, audio),
+                AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 => {
+                    esds(&mut b, 0x40, 0x15, audio.bitrate, Some(&audio.config));
+                }
+                // MPEG-1 audio; layers 1 and 2 as MPEG-4 audio object types 32
+                // and 33, which say the layer.
+                AudioCodec::Mp3 => match mpeg_audio_config(audio) {
+                    Some(config) => esds(&mut b, 0x40, 0x15, audio.bitrate, Some(&config)),
+                    None => esds(&mut b, 0x6b, 0x15, audio.bitrate, None),
+                },
                 AudioCodec::Opus => dops(&mut b, &audio.config),
                 AudioCodec::Pcm => {
                     // Little endian, and the sample size.
@@ -429,7 +472,8 @@ impl Writer<'_> {
                     b.raw(&audio.config);
                     b.close(alac);
                 }
-                AudioCodec::Vorbis => {}
+                AudioCodec::Vorbis => esds(&mut b, 0xdd, 0x15, audio.bitrate, Some(&audio.config)),
+                AudioCodec::Ac3 | AudioCodec::Eac3 | AudioCodec::Dts if audio.config.is_empty() => {}
                 AudioCodec::Ac3 | AudioCodec::Eac3 => {
                     let specific = b.open(if audio.codec == AudioCodec::Ac3 { b"dac3" } else { b"dec3" });
                     b.raw(&audio.config);
@@ -545,13 +589,13 @@ impl Writer<'_> {
             b.u32(part.packets.len() as u32);
             offsets.push((b.data.len(), data_bytes));
             b.u32(0);
-            for packet in &part.packets {
-                b.u32(part.frame);
+            for (packet, samples) in &part.packets {
+                b.u32(*samples);
                 b.u32(packet.data.len() as u32);
             }
             b.close(trun);
             b.close(traf);
-            data_bytes += part.packets.iter().map(|p| p.data.len()).sum::<usize>();
+            data_bytes += part.packets.iter().map(|(p, _)| p.data.len()).sum::<usize>();
         }
         b.close(moof);
 
@@ -571,7 +615,7 @@ impl Writer<'_> {
         let mut audio_samples = 0;
         let mut start = video.first().map_or(i64::MAX, |s| s.dts);
         for part in audio {
-            for packet in &part.packets {
+            for (packet, _) in &part.packets {
                 data.extend_from_slice(&packet.data);
             }
             audio_samples += part.packets.len() as u64;
@@ -778,32 +822,83 @@ fn dops(b: &mut Boxes, head: &[u8]) {
     b.close(dops);
 }
 
-fn esds(b: &mut Boxes, audio: &AudioTrack) {
+/// An `esds` with one decoder configuration: `object` type, `stream`
+/// type byte and the decoder's specific information.
+fn esds(b: &mut Boxes, object: u8, stream: u8, bitrate: u32, info: Option<&[u8]>) {
+    // A size in one byte, else in four of seven bits each.
+    let width = |len: usize| if len < 0x80 { 1 } else { 4 };
+    let size = |b: &mut Boxes, len: usize| {
+        if len >= 0x80 {
+            b.raw(&[0x80 | (len >> 21) as u8 & 0x7f, 0x80 | (len >> 14) as u8 & 0x7f, 0x80 | (len >> 7) as u8 & 0x7f]);
+        }
+        b.u8(len as u8 & 0x7f);
+    };
     let esds = b.full(b"esds", 0, 0);
-    let config_len = audio.config.len() as u8;
-    // MP3 has no decoder config.
-    let has_config = matches!(audio.codec, AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2);
-    let decoder_len = 13 + if has_config { 2 + config_len } else { 0 };
-    let es_len = 3 + 2 + decoder_len + 3;
+    let decoder_len = 13 + info.map_or(0, |i| 1 + width(i.len()) + i.len());
     b.u8(0x03);
-    b.u8(es_len);
+    size(b, 3 + 1 + width(decoder_len) + decoder_len + 3);
     b.u16(0);
     b.u8(0);
     b.u8(0x04);
-    b.u8(decoder_len);
-    // MPEG-4 audio or MPEG-1 audio (MP3); audio stream.
-    b.u8(if has_config { 0x40 } else { 0x6b });
-    b.u8(0x15);
+    size(b, decoder_len);
+    b.u8(object);
+    b.u8(stream);
     b.raw(&[0, 0, 0]);
-    b.u32(audio.bitrate);
-    b.u32(audio.bitrate);
-    if has_config {
+    b.u32(bitrate);
+    b.u32(bitrate);
+    if let Some(info) = info {
         b.u8(0x05);
-        b.u8(config_len);
-        b.raw(&audio.config);
+        size(b, info.len());
+        b.raw(info);
     }
     b.u8(0x06);
     b.u8(1);
     b.u8(2);
     b.close(esds);
+}
+
+/// The AudioSpecificConfig of MPEG-1/2 layer 1 or 2 audio, whose `config`
+/// is a frame header; `None` for layer 3.
+fn mpeg_audio_config(audio: &AudioTrack) -> Option<Vec<u8>> {
+    let layer = 4 - (audio.config.get(1)? >> 1 & 3);
+    if !(1..=2).contains(&layer) {
+        return None;
+    }
+    const RATES: [u32; 12] =
+        [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000];
+    let index = RATES.iter().position(|&r| r == audio.sample_rate)? as u32;
+    // Object type 31 then 32 or 33 past it, the rate, the channels, and no extension.
+    let bits = 31 << 15 | (layer as u32 - 1) << 9 | index << 5 | audio.channels.min(2) << 1;
+    Some(vec![(bits >> 12) as u8, (bits >> 4) as u8, (bits << 4) as u8])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mp2_is_told_by_its_object_type() {
+        let header = vec![0xff, 0xfd, 0xa4, 0xc0];
+        let track = AudioTrack {
+            name: String::new(),
+            codec: AudioCodec::Mp3,
+            frame: 1152,
+            sample_rate: 48_000,
+            channels: 1,
+            bitrate: 0,
+            config: header,
+            delay: 0,
+        };
+        let config = mpeg_audio_config(&track).unwrap();
+        assert_eq!(config, [0xf8, 0x26, 0x20]);
+        let mut b = Boxes::default();
+        esds(&mut b, 0x40, 0x15, 0, Some(&config));
+        assert_eq!(crate::demux::audio_config(&b.data[12..]), Some((0x40, config)));
+        // A sequence header past 127 bytes takes longer sizes.
+        let mut b = Boxes::default();
+        esds(&mut b, 0x61, 0x11, 0, Some(&[7; 200]));
+        assert_eq!(crate::demux::audio_config(&b.data[12..]), Some((0x61, vec![7; 200])));
+        let mp3 = AudioTrack { config: vec![0xff, 0xfb, 0xa4, 0xc0], ..track };
+        assert!(mpeg_audio_config(&mp3).is_none());
+    }
 }
