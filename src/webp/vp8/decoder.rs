@@ -93,11 +93,11 @@ pub struct Decoded {
 
 /// Probabilities that persist from frame to frame.
 #[derive(Clone)]
-struct Probs {
-    coeff: CoeffProbs,
-    ymode: [u8; 4],
-    uvmode: [u8; 3],
-    mv: [[u8; 19]; 2],
+pub(crate) struct Probs {
+    pub coeff: CoeffProbs,
+    pub ymode: [u8; 4],
+    pub uvmode: [u8; 3],
+    pub mv: [[u8; 19]; 2],
 }
 
 impl Default for Probs {
@@ -107,13 +107,73 @@ impl Default for Probs {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Segmentation {
-    enabled: bool,
-    update_map: bool,
-    absolute: bool,
-    quant: [i32; 4],
-    filter: [i32; 4],
-    probs: [u8; 3],
+pub(crate) struct Segmentation {
+    pub enabled: bool,
+    pub update_map: bool,
+    /// The quantizer and filter values below came with this frame.
+    pub update_data: bool,
+    pub absolute: bool,
+    pub quant: [i32; 4],
+    pub filter: [i32; 4],
+    pub probs: [u8; 3],
+}
+
+/// What frame headers carry from frame to frame.
+#[derive(Clone, Default)]
+pub(crate) struct Carried {
+    pub probs: Probs,
+    pub segmentation: Segmentation,
+    pub ref_delta: [i32; 4],
+    pub mode_delta: [i32; 4],
+}
+
+/// A frame header as read, with the probabilities the frame decodes with.
+#[derive(Clone)]
+pub(crate) struct FrameHeader {
+    pub key: bool,
+    pub version: u8,
+    pub show: bool,
+    /// Where the first partition starts, after the frame tag and a key
+    /// frame's size, and its bytes.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // VA-API only
+    pub first_at: usize,
+    pub first_size: usize,
+    /// A key frame's picture size.
+    pub width: usize,
+    pub height: usize,
+    /// Key frames: whether samples need no clamping.
+    pub no_clamping: bool,
+    pub segmentation: Segmentation,
+    pub simple_filter: bool,
+    pub level: u8,
+    pub sharpness: u8,
+    /// Filter level deltas by reference and mode apply, and came with this frame.
+    pub deltas: bool,
+    pub deltas_update: bool,
+    pub ref_delta: [i32; 4],
+    pub mode_delta: [i32; 4],
+    pub log2_parts: u8,
+    /// The base quantizer index and the deltas of luma DC, Y2 DC, Y2 AC,
+    /// chroma DC and chroma AC.
+    pub qi: i32,
+    pub qd: [i32; 5],
+    pub refresh_golden: bool,
+    pub refresh_alt: bool,
+    pub refresh_last: bool,
+    /// 1 from the last frame, 2 from the golden or altref one.
+    pub copy_golden: u32,
+    pub copy_alt: u32,
+    /// By reference: intra, last, golden, altref.
+    pub sign_bias: [bool; 4],
+    pub refresh_entropy: bool,
+    pub probs: Probs,
+    pub skip_prob: Option<u8>,
+    pub prob_intra: u8,
+    pub prob_last: u8,
+    pub prob_golden: u8,
+    /// The token partitions: where each starts in the frame, and its bytes.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // VA-API only
+    pub partitions: Vec<(usize, usize)>,
 }
 
 /// Dequantization factors of one segment, DC and AC: luma, the second order
@@ -157,10 +217,7 @@ pub struct Decoder {
     height: usize,
     mbw: usize,
     mbh: usize,
-    probs: Probs,
-    segmentation: Segmentation,
-    ref_delta: [i32; 4],
-    mode_delta: [i32; 4],
+    carried: Carried,
     /// Each macroblock's segment, kept while frames don't update it.
     segments: Vec<u8>,
     above: Vec<MbInfo>,
@@ -183,6 +240,213 @@ fn optional_signed(d: &mut BoolDecoder, bits: u32) -> i32 {
     }
     let v = d.literal(bits) as i32;
     if d.literal(1) == 1 { -v } else { v }
+}
+
+/// Reads a frame's header with what the frames before it carried, which it
+/// updates: the header, the first partition's decoder where the
+/// macroblocks start, the token partitions' decoders, and the
+/// probabilities to go back to after this frame when it keeps its own.
+#[allow(clippy::type_complexity)]
+pub(crate) fn read_header<'a>(
+    c: &mut Carried,
+    data: &'a [u8],
+) -> Result<(FrameHeader, BoolDecoder<'a>, Vec<BoolDecoder<'a>>, Option<Probs>), String> {
+    if data.len() < 3 {
+        return Err("frame too short".into());
+    }
+    let tag = data[0] as u32 | (data[1] as u32) << 8 | (data[2] as u32) << 16;
+    let key = tag & 1 == 0;
+    let version = (tag >> 1) & 7;
+    if version > 3 {
+        return Err("unknown VP8 version".into());
+    }
+    let show = (tag >> 4) & 1 == 1;
+    let first_size = (tag >> 5) as usize;
+    let mut pos = 3;
+    let (mut width, mut height) = (0, 0);
+    if key {
+        if data.len() < 10 {
+            return Err("frame too short".into());
+        }
+        if data[3..6] != [0x9d, 0x01, 0x2a] {
+            return Err("bad start code".into());
+        }
+        width = (u16::from_le_bytes([data[6], data[7]]) & 0x3fff) as usize;
+        height = (u16::from_le_bytes([data[8], data[9]]) & 0x3fff) as usize;
+        if width == 0 || height == 0 {
+            return Err("empty frame".into());
+        }
+        pos = 10;
+    }
+    let p1 = data.get(pos..pos + first_size).ok_or("first partition past end")?;
+    let mut d = BoolDecoder::new(p1);
+    let mut no_clamping = false;
+    if key {
+        // Color space, and clamping: the decoder always clamps.
+        d.literal(1);
+        no_clamping = d.literal(1) == 1;
+        c.segmentation = Segmentation::default();
+        c.ref_delta = [0; 4];
+        c.mode_delta = [0; 4];
+    }
+
+    let seg = &mut c.segmentation;
+    seg.enabled = d.literal(1) == 1;
+    seg.update_map = false;
+    seg.update_data = false;
+    if seg.enabled {
+        seg.update_map = d.literal(1) == 1;
+        seg.update_data = d.literal(1) == 1;
+        if seg.update_data {
+            seg.absolute = d.literal(1) == 1;
+            for q in &mut seg.quant {
+                *q = optional_signed(&mut d, 7);
+            }
+            for f in &mut seg.filter {
+                *f = optional_signed(&mut d, 6);
+            }
+        }
+        if seg.update_map {
+            for p in &mut seg.probs {
+                *p = if d.literal(1) == 1 { d.literal(8) as u8 } else { 255 };
+            }
+        }
+    }
+
+    let simple_filter = d.literal(1) == 1;
+    let level = d.literal(6) as u8;
+    let sharpness = d.literal(3) as u8;
+    let deltas = d.literal(1) == 1;
+    let deltas_update = deltas && d.literal(1) == 1;
+    if deltas_update {
+        // Deltas not sent keep their values.
+        for delta in c.ref_delta.iter_mut().chain(&mut c.mode_delta) {
+            if d.literal(1) == 1 {
+                let v = d.literal(6) as i32;
+                *delta = if d.literal(1) == 1 { -v } else { v };
+            }
+        }
+    }
+    let log2_parts = d.literal(2) as u8;
+    let parts = 1usize << log2_parts;
+
+    let qi = d.literal(7) as i32;
+    let qd: [i32; 5] = std::array::from_fn(|_| optional_signed(&mut d, 4));
+
+    let (mut refresh_golden, mut refresh_alt, mut refresh_last) = (true, true, true);
+    let (mut copy_golden, mut copy_alt) = (0, 0);
+    let mut sign_bias = [false; 4];
+    let refresh_entropy;
+    if key {
+        refresh_entropy = d.literal(1) == 1;
+    } else {
+        refresh_golden = d.literal(1) == 1;
+        refresh_alt = d.literal(1) == 1;
+        if !refresh_golden {
+            copy_golden = d.literal(2);
+        }
+        if !refresh_alt {
+            copy_alt = d.literal(2);
+        }
+        sign_bias[1 + GOLDEN] = d.literal(1) == 1;
+        sign_bias[1 + ALTREF] = d.literal(1) == 1;
+        refresh_entropy = d.literal(1) == 1;
+        refresh_last = d.literal(1) == 1;
+    }
+    if key {
+        c.probs = Probs::default();
+    }
+    let saved = (!refresh_entropy).then(|| c.probs.clone());
+    for t in 0..4 {
+        for b in 0..8 {
+            for k in 0..3 {
+                for n in 0..11 {
+                    if d.read(COEFF_UPDATE_PROBS[t][b][k][n]) {
+                        c.probs.coeff[t][b][k][n] = d.literal(8) as u8;
+                    }
+                }
+            }
+        }
+    }
+    let skip_prob = (d.literal(1) == 1).then(|| d.literal(8) as u8);
+    let (mut prob_intra, mut prob_last, mut prob_golden) = (0, 0, 0);
+    if !key {
+        prob_intra = d.literal(8) as u8;
+        prob_last = d.literal(8) as u8;
+        prob_golden = d.literal(8) as u8;
+        if d.literal(1) == 1 {
+            for p in &mut c.probs.ymode {
+                *p = d.literal(8) as u8;
+            }
+        }
+        if d.literal(1) == 1 {
+            for p in &mut c.probs.uvmode {
+                *p = d.literal(8) as u8;
+            }
+        }
+        for (probs, updates) in c.probs.mv.iter_mut().zip(&MV_UPDATE_PROBS) {
+            for (p, &u) in probs.iter_mut().zip(updates) {
+                if d.read(u) {
+                    let v = d.literal(7) as u8;
+                    *p = if v > 0 { v << 1 } else { 1 };
+                }
+            }
+        }
+    }
+
+    // Token partitions.
+    let mut at = pos + first_size;
+    let table = at;
+    at += 3 * (parts - 1);
+    let mut tokens = Vec::with_capacity(parts);
+    let mut partitions = Vec::with_capacity(parts);
+    for k in 0..parts {
+        let size = if k + 1 < parts {
+            let s = data.get(table + 3 * k..table + 3 * k + 3).ok_or("partition table past end")?;
+            s[0] as usize | (s[1] as usize) << 8 | (s[2] as usize) << 16
+        } else {
+            data.len().checked_sub(at).ok_or("partitions past end")?
+        };
+        tokens.push(BoolDecoder::new(data.get(at..at + size).ok_or("partition past end")?));
+        partitions.push((at, size));
+        at += size;
+    }
+
+    let header = FrameHeader {
+        key,
+        version: version as u8,
+        show,
+        first_at: pos,
+        first_size,
+        width,
+        height,
+        no_clamping,
+        segmentation: c.segmentation,
+        simple_filter,
+        level,
+        sharpness,
+        deltas,
+        deltas_update,
+        ref_delta: c.ref_delta,
+        mode_delta: c.mode_delta,
+        log2_parts,
+        qi,
+        qd,
+        refresh_golden,
+        refresh_alt,
+        refresh_last,
+        copy_golden,
+        copy_alt,
+        sign_bias,
+        refresh_entropy,
+        probs: c.probs.clone(),
+        skip_prob,
+        prob_intra,
+        prob_last,
+        prob_golden,
+        partitions,
+    };
+    Ok((header, d, tokens, saved))
 }
 
 /// Band of each scan position, and of the position past the last.
@@ -248,10 +512,7 @@ impl Decoder {
             height: 0,
             mbw: 0,
             mbh: 0,
-            probs: Probs::default(),
-            segmentation: Segmentation::default(),
-            ref_delta: [0; 4],
-            mode_delta: [0; 4],
+            carried: Carried::default(),
             segments: Vec::new(),
             above: Vec::new(),
             row: Vec::new(),
@@ -271,86 +532,18 @@ impl Decoder {
 
     /// Decodes one frame.
     pub fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
-        if data.len() < 3 {
-            return Err("frame too short".into());
-        }
-        let tag = data[0] as u32 | (data[1] as u32) << 8 | (data[2] as u32) << 16;
-        let key = tag & 1 == 0;
-        let version = (tag >> 1) & 7;
-        if version > 3 {
-            return Err("unknown VP8 version".into());
-        }
-        let show = (tag >> 4) & 1 == 1;
-        let first_size = (tag >> 5) as usize;
-        let mut pos = 3;
-        if key {
-            if data.len() < 10 {
-                return Err("frame too short".into());
-            }
-            if data[3..6] != [0x9d, 0x01, 0x2a] {
-                return Err("bad start code".into());
-            }
-            let width = (u16::from_le_bytes([data[6], data[7]]) & 0x3fff) as usize;
-            let height = (u16::from_le_bytes([data[8], data[9]]) & 0x3fff) as usize;
-            if width == 0 || height == 0 {
-                return Err("empty frame".into());
-            }
-            if (width, height) != (self.width, self.height) {
-                self.resize(width, height);
-            }
-            pos = 10;
-        } else if self.refs[LAST] == NONE {
+        if data.first().is_some_and(|tag| tag & 1 == 1) && self.refs[LAST] == NONE {
             return Err("no key frame yet".into());
         }
-        let p1 = data.get(pos..pos + first_size).ok_or("first partition past end")?;
-        let mut d = BoolDecoder::new(p1);
-        if key {
-            // Color space and clamping: the decoder always clamps.
-            d.literal(2);
-            self.segmentation = Segmentation::default();
-            self.ref_delta = [0; 4];
-            self.mode_delta = [0; 4];
+        let mut carried = std::mem::take(&mut self.carried);
+        let read = read_header(&mut carried, data);
+        self.carried = carried;
+        let (fh, mut d, mut tokens, saved) = read?;
+        if fh.key && (fh.width, fh.height) != (self.width, self.height) {
+            self.resize(fh.width, fh.height);
         }
-
-        let seg = &mut self.segmentation;
-        seg.enabled = d.literal(1) == 1;
-        seg.update_map = false;
-        if seg.enabled {
-            seg.update_map = d.literal(1) == 1;
-            if d.literal(1) == 1 {
-                seg.absolute = d.literal(1) == 1;
-                for q in &mut seg.quant {
-                    *q = optional_signed(&mut d, 7);
-                }
-                for f in &mut seg.filter {
-                    *f = optional_signed(&mut d, 6);
-                }
-            }
-            if seg.update_map {
-                for p in &mut seg.probs {
-                    *p = if d.literal(1) == 1 { d.literal(8) as u8 } else { 255 };
-                }
-            }
-        }
-        let seg = self.segmentation;
-
-        let simple_filter = d.literal(1) == 1;
-        let level = d.literal(6) as u8;
-        let sharpness = d.literal(3) as u8;
-        let deltas = d.literal(1) == 1;
-        if deltas && d.literal(1) == 1 {
-            // Deltas not sent keep their values.
-            for delta in self.ref_delta.iter_mut().chain(&mut self.mode_delta) {
-                if d.literal(1) == 1 {
-                    let v = d.literal(6) as i32;
-                    *delta = if d.literal(1) == 1 { -v } else { v };
-                }
-            }
-        }
-        let parts = 1usize << d.literal(2);
-
-        let qi = d.literal(7) as i32;
-        let qd: [i32; 5] = std::array::from_fn(|_| optional_signed(&mut d, 4));
+        let seg = fh.segmentation;
+        let (qi, qd) = (fh.qi, fh.qd);
         let mut quant = [Quant::default(); 4];
         for (s, q) in quant.iter_mut().enumerate() {
             let base = match (seg.enabled, seg.absolute) {
@@ -366,97 +559,23 @@ impl Decoder {
                 uv: [(DC_Q[at(qd[3])] as i32).min(132), AC_Q[at(qd[4])] as i32],
             };
         }
-
-        let (mut refresh_golden, mut refresh_alt, mut refresh_last) = (true, true, true);
-        let (mut copy_golden, mut copy_alt) = (0, 0);
-        let mut sign_bias = [false; 4];
-        let refresh_entropy;
-        if key {
-            refresh_entropy = d.literal(1) == 1;
-        } else {
-            refresh_golden = d.literal(1) == 1;
-            refresh_alt = d.literal(1) == 1;
-            if !refresh_golden {
-                copy_golden = d.literal(2);
-            }
-            if !refresh_alt {
-                copy_alt = d.literal(2);
-            }
-            sign_bias[1 + GOLDEN] = d.literal(1) == 1;
-            sign_bias[1 + ALTREF] = d.literal(1) == 1;
-            refresh_entropy = d.literal(1) == 1;
-            refresh_last = d.literal(1) == 1;
-        }
-        if key {
-            self.probs = Probs::default();
-        }
-        let saved = (!refresh_entropy).then(|| self.probs.clone());
-        for t in 0..4 {
-            for b in 0..8 {
-                for c in 0..3 {
-                    for n in 0..11 {
-                        if d.read(COEFF_UPDATE_PROBS[t][b][c][n]) {
-                            self.probs.coeff[t][b][c][n] = d.literal(8) as u8;
-                        }
-                    }
-                }
-            }
-        }
-        let skip_prob = (d.literal(1) == 1).then(|| d.literal(8) as u8);
-        let (mut prob_intra, mut prob_last, mut prob_golden) = (0, 0, 0);
-        if !key {
-            prob_intra = d.literal(8) as u8;
-            prob_last = d.literal(8) as u8;
-            prob_golden = d.literal(8) as u8;
-            if d.literal(1) == 1 {
-                for p in &mut self.probs.ymode {
-                    *p = d.literal(8) as u8;
-                }
-            }
-            if d.literal(1) == 1 {
-                for p in &mut self.probs.uvmode {
-                    *p = d.literal(8) as u8;
-                }
-            }
-            for (probs, updates) in self.probs.mv.iter_mut().zip(&MV_UPDATE_PROBS) {
-                for (p, &u) in probs.iter_mut().zip(updates) {
-                    if d.read(u) {
-                        let v = d.literal(7) as u8;
-                        *p = if v > 0 { v << 1 } else { 1 };
-                    }
-                }
-            }
-        }
-
-        // Token partitions.
-        let mut at = pos + first_size;
-        let table = at;
-        at += 3 * (parts - 1);
-        let mut tokens = Vec::with_capacity(parts);
-        for k in 0..parts {
-            let size = if k + 1 < parts {
-                let s = data.get(table + 3 * k..table + 3 * k + 3).ok_or("partition table past end")?;
-                s[0] as usize | (s[1] as usize) << 8 | (s[2] as usize) << 16
-            } else {
-                data.len().checked_sub(at).ok_or("partitions past end")?
-            };
-            tokens.push(BoolDecoder::new(data.get(at..at + size).ok_or("partition past end")?));
-            at += size;
-        }
+        let (key, level) = (fh.key, fh.level);
+        let (refresh_golden, refresh_alt, refresh_last) = (fh.refresh_golden, fh.refresh_alt, fh.refresh_last);
+        let (copy_golden, copy_alt, show) = (fh.copy_golden, fh.copy_alt, fh.show);
 
         let h = Header {
             key,
-            bilinear: version != 0,
-            full_pixel: version == 3,
-            simple_filter,
+            bilinear: fh.version != 0,
+            full_pixel: fh.version == 3,
+            simple_filter: fh.simple_filter,
             level,
-            deltas,
-            sharpness,
-            skip_prob,
-            prob_intra,
-            prob_last,
-            prob_golden,
-            sign_bias,
+            deltas: fh.deltas,
+            sharpness: fh.sharpness,
+            skip_prob: fh.skip_prob,
+            prob_intra: fh.prob_intra,
+            prob_last: fh.prob_last,
+            prob_golden: fh.prob_golden,
+            sign_bias: fh.sign_bias,
         };
 
         // A picture no reference holds.
@@ -465,7 +584,7 @@ impl Decoder {
         let result = self.decode_macroblocks(&h, &mut d, &mut tokens, &quant, &mut pic);
         self.pictures[current] = pic;
         if let Some(saved) = saved {
-            self.probs = saved;
+            self.carried.probs = saved;
         }
         result?;
 
@@ -517,7 +636,7 @@ impl Decoder {
         pic: &mut Picture,
     ) -> Result<(), String> {
         let (mbw, mbh) = (self.mbw, self.mbh);
-        let seg = self.segmentation;
+        let seg = self.carried.segmentation;
         let refs = self.refs;
         let pictures = &self.pictures;
         // The references' planes; the current picture is none of them.
@@ -535,11 +654,11 @@ impl Decoder {
                 for (m, l) in by_mode.iter_mut().enumerate() {
                     let mut v = base;
                     if h.deltas {
-                        v += self.ref_delta[r];
+                        v += self.carried.ref_delta[r];
                         // Mode classes: intra 0 subblock prediction, 1 the rest;
                         // inter 1 zero vector, 2 the others, 3 split.
                         if r > 0 || m == 0 {
-                            v += self.mode_delta[m];
+                            v += self.carried.mode_delta[m];
                         }
                     }
                     *l = v.clamp(0, 63) as u8;
@@ -595,13 +714,13 @@ impl Decoder {
                     }
                     uvmode = read_tree(d, &UV_MODE_TREE, &KF_UV_MODE_PROBS);
                 } else if !d.read(h.prob_intra) {
-                    info.ymode = read_tree(d, &YMODE_TREE, &self.probs.ymode);
+                    info.ymode = read_tree(d, &YMODE_TREE, &self.carried.probs.ymode);
                     if info.ymode == B_PRED {
                         for m in &mut bmodes {
                             *m = read_tree(d, &BMODE_TREE, &BMODE_PROBS);
                         }
                     }
-                    uvmode = read_tree(d, &UV_MODE_TREE, &self.probs.uvmode);
+                    uvmode = read_tree(d, &UV_MODE_TREE, &self.carried.probs.uvmode);
                 } else {
                     info.ref_frame = if d.read(h.prob_last) { 2 + d.read(h.prob_golden) as u8 } else { 1 };
                     let (near, cnt) = inter::near_mvs(&above, &left, &above_left, info.ref_frame, &h.sign_bias);
@@ -612,10 +731,10 @@ impl Decoder {
                         NEARESTMV => bounds.clamp(near[1]),
                         NEARMV => bounds.clamp(near[2]),
                         ZEROMV => Mv::ZERO,
-                        NEWMV => inter::read_mv(d, &self.probs.mv) + bounds.clamp(near[0]),
+                        NEWMV => inter::read_mv(d, &self.carried.probs.mv) + bounds.clamp(near[0]),
                         _ => {
                             let best = bounds.clamp(near[0]);
-                            (split, mvs) = inter::read_split(d, &above, &left, best, &self.probs.mv);
+                            (split, mvs) = inter::read_split(d, &above, &left, best, &self.carried.probs.mv);
                             mvs[15]
                         }
                     };
@@ -645,7 +764,7 @@ impl Decoder {
                     }
                 } else {
                     let q = &quant[segment];
-                    let probs = &self.probs.coeff;
+                    let probs = &self.carried.probs.coeff;
                     let first = if has_y2 {
                         let eob = read_block(td, &probs[1], t[8] as usize + left_nz[8] as usize, 0, q.y2, &mut co.c[24]);
                         let nz = eob > 0;

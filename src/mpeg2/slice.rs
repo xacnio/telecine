@@ -7,13 +7,13 @@ use super::idct;
 use super::mc::{predict, Plane};
 use super::vlc::{self, tables, Tables};
 
-pub(super) const I: u8 = 1;
-pub(super) const P: u8 = 2;
-pub(super) const B: u8 = 3;
-pub(super) const D: u8 = 4;
+pub(crate) const I: u8 = 1;
+pub(crate) const P: u8 = 2;
+pub(crate) const B: u8 = 3;
+pub(crate) const D: u8 = 4;
 
-pub(super) const TOP: u8 = 1;
-pub(super) const FRAME: u8 = 3;
+pub(crate) const TOP: u8 = 1;
+pub(crate) const FRAME: u8 = 3;
 
 /// What every slice of a picture shares.
 pub(super) struct Picture {
@@ -102,6 +102,32 @@ pub(super) fn first_address(pic: &Picture, slice: &Slice) -> Option<usize> {
     let row = slice_header(pic, &mut b, slice.row)?.0;
     let increment = address_increment(tables(), &mut b)?;
     Some(row * pic.mb_width + increment - 1)
+}
+
+/// The slice header and first address increment of a slice in row `row`.
+pub(super) fn head(mpeg1: bool, tall: bool, row: usize, data: &[u8]) -> Option<super::SliceHead> {
+    let mut b = Bits::new(data);
+    let mut row = row;
+    if tall {
+        row += (b.read(3) as usize) << 7;
+    }
+    let quantiser = b.read(5) as u8;
+    let mut intra = false;
+    if mpeg1 {
+        while b.bit() {
+            b.skip(8);
+        }
+    } else if b.bit() {
+        // intra_slice_flag, then intra_slice and the reserved bits.
+        intra = b.bit();
+        b.skip(7);
+        while b.bit() {
+            b.skip(8);
+        }
+    }
+    let bits = (data.len() * 8).checked_sub(b.left().max(0) as usize)?;
+    let increment = address_increment(tables(), &mut b)?;
+    (quantiser > 0 && b.left() >= 0).then_some(super::SliceHead { row, column: increment - 1, quantiser, intra, bits })
 }
 
 /// Reads the slice header: the macroblock row and the quantiser scale code.

@@ -25,7 +25,7 @@ pub(crate) mod tests;
 use std::fmt;
 
 pub(crate) use alpha::NEIGHBOURS;
-pub(crate) use decoder::{decode_alpha, Decoder, Picture};
+pub(crate) use decoder::{decode_alpha, read_header, Carried, Decoder, FrameHeader, Picture};
 
 /// Largest width or height a VP8 frame can carry.
 pub const MAX_SIDE: u32 = 16383;

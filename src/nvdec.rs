@@ -59,9 +59,9 @@ pub enum Decoder {
     /// the encoder.
     Nvdec,
     /// The crate's demuxer, then D3D11 video decoding on any GPU: H.264
-    /// (8-bit 4:2:0, progressive), HEVC (Main and Main 10), VP9 (profile 0)
-    /// and AV1 (Main); then the CPU for what the GPU doesn't decode, VP8
-    /// and MPEG-2 always. Frames stay on the GPU.
+    /// (8-bit 4:2:0, progressive), HEVC (Main and Main 10), VP8, VP9
+    /// (profile 0), AV1 (Main) and MPEG-1/MPEG-2 (4:2:0); then the CPU for
+    /// what the GPU doesn't decode, ProRes always. Frames stay on the GPU.
     D3d11va,
     /// The CPU only, with the decoders of [`VideoDecoder::cpu`](crate::VideoDecoder::cpu):
     /// this crate's own for H.264, HEVC, VP8, VP9, AV1, MPEG-2 and ProRes.
@@ -523,8 +523,7 @@ pub(crate) mod tests {
     fn cpu_frames_keep_odd_sizes() {
         let units: Vec<Vec<u8>> =
             crate::webp::vp8::tests::ivf(crate::vp8dec::tests::CLIP).into_iter().map(<[u8]>::to_vec).collect();
-        let (mut backend, _) = Backend::first(Backend::order(Decoder::D3d11va), None, VideoCodec::Vp8, (61, 35)).unwrap();
-        assert!(matches!(backend, Backend::Cpu(_)));
+        let (mut backend, _) = Backend::first(Backend::order(Decoder::Cpu), None, VideoCodec::Vp8, (61, 35)).unwrap();
         let (width, height, stride, rows, matrix, data, bgra) = first(&mut backend, &units);
         assert_eq!((width, height, stride, rows, matrix), (61, 35, 62, 36, 6));
         assert_eq!(data.len(), 62 * 36 * 3 / 2);
@@ -536,23 +535,34 @@ pub(crate) mod tests {
     /// MPEG-2 samples that split pictures give the frames whole ones do.
     #[test]
     fn cpu_gathers_mpeg2_pictures() {
-        let frames = |piece: usize| {
-            let (mut backend, _) = Backend::first(Backend::order(Decoder::D3d11va), None, VideoCodec::Mpeg2, (0, 0)).unwrap();
-            assert!(matches!(backend, Backend::Cpu(_)));
-            let mut out = Vec::new();
-            let clip = crate::mpeg2dec::tests::CLIP;
-            for (i, data) in clip.chunks(piece).chain([&[][..]]).enumerate() {
-                backend.send(data, i as i64 * 400_000, data.is_empty()).unwrap();
-                while let Some(f) = backend.receive() {
-                    out.push((f.width, f.height, f.data.to_vec()));
-                }
-            }
-            out
-        };
-        let whole = frames(usize::MAX);
+        let whole = mpeg2_frames(Decoder::Cpu, crate::mpeg2dec::tests::CLIP, usize::MAX);
         assert_eq!(whole.len(), 16);
         assert!(whole.iter().all(|f| (f.0, f.1) == (64, 48)));
-        assert!(frames(100) == whole);
+        assert!(mpeg2_frames(Decoder::Cpu, crate::mpeg2dec::tests::CLIP, 100) == whole);
+    }
+
+    /// The GPU's too, on the clip's 4:2:0 part.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn gpu_gathers_mpeg2_pictures() {
+        let clip = crate::mpeg2dec::tests::CLIP;
+        let second = (4..clip.len() - 4).find(|&i| clip[i..i + 4] == [0, 0, 1, 0xb3]).unwrap();
+        let whole = mpeg2_frames(Decoder::D3d11va, &clip[..second], usize::MAX);
+        assert_eq!(whole.len(), 8);
+        assert!(mpeg2_frames(Decoder::D3d11va, &clip[..second], 100) == whole);
+    }
+
+    fn mpeg2_frames(decoder: Decoder, clip: &[u8], piece: usize) -> Vec<(u32, u32, Vec<u8>)> {
+        let (mut backend, _) = Backend::first(Backend::order(decoder), None, VideoCodec::Mpeg2, (0, 0)).unwrap();
+        assert_eq!(matches!(backend, Backend::Cpu(_)), decoder == Decoder::Cpu);
+        let mut out = Vec::new();
+        for (i, data) in clip.chunks(piece).chain([&[][..]]).enumerate() {
+            backend.send(data, i as i64 * 400_000, data.is_empty()).unwrap();
+            while let Some(f) = backend.receive() {
+                out.push((f.width, f.height, f.data.to_vec()));
+            }
+        }
+        out
     }
 
     /// NV12 frames of `path` from Media Foundation, without row padding.

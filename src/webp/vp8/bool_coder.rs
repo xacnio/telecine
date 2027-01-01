@@ -148,6 +148,16 @@ impl<'a> BoolDecoder<'a> {
         v
     }
 
+    /// Where decoding stands, for a GPU to go on from: bits read so far,
+    /// the range, and the top byte of the window.
+    pub fn context(&mut self) -> (usize, u8, u8) {
+        if self.count < 0 {
+            self.fill();
+        }
+        let bits = (self.pos * 8).saturating_sub(self.count as usize + 8);
+        (bits, self.range as u8, (self.value >> 56) as u8)
+    }
+
     /// Bytes consumed, including any zeros read past the end.
     pub fn consumed(&self) -> usize {
         self.pos - (self.count.max(0) / 8) as usize

@@ -20,14 +20,14 @@ use std::sync::{Arc, Mutex};
 use crate::bitstream::{find_start, Signal};
 use bits::Bits;
 use mc::Plane;
-use slice::{B, D, FRAME, I, P, TOP};
+pub(crate) use slice::{B, D, FRAME, I, P, TOP};
 
 pub(crate) use packetizer::Packetizer;
 
-const SEQUENCE: u8 = 0xb3;
-const EXTENSION: u8 = 0xb5;
-const SEQUENCE_END: u8 = 0xb7;
-const GROUP: u8 = 0xb8;
+pub(crate) const SEQUENCE: u8 = 0xb3;
+pub(crate) const EXTENSION: u8 = 0xb5;
+pub(crate) const SEQUENCE_END: u8 = 0xb7;
+pub(crate) const GROUP: u8 = 0xb8;
 
 /// Whether the first picture that starts in `data` is an I-picture.
 pub(crate) fn starts_intra(data: &[u8]) -> bool {
@@ -80,7 +80,7 @@ const FRAME_RATES: [(u32, u32); 9] =
     [(0, 1), (24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (60, 1)];
 
 /// The default intra matrix of 6.3.11, in natural order.
-const DEFAULT_INTRA: [u8; 64] = [
+pub(crate) const DEFAULT_INTRA: [u8; 64] = [
     8, 16, 19, 22, 26, 27, 29, 34, 16, 16, 22, 24, 27, 29, 34, 37, 19, 22, 26, 27, 29, 34, 34, 38, 22, 22, 26, 27, 29, 34,
     37, 40, 22, 26, 27, 29, 32, 35, 40, 48, 26, 27, 29, 32, 35, 40, 48, 58, 26, 27, 29, 34, 38, 46, 56, 69, 27, 29, 35,
     38, 46, 56, 69, 83,
@@ -101,7 +101,7 @@ const SCANS: [[u8; 64]; 2] = [
 ];
 
 /// The place of each scan index.
-fn places(alternate: bool) -> [u8; 64] {
+pub(crate) fn places(alternate: bool) -> [u8; 64] {
     let mut out = [0; 64];
     for (place, &n) in SCANS[alternate as usize].iter().enumerate() {
         out[n as usize] = place as u8;
@@ -138,7 +138,7 @@ pub(crate) struct Sequence {
 
 impl Sequence {
     /// Parses a sequence header's body; the matrices it loads go to `quant`.
-    fn parse(body: &[u8], quant: &mut [[u8; 64]; 4]) -> Option<Self> {
+    pub(crate) fn parse(body: &[u8], quant: &mut [[u8; 64]; 4]) -> Option<Self> {
         let mut b = Bits::new(body);
         let width = b.read(12);
         let height = b.read(12);
@@ -179,20 +179,20 @@ impl Sequence {
     }
 
     /// Macroblocks across and down a frame.
-    fn mb_size(&self) -> (usize, usize) {
+    pub(crate) fn mb_size(&self) -> (usize, usize) {
         let across = self.width.div_ceil(16) as usize;
         let down = if self.progressive { self.height.div_ceil(16) } else { 2 * self.height.div_ceil(32) };
         (across, down as usize)
     }
 
     /// 100 ns units a frame shows for.
-    fn frame_period(&self) -> f64 {
+    pub(crate) fn frame_period(&self) -> f64 {
         let (n, d) = self.frame_rate;
         1e7 * d as f64 / n.max(1) as f64
     }
 
     /// The colours and pixel shape pictures are shown with.
-    fn signal(&self) -> Signal {
+    pub(crate) fn signal(&self) -> Signal {
         let mut signal = Signal::default();
         if let Some((primaries, transfer, matrix)) = self.colour {
             (signal.primaries, signal.transfer, signal.matrix) = (primaries, transfer, matrix);
@@ -226,28 +226,28 @@ fn gcd(a: u64, b: u64) -> u64 {
 type Unit = (u8, usize, usize);
 
 /// The picture header and picture coding extension.
-#[derive(Clone)]
-struct Header {
-    kind: u8,
-    full_pel: [bool; 2],
-    f_code: [[u8; 2]; 2],
-    intra_dc_precision: u8,
-    structure: u8,
-    top_field_first: bool,
-    frame_pred_frame_dct: bool,
-    concealment: bool,
-    q_scale_type: bool,
-    intra_vlc: bool,
-    alternate_scan: bool,
-    repeat_first_field: bool,
-    progressive_frame: bool,
+#[derive(Clone, Debug)]
+pub(crate) struct Header {
+    pub kind: u8,
+    pub full_pel: [bool; 2],
+    pub f_code: [[u8; 2]; 2],
+    pub intra_dc_precision: u8,
+    pub structure: u8,
+    pub top_field_first: bool,
+    pub frame_pred_frame_dct: bool,
+    pub concealment: bool,
+    pub q_scale_type: bool,
+    pub intra_vlc: bool,
+    pub alternate_scan: bool,
+    pub repeat_first_field: bool,
+    pub progressive_frame: bool,
     /// The picture coding extension came.
-    extended: bool,
-    time: Option<i64>,
+    pub extended: bool,
+    pub time: Option<i64>,
 }
 
 impl Header {
-    fn parse(body: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(body: &[u8]) -> Option<Self> {
         let mut b = Bits::new(body);
         b.skip(10);
         let kind = b.read(3) as u8;
@@ -304,6 +304,93 @@ impl Header {
         self.progressive_frame = b.bit();
         self.extended = true;
     }
+}
+
+/// Takes an extension: the sequence's to `next`, quantiser matrices to
+/// `quant`, the picture coding extension to `picture`.
+pub(crate) fn extension(
+    unit: &[u8],
+    in_picture: bool,
+    next: &mut Option<Sequence>,
+    current: Option<&Sequence>,
+    quant: &mut [[u8; 64]; 4],
+    picture: Option<&mut Header>,
+) {
+    let mut b = Bits::new(unit);
+    let id = b.read(4);
+    match (id, in_picture) {
+        (1, false) => {
+            if let Some(s) = next {
+                s.extend(&mut b);
+            }
+        }
+        (2, false) => {
+            if let Some(s) = next {
+                b.skip(3);
+                if b.bit() {
+                    s.colour = Some((b.read(8) as u8, b.read(8) as u8, b.read(8) as u8));
+                }
+                let w = b.read(14);
+                b.skip(1);
+                s.display = Some((w, b.read(14)));
+            }
+        }
+        (3, _) => {
+            let chroma = next.as_ref().or(current).map_or(1, |s| s.chroma_format);
+            let q = quant;
+            if b.bit() {
+                q[0] = matrix(&mut b);
+                q[2] = q[0];
+            }
+            if b.bit() {
+                q[1] = matrix(&mut b);
+                q[3] = q[1];
+            }
+            if chroma > 1 {
+                if b.bit() {
+                    q[2] = matrix(&mut b);
+                }
+                if b.bit() {
+                    q[3] = matrix(&mut b);
+                }
+            }
+        }
+        (8, true) => {
+            if let Some(h) = picture {
+                h.coding_extension(&mut b);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `closed_gop` and `broken_link` of a group of pictures header.
+pub(crate) fn group(unit: &[u8]) -> (bool, bool) {
+    let mut b = Bits::new(unit);
+    b.skip(25);
+    (b.bit(), b.bit())
+}
+
+/// A slice header, as GPU decoders take it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SliceHead {
+    /// Macroblock row, of the field in a field picture.
+    pub row: usize,
+    /// The first macroblock's place in the row: one less than its
+    /// address increment, past the row's end in some MPEG-1 slices.
+    pub column: usize,
+    pub quantiser: u8,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // VA-API only
+    pub intra: bool,
+    /// Bits after the start code before the first macroblock.
+    pub bits: usize,
+}
+
+/// Reads a slice header from the bytes after its start code `code`, and
+/// the first macroblock's address increment; `tall` when the sequence is
+/// over 2800 lines.
+pub(crate) fn slice_head(mpeg1: bool, tall: bool, code: u8, data: &[u8]) -> Option<SliceHead> {
+    slice::head(mpeg1, tall, code as usize - 1, data)
 }
 
 /// A frame's samples: Y, then Cb and Cr, each plane macroblock aligned.
@@ -475,10 +562,7 @@ impl Decoder {
                 GROUP => {
                     self.commit_sequence();
                     self.in_picture = false;
-                    let mut b = Bits::new(unit);
-                    b.skip(25);
-                    self.closed_gop = b.bit();
-                    self.broken_link = b.bit();
+                    (self.closed_gop, self.broken_link) = group(unit);
                     self.anchors_in_gop = 0;
                 }
                 SEQUENCE_END => {
@@ -496,52 +580,7 @@ impl Decoder {
     }
 
     fn extension(&mut self, unit: &[u8], picture: Option<&mut Header>) {
-        let mut b = Bits::new(unit);
-        let id = b.read(4);
-        match (id, self.in_picture) {
-            (1, false) => {
-                if let Some(s) = &mut self.next_sequence {
-                    s.extend(&mut b);
-                }
-            }
-            (2, false) => {
-                if let Some(s) = &mut self.next_sequence {
-                    b.skip(3);
-                    if b.bit() {
-                        s.colour = Some((b.read(8) as u8, b.read(8) as u8, b.read(8) as u8));
-                    }
-                    let w = b.read(14);
-                    b.skip(1);
-                    s.display = Some((w, b.read(14)));
-                }
-            }
-            (3, _) => {
-                let chroma = self.next_sequence.as_ref().or(self.sequence.as_ref()).map_or(1, |s| s.chroma_format);
-                let q = &mut self.quant;
-                if b.bit() {
-                    q[0] = matrix(&mut b);
-                    q[2] = q[0];
-                }
-                if b.bit() {
-                    q[1] = matrix(&mut b);
-                    q[3] = q[1];
-                }
-                if chroma > 1 {
-                    if b.bit() {
-                        q[2] = matrix(&mut b);
-                    }
-                    if b.bit() {
-                        q[3] = matrix(&mut b);
-                    }
-                }
-            }
-            (8, true) => {
-                if let Some(h) = picture {
-                    h.coding_extension(&mut b);
-                }
-            }
-            _ => {}
-        }
+        extension(unit, self.in_picture, &mut self.next_sequence, self.sequence.as_ref(), &mut self.quant, picture);
     }
 
     /// Puts a newly read sequence header in use; a new size or format ends

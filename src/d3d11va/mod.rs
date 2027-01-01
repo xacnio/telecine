@@ -3,8 +3,11 @@
 //! pictures and order the output; this side fills DXVA's buffers.
 
 mod av1;
+mod fields;
 mod h264;
 mod hevc;
+mod mpeg2;
+mod vp8;
 mod vp9;
 
 use std::borrow::Cow;
@@ -18,7 +21,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoDecoder, ID3D11VideoDecoderOutputView, ID3D11VideoDevice, D3D11_BIND_DECODER, D3D11_BOX,
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
-    D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
+    D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10,
+    D3D11_DECODER_PROFILE_MPEG2and1_VLD, D3D11_DECODER_PROFILE_VP8_VLD, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_WRITE, D3D11_SDK_VERSION, D3D11_TEX2D_VDOV,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VDOV_DIMENSION_TEXTURE2D,
     D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, D3D11_VIDEO_DECODER_BUFFER_DESC,
@@ -78,8 +82,8 @@ impl Layout {
             VideoCodec::Vp9 if !ten_bit => (D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, 1, 128),
             VideoCodec::Vp9 => return Err(Error::Unsupported("D3D11 decoding takes only VP9 profile 0 (8-bit 4:2:0)".into())),
             VideoCodec::Av1 => (D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, 1, 128),
-            VideoCodec::Vp8 => return Err(Error::Unsupported("D3D11 decoding isn't used for VP8 here".into())),
-            VideoCodec::Mpeg2 => return Err(Error::Unsupported("D3D11 decoding isn't used for MPEG-2 here".into())),
+            VideoCodec::Vp8 => (D3D11_DECODER_PROFILE_VP8_VLD, 1, 16),
+            VideoCodec::Mpeg2 => (D3D11_DECODER_PROFILE_MPEG2and1_VLD, 1, 16),
             VideoCodec::ProRes => return Err(Error::Unsupported("D3D11 decoding has no ProRes".into())),
         };
         let format = if ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
@@ -294,6 +298,7 @@ impl Output {
 struct Dxva {
     engine: Engine,
     output: Output,
+    fields: fields::Deinterlacer,
 }
 
 impl Accel for Dxva {
@@ -332,16 +337,24 @@ impl Accel for Dxva {
     fn av1(&mut self, picture: &hwdec::av1::Picture) -> Result<()> {
         av1::submit(&mut self.engine, picture)
     }
+
+    fn mpeg2(&mut self, picture: &hwdec::mpeg2::Picture) -> Result<()> {
+        mpeg2::submit(&mut self.engine, picture)
+    }
+
+    fn vp8(&mut self, picture: &hwdec::vp8::Picture) -> Result<()> {
+        vp8::submit(&mut self.engine, picture)
+    }
 }
 
 /// Video decoding on the GPU through D3D11, for H.264 (up to High, 8-bit
-/// 4:2:0, progressive), HEVC (Main and Main 10), VP9 (profile 0) and AV1
-/// (Main, 8 and 10-bit 4:2:0) on any GPU whose driver decodes them. What
-/// the GPU doesn't decode, or turns down on its first pictures, goes to the
-/// CPU, as [`cpu`](Self::cpu) says: this crate's own decoders for H.264,
-/// HEVC, VP8, VP9 and AV1. VP8 always decodes on the CPU.
-/// [`with_decoder`](Self::with_decoder) picks one of the two instead, and
-/// [`decoder`](Self::decoder) says which one decodes.
+/// 4:2:0, progressive), HEVC (Main and Main 10), VP8, VP9 (profile 0), AV1
+/// (Main, 8 and 10-bit 4:2:0) and MPEG-1/MPEG-2 (4:2:0, interlaced too) on
+/// any GPU whose driver decodes them. What the GPU doesn't decode, or turns
+/// down on its first pictures, goes to the CPU, as [`cpu`](Self::cpu) says:
+/// this crate's own decoders for H.264, HEVC, VP8, VP9, AV1, MPEG-2 and
+/// ProRes. [`with_decoder`](Self::with_decoder) picks one of the two
+/// instead, and [`decoder`](Self::decoder) says which one decodes.
 ///
 /// Feed it access units, VP8 and VP9 frames as WebM holds them or AV1
 /// temporal units, with [`decode`](Self::decode), then take the
@@ -385,6 +398,8 @@ type Given = Option<(Vec<u8>, i64)>;
 /// Units at most kept while the GPU decoder is on trial.
 const TRIAL_UNITS: usize = 32;
 
+// One per decoder: the GPU side is kept inline.
+#[allow(clippy::large_enum_variant)]
 enum Inner {
     Gpu { accel: Dxva, codec: hwdec::Decoder },
     Cpu(Box<Cpu>),
@@ -565,9 +580,9 @@ impl DecodedFrame {
 impl VideoDecoder {
     /// A decoder for `codec` on `device`, which needs
     /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`: the GPU's, or the CPU's where the
-    /// GPU has none, and for VP8, MPEG-2 and ProRes the CPU's. Share the device
-    /// between threads only with its multithread protection on. Interlaced
-    /// H.264, MPEG-2 and ProRes decoded on the CPU come out deinterlaced unless
+    /// GPU has none, and for ProRes the CPU's. Share the device between
+    /// threads only with its multithread protection on. Interlaced H.264,
+    /// MPEG-2 and ProRes come out deinterlaced unless
     /// [`set_deinterlace`](Self::set_deinterlace) says otherwise. The same as
     /// [`with_decoder`](Self::with_decoder) with [`Decoder::Auto`].
     pub fn new(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
@@ -610,11 +625,12 @@ impl VideoDecoder {
             VideoCodec::Hevc => Engine::new(device, &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, "HEVC")?,
             VideoCodec::Vp9 => Engine::new(device, &D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, "VP9")?,
             VideoCodec::Av1 => Engine::new(device, &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, "AV1")?,
-            VideoCodec::Vp8 => return Err(Error::Unsupported("D3D11 decoding isn't used for VP8 here".into())),
-            VideoCodec::Mpeg2 => return Err(Error::Unsupported("D3D11 decoding isn't used for MPEG-2 here".into())),
+            VideoCodec::Vp8 => Engine::new(device, &D3D11_DECODER_PROFILE_VP8_VLD, "VP8")?,
+            VideoCodec::Mpeg2 => Engine::new(device, &D3D11_DECODER_PROFILE_MPEG2and1_VLD, "MPEG-1 and MPEG-2")?,
             VideoCodec::ProRes => return Err(Error::Unsupported("D3D11 decoding has no ProRes".into())),
         };
-        let inner = Inner::Gpu { accel: Dxva { engine, output: Output::default() }, codec: hwdec::Decoder::new(codec)? };
+        let accel = Dxva { engine, output: Output::default(), fields: Default::default() };
+        let inner = Inner::Gpu { accel, codec: hwdec::Decoder::new(codec)? };
         Ok(Self { inner, codec, device: device.clone(), record: Vec::new(), trial: None, deinterlace: true, textures: true })
     }
 
@@ -652,9 +668,10 @@ impl VideoDecoder {
         self.textures = on;
     }
 
-    /// Whether interlaced H.264, MPEG-2 and ProRes pictures the CPU decodes
-    /// come out deinterlaced, one picture a frame (the default), or as their
-    /// two fields woven together, marked [`interlaced`](DecodedFrame::interlaced).
+    /// Whether interlaced H.264, MPEG-2 and ProRes pictures come out
+    /// deinterlaced, one picture a frame (the default), or as their two
+    /// fields woven together, marked [`interlaced`](DecodedFrame::interlaced).
+    /// The GPU's MPEG-2 pictures are deinterlaced on the CPU and copied back.
     pub fn set_deinterlace(&mut self, on: bool) {
         self.deinterlace = on;
         if let Inner::Cpu(cpu) = &mut self.inner {
@@ -714,6 +731,7 @@ impl VideoDecoder {
         match &mut self.inner {
             Inner::Gpu { accel, codec } => {
                 accel.output = Output::default();
+                accel.fields.reset();
                 codec.reset();
             }
             Inner::Cpu(cpu) => cpu.decoder.reset(),
@@ -732,7 +750,7 @@ impl VideoDecoder {
                 let ready = output.ready.pop_front()?;
                 output.held = Some((ready.generation, ready.slot));
                 let (x, y, width, height) = ready.shown.area;
-                DecodedFrame {
+                let frame = DecodedFrame {
                     texture: Some(ready.texture),
                     index: ready.slot as u32,
                     x,
@@ -746,10 +764,11 @@ impl VideoDecoder {
                     primaries: ready.shown.signal.primaries,
                     transfer: ready.shown.signal.transfer,
                     bit_depth: ready.shown.bit_depth,
-                    interlaced: false,
-                    top_field_first: false,
+                    interlaced: ready.shown.interlaced,
+                    top_field_first: ready.shown.top_field_first,
                     memory: None,
-                }
+                };
+                if self.deinterlace { accel.fields.run(&self.device, frame, ready.shown.fields) } else { frame }
             }
             Inner::Cpu(cpu) => {
                 // A picture that can't go to the GPU is left out.
@@ -932,6 +951,8 @@ pub(crate) struct D3d11va {
     /// Output size, or the picture's own where 0.
     size: (u32, u32),
     shown: Vec<u8>,
+    /// For MPEG-2, whose samples may split pictures: gathers whole ones.
+    pictures: Option<Box<crate::mpeg2::Packetizer>>,
 }
 
 // SAFETY: As for `VideoDecoder`.
@@ -945,17 +966,33 @@ impl D3d11va {
             Some(device) => device.clone(),
             None => video_device()?,
         };
-        Ok(Self { decoder: VideoDecoder::gpu(&device, codec)?, reader: FrameReader::new(), size, shown: Vec::new() })
+        let decoder = VideoDecoder::gpu(&device, codec)?;
+        let pictures = (codec == VideoCodec::Mpeg2).then(|| Box::new(crate::mpeg2::Packetizer::new()));
+        Ok(Self { decoder, reader: FrameReader::new(), size, shown: Vec::new(), pictures })
     }
 
     /// Forgets every picture, for a seek.
     pub fn reset(&mut self) {
         self.decoder.reset();
+        if let Some(pictures) = &mut self.pictures {
+            pictures.reset();
+        }
     }
 
     /// Decodes one access unit in Annex B form, or with `end` outputs what's left.
     pub fn send(&mut self, data: &[u8], time: i64, end: bool) -> Result<()> {
-        if end { self.decoder.flush() } else { self.decoder.decode(data, time) }
+        let Some(pictures) = &mut self.pictures else {
+            return if end { self.decoder.flush() } else { self.decoder.decode(data, time) };
+        };
+        if end {
+            pictures.finish();
+        } else {
+            pictures.push(data, Some(time), None);
+        }
+        while let Some(p) = pictures.next() {
+            self.decoder.decode(&p.data, p.pts)?;
+        }
+        if end { self.decoder.flush() } else { Ok(()) }
     }
 
     pub fn ready(&self) -> bool {

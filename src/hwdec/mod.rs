@@ -6,6 +6,8 @@
 pub(crate) mod av1;
 pub(crate) mod h264;
 pub(crate) mod hevc;
+pub(crate) mod mpeg2;
+pub(crate) mod vp8;
 pub(crate) mod vp9;
 
 use crate::bitstream::{nal_units, Signal};
@@ -93,6 +95,14 @@ pub(crate) trait Accel {
     fn av1(&mut self, _picture: &av1::Picture) -> Result<()> {
         Err(Error::Unsupported("no GPU decoding for AV1 here".into()))
     }
+
+    fn mpeg2(&mut self, _picture: &mpeg2::Picture) -> Result<()> {
+        Err(Error::Unsupported("no GPU decoding for MPEG-2 here".into()))
+    }
+
+    fn vp8(&mut self, _picture: &vp8::Picture) -> Result<()> {
+        Err(Error::Unsupported("no GPU decoding for VP8 here".into()))
+    }
 }
 
 /// A codec's state, with how its access units are framed.
@@ -107,6 +117,8 @@ enum Codec {
     Hevc(Box<hevc::State>),
     Vp9(Box<vp9::State>),
     Av1(Box<av1::State>),
+    Mpeg2(Box<mpeg2::State>),
+    Vp8(Box<vp8::State>),
 }
 
 impl Decoder {
@@ -116,23 +128,28 @@ impl Decoder {
             VideoCodec::Hevc => Codec::Hevc(Default::default()),
             VideoCodec::Vp9 => Codec::Vp9(Default::default()),
             VideoCodec::Av1 => Codec::Av1(Default::default()),
-            VideoCodec::Vp8 => return Err(Error::Unsupported("VP8 isn't decoded through this front end".into())),
-            VideoCodec::Mpeg2 => return Err(Error::Unsupported("MPEG-2 isn't decoded through this front end".into())),
+            VideoCodec::Vp8 => Codec::Vp8(Default::default()),
+            VideoCodec::Mpeg2 => Codec::Mpeg2(Default::default()),
             VideoCodec::ProRes => return Err(Error::Unsupported("ProRes isn't decoded through this front end".into())),
         };
         Ok(Self { codec, length_size: 0 })
     }
 
     /// Takes an `avcC` or `hvcC` record: its parameter sets, and from then
-    /// on length prefixes instead of start codes; or an `av1C` record's
-    /// sequence header. VP9's record is ignored.
+    /// on length prefixes instead of start codes; an `av1C` record's
+    /// sequence header; or the MPEG-2 sequence header a container keeps
+    /// apart. VP8's and VP9's records are ignored.
     pub fn configure<A: Accel>(&mut self, accel: &mut A, record: &[u8]) -> Result<()> {
         let bad = || Error::Unsupported("bad decoder configuration record".into());
         let mut units = Vec::new();
         let length_size;
         match &mut self.codec {
-            Codec::Vp9(_) => return Ok(()),
+            Codec::Vp9(_) | Codec::Vp8(_) => return Ok(()),
             Codec::Av1(s) => return s.configure(record),
+            Codec::Mpeg2(s) => {
+                s.configure(record);
+                return Ok(());
+            }
             Codec::H264(_) => {
                 let header = record.get(..6).ok_or_else(bad)?;
                 length_size = (header[4] & 3) as usize + 1;
@@ -172,12 +189,14 @@ impl Decoder {
         Ok(())
     }
 
-    /// Decodes one access unit, one VP9 frame as WebM holds it, or one AV1
-    /// temporal unit.
+    /// Decodes one access unit, one VP8 or VP9 frame as WebM holds it, one
+    /// AV1 temporal unit, or whole MPEG-1 or MPEG-2 pictures.
     pub fn decode<A: Accel>(&mut self, accel: &mut A, data: &[u8], time: i64) -> Result<()> {
         match &mut self.codec {
             Codec::Vp9(s) => return s.decode(accel, data, time),
             Codec::Av1(s) => return s.decode(accel, data, time),
+            Codec::Mpeg2(s) => return s.decode(accel, data, time),
+            Codec::Vp8(s) => return s.decode(accel, data, time),
             _ => {}
         }
         if self.length_size == 0 {
@@ -198,7 +217,7 @@ impl Decoder {
         match &mut self.codec {
             Codec::H264(s) => s.finish(accel),
             Codec::Hevc(s) => s.finish(accel),
-            Codec::Vp9(_) | Codec::Av1(_) => Ok(()),
+            Codec::Vp9(_) | Codec::Av1(_) | Codec::Mpeg2(_) | Codec::Vp8(_) => Ok(()),
         }
     }
 
@@ -207,7 +226,8 @@ impl Decoder {
         match &mut self.codec {
             Codec::H264(s) => s.flush(accel),
             Codec::Hevc(s) => s.flush(accel),
-            Codec::Vp9(_) | Codec::Av1(_) => Ok(()),
+            Codec::Mpeg2(s) => s.flush(accel),
+            Codec::Vp9(_) | Codec::Av1(_) | Codec::Vp8(_) => Ok(()),
         }
     }
 
@@ -218,6 +238,8 @@ impl Decoder {
             Codec::Hevc(s) => s.reset(),
             Codec::Vp9(s) => s.reset(),
             Codec::Av1(s) => s.reset(),
+            Codec::Mpeg2(s) => s.reset(),
+            Codec::Vp8(s) => s.reset(),
         }
     }
 
@@ -228,7 +250,7 @@ impl Decoder {
         match &mut self.codec {
             Codec::H264(s) => s.nal(accel, nal, time),
             Codec::Hevc(s) => s.nal(accel, nal, time),
-            Codec::Vp9(_) | Codec::Av1(_) => Ok(()),
+            Codec::Vp9(_) | Codec::Av1(_) | Codec::Mpeg2(_) | Codec::Vp8(_) => Ok(()),
         }
     }
 }
@@ -271,6 +293,10 @@ pub(crate) mod tests {
         pub h264: Vec<h264::Picture>,
         pub hevc: Vec<hevc::Picture>,
         pub vp9: Vec<vp9::Picture>,
+        pub mpeg2: Vec<mpeg2::Picture>,
+        pub vp8: Vec<vp8::Picture>,
+        /// How each picture shown is.
+        pub shows: Vec<Shown>,
     }
 
     impl Accel for Recorder {
@@ -291,8 +317,9 @@ pub(crate) mod tests {
             (0..self.slots).find(|&slot| !held(slot)).ok_or_else(no_free_slot)
         }
 
-        fn output(&mut self, slot: usize, time: i64, _: Shown) {
+        fn output(&mut self, slot: usize, time: i64, shown: Shown) {
             self.shown.push((slot, time));
+            self.shows.push(shown);
         }
 
         fn h264(&mut self, picture: &h264::Picture) -> Result<()> {
@@ -307,6 +334,16 @@ pub(crate) mod tests {
 
         fn vp9(&mut self, picture: &vp9::Picture) -> Result<()> {
             self.vp9.push(picture.clone());
+            Ok(())
+        }
+
+        fn mpeg2(&mut self, picture: &mpeg2::Picture) -> Result<()> {
+            self.mpeg2.push(picture.clone());
+            Ok(())
+        }
+
+        fn vp8(&mut self, picture: &vp8::Picture) -> Result<()> {
+            self.vp8.push(picture.clone());
             Ok(())
         }
     }
