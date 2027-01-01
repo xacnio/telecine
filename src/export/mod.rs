@@ -21,10 +21,13 @@ mod windows;
 /// Cuts a part of a file and encodes it again. Every audio track is kept,
 /// with its title.
 ///
-/// On Windows the video stays on the GPU from decode to encode. On macOS
-/// and Linux [`VideoDecoder`](crate::VideoDecoder)'s decoders read it, the
-/// CPU crops, turns, scales and draws the watermark, and the GPU's encoder
-/// encodes where it has one for the codec, else a CPU encoder built in.
+/// The crate's [`Demuxer`](crate::Demuxer) reads the source and
+/// [`VideoDecoder`](crate::VideoDecoder)'s decoders decode it. On Windows
+/// the video stays on the GPU from decode to encode: the video processor
+/// crops, turns and scales it and shaders tone map HDR; Media Foundation
+/// reads only files the demuxer doesn't. On macOS and Linux the CPU crops,
+/// turns, scales and draws the watermark, and the GPU's encoder encodes
+/// where it has one for the codec, else a CPU encoder built in.
 ///
 /// ```no_run
 /// use std::time::Duration;

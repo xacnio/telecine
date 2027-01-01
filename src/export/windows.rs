@@ -1,5 +1,7 @@
-//! Exporting on the GPU: Media Foundation or NVDEC decodes, the video
-//! processor crops, turns and scales, and a GPU or CPU encoder encodes.
+//! Exporting on the GPU: the crate's demuxer reads and `VideoDecoder`
+//! decodes into textures (Media Foundation or NVDEC when asked for, or
+//! for files the demuxer doesn't read), the video processor crops, turns,
+//! scales and tone maps, and a GPU or CPU encoder encodes.
 
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -16,7 +18,7 @@ use super::audio::{self, CHANNELS, SAMPLE_RATE};
 use super::{container_for, output_size, Export, ExportStats, Rotation};
 use crate::codec::AudioCodec;
 use crate::clock::HNS_PER_SEC;
-use crate::convert::Converter;
+use crate::convert::{Converter, Samples, ToneMap};
 use crate::encode::sound::SoundEncoder;
 use crate::encode::video::VideoConfig;
 use crate::encode::ActiveEncoder;
@@ -31,6 +33,8 @@ use crate::output::Outputs;
 use crate::overlay::Overlay;
 use crate::reader::{self, Frame, Reader, StreamKind};
 use crate::recorder::describe;
+use crate::video_reader::VideoReader;
+use crate::{DecodedFrame, FrameReader};
 
 impl Export {
     pub(super) fn export(self, mut progress: impl FnMut(f64) -> bool) -> Result<ExportStats> {
@@ -46,6 +50,10 @@ impl Export {
             return Err(Error::Unsupported("an empty range".into()));
         }
         let fps = source_video.fps.round().max(1.0) as u32;
+        let gpu = Gpu::new()?;
+        let mut video = Video::open(&self.source, &gpu, self.decoder)?;
+        // Pixels that aren't square become square ones.
+        let aspect = video.pixel_aspect(&self.source)?;
         let (mut shown_w, mut shown_h) = match self.crop {
             Some((x, y, w, h)) => {
                 let (x, y) = (x.min(source_video.width.saturating_sub(2)), y.min(source_video.height.saturating_sub(2)));
@@ -53,8 +61,6 @@ impl Export {
             }
             None => (source_video.width, source_video.height),
         };
-        // Pixels that aren't square become square ones.
-        let aspect = media::pixel_aspect(&self.source);
         if let Some((num, den)) = aspect {
             shown_w = ((shown_w as u64 * num as u64 + den as u64 / 2) / den as u64).max(2) as u32;
         }
@@ -67,16 +73,18 @@ impl Export {
             Some(container) => container,
             None => container_for(&self.target)?,
         };
-        let gpu = Gpu::new()?;
-        let mut video = Video::open(&self.source, &gpu, self.decoder)?;
-        // Frame times count from the first frame shown, as on macOS and Linux.
-        let origin = media::first_shown(&self.source);
         let picture = (source_video.width, source_video.height);
 
         // The crate's demuxer and decoders read the audio, as on macOS and
         // Linux; Media Foundation only what the demuxer can't read.
         let names = info.audio.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
-        let demuxed = audio::audio_tracks(&self.source).and_then(|tracks| Ok((tracks, audio::video_origin(&self.source)?)));
+        let demuxed = audio::audio_tracks(&self.source).and_then(|tracks| {
+            let origin = match &video {
+                Video::Own(reader) => reader.origin(),
+                _ => audio::video_origin(&self.source)?,
+            };
+            Ok((tracks, origin))
+        });
         let mut audio = match demuxed {
             Ok((tracks, demuxer_origin)) => {
                 let copies = tracks.iter().any(|t| self.loudness.is_none() && audio::copies_as(t, self.audio_codec));
@@ -89,6 +97,8 @@ impl Export {
             }
             Err(_) => {
                 container.check(self.codec, (!info.audio.is_empty()).then_some(self.audio_codec))?;
+                // Audio times count from the first frame shown on Media Foundation's clock.
+                let origin = media::first_shown(&self.source);
                 Audio::Media(MediaAudio::open(&self, &names, origin, (start, end))?)
             }
         };
@@ -127,15 +137,45 @@ impl Export {
 
         let frame_hns = HNS_PER_SEC / fps as i64;
         let mut uploaded: Option<(ID3D11Texture2D, (u32, u32))> = None;
+        let mut readback = FrameReader::new();
+        let mut tone_map: Option<ToneMap> = None;
         let mut frames = 0u64;
         let mut cancelled = false;
         let mut last_time = -1;
-        let video_result = (|| -> Result<()> {
+        let video_result = std::thread::scope(|scope| -> Result<()> {
             if start > 0 {
                 video.seek(start)?;
             }
-            while let Some(decoded) = video.read()? {
-                let time = decoded.time() - origin;
+            // The CPU's decoding runs beside the rest, as on macOS and Linux.
+            // GPU pictures stay here: their surfaces go back to the decoder
+            // as the next ones are read.
+            let (decoded_tx, decoded_rx) = mpsc::sync_channel::<Result<Sent>>(1);
+            let mut direct = None;
+            if !matches!(&video, Video::Own(reader) if reader.is_cpu()) {
+                direct = Some(&mut video);
+            } else if let Video::Own(reader) = &mut video {
+                scope.spawn(move || {
+                    loop {
+                        let next = reader.read().transpose();
+                        let last = !matches!(next, Some(Ok(_)));
+                        if next.is_none_or(|next| decoded_tx.send(next.map(Sent)).is_err()) || last {
+                            break;
+                        }
+                    }
+                });
+            }
+            loop {
+                let decoded = match &mut direct {
+                    Some(video) => match video.read()? {
+                        Some(decoded) => decoded,
+                        None => break,
+                    },
+                    None => match decoded_rx.recv() {
+                        Ok(next) => Decoded::Own(next?.0),
+                        Err(_) => break,
+                    },
+                };
+                let time = decoded.time();
                 if time >= end {
                     break;
                 }
@@ -147,6 +187,31 @@ impl Export {
                 last_time = pts;
                 let (ticket, slot) = acquire(&encoder)?;
                 match decoded {
+                    Decoded::Own(frame) => {
+                        let (size, samples) = ((frame.width, frame.height), own_samples(&frame));
+                        let area = (frame.x, frame.y, frame.width, frame.height);
+                        if frame.is_hdr() && frame.bit_depth > 8 {
+                            let tone_map = match &mut tone_map {
+                                Some(tone_map) => tone_map,
+                                None => tone_map.insert(ToneMap::new(&gpu.device)?),
+                            };
+                            let hlg = frame.transfer == 18;
+                            let sdr = tone_map.run(&frame.texture, frame.index, area, hlg, frame.full_range)?;
+                            converter.convert_picture(&sdr, 0, (0, 0, size.0 & !1, size.1 & !1), Samples::BT709, slot)?;
+                        } else if converter.takes(samples, size)? {
+                            converter.convert_picture(&frame.texture, frame.index, area, samples, slot)?;
+                        } else {
+                            // What the video processor can't read the CPU
+                            // narrows to 8 bits.
+                            let nv12 = readback.nv12(&frame)?;
+                            let texture = upload(&gpu, &nv12, frame.width, frame.height, &mut uploaded)?;
+                            let samples = match frame.is_hdr() {
+                                true => Samples::BT709,
+                                false => Samples::of(8, frame.matrix, frame.transfer, frame.full_range),
+                            };
+                            converter.convert_picture(&texture, 0, (0, 0, frame.width, frame.height), samples, slot)?;
+                        }
+                    }
                     Decoded::Media(sample, _) => match reader::frame_of(sample)? {
                         Frame::Gpu(texture, slice) => converter.convert_decoded(&texture, slice, picture, slot)?,
                         Frame::Memory(sample) => {
@@ -154,7 +219,7 @@ impl Export {
                             converter.convert_decoded(&texture, 0, picture, slot)?;
                         }
                     },
-                    Decoded::Nvdec(frame) => {
+                    Decoded::Nvdec(frame, _) => {
                         let texture = upload(&gpu, frame.data, frame.stride(), frame.rows(), &mut uploaded)?;
                         converter.convert_decoded(&texture, 0, picture, slot)?;
                     }
@@ -170,7 +235,7 @@ impl Export {
                 }
             }
             Ok(())
-        })();
+        });
         let finished = encoder.finish();
         let audio_result = audio.join();
         let written = writer.join().map_err(|_| Error::Stopped("the file writer"))?;
@@ -413,31 +478,55 @@ fn read_cut(
     Ok(())
 }
 
-/// The source video, decoded by Media Foundation, or by NVDEC, D3D11 or the CPU.
+/// A picture the CPU decoded, handed to the export's thread. Its texture
+/// is one of several the decoder writes in turn, and the one-picture queue
+/// keeps it from coming round again before the picture is converted.
+struct Sent(DecodedFrame);
+
+// SAFETY: The texture's device has its multithread protection on.
+unsafe impl Send for Sent {}
+
+/// How the video processor reads a picture of `VideoDecoder`.
+fn own_samples(frame: &DecodedFrame) -> Samples {
+    Samples::of(frame.bit_depth, frame.matrix, frame.transfer, frame.full_range)
+}
+
+/// The source video: read by the crate's demuxer and decoded into textures
+/// by `VideoDecoder`, or read by Media Foundation and decoded by it or by
+/// NVDEC, D3D11 or the CPU. Frame times count from the first frame shown,
+/// as on macOS and Linux; the two readers' clocks differ, so each takes
+/// its own first frame's time.
 enum Video {
-    Media(Reader, u32),
-    Nvdec(NvdecReader),
+    Own(Box<VideoReader>),
+    Media(Reader, u32, i64),
+    Nvdec(NvdecReader, i64),
 }
 
 /// A frame of [`Video`].
 enum Decoded<'a> {
+    Own(DecodedFrame),
     Media(windows::Win32::Media::MediaFoundation::IMFSample, i64),
-    Nvdec(Nv12<'a>),
+    Nvdec(Nv12<'a>, i64),
 }
 
 impl Decoded<'_> {
+    /// The time from the first frame shown.
     fn time(&self) -> i64 {
         match self {
+            Self::Own(frame) => frame.time,
             Self::Media(_, time) => *time,
-            Self::Nvdec(frame) => frame.time,
+            Self::Nvdec(frame, origin) => frame.time - origin,
         }
     }
 }
 
 impl Video {
-    /// Media Foundation decodes on `gpu` unless `decoder` says otherwise; with
-    /// [`Decoder::Auto`], the GPU decoders take what it has no decoder for.
+    /// The crate's demuxer and `VideoDecoder` read it on `gpu` unless
+    /// `decoder` asks for Media Foundation or NVDEC. With [`Decoder::Auto`],
+    /// Media Foundation takes what the demuxer or the decoders don't read,
+    /// then the GPU decoders what Media Foundation can read but not decode.
     fn open(path: &Path, gpu: &Gpu, decoder: Decoder) -> Result<Self> {
+        let own = || VideoReader::open_on(path, decoder, &gpu.device).map(|reader| Self::Own(Box::new(reader)));
         let media = || -> Result<Self> {
             let reader = Reader::open_gpu(path, &gpu.manager)?;
             let stream = reader
@@ -448,30 +537,53 @@ impl Video {
                 .index;
             reader.select(&[stream])?;
             reader.video_as_nv12(stream)?;
-            Ok(Self::Media(reader, stream))
+            Ok(Self::Media(reader, stream, media::first_shown(path)))
         };
-        let gpu_decoder = |kind| NvdecReader::open(path, Some(&gpu.device), (0, 0), kind).map(Self::Nvdec);
+        let gpu_decoder = |kind| {
+            NvdecReader::open(path, Some(&gpu.device), (0, 0), kind).map(|r| Self::Nvdec(r, media::first_shown(path)))
+        };
         match decoder {
             Decoder::MediaFoundation => media(),
-            Decoder::Nvdec | Decoder::D3d11va | Decoder::Cpu => gpu_decoder(decoder),
-            Decoder::Auto => media().or_else(|first| {
-                gpu_decoder(Decoder::Auto)
-                    .map_err(|second| Error::Unsupported(format!("no decoder for the video: {first}; {second}")))
+            Decoder::Nvdec => gpu_decoder(decoder),
+            Decoder::D3d11va | Decoder::Cpu => own(),
+            Decoder::Auto => own().or_else(|first| {
+                media().or_else(|second| {
+                    gpu_decoder(Decoder::Auto).map_err(|third| {
+                        let why = format!("{first}; Media Foundation: {second}; {third}");
+                        Error::Unsupported(format!("no decoder for the video: {why}"))
+                    })
+                })
             }),
         }
     }
 
+    /// The width and height of the video's pixels, when they aren't square:
+    /// as the first frame says, or Media Foundation.
+    fn pixel_aspect(&mut self, path: &Path) -> Result<Option<(u32, u32)>> {
+        let Self::Own(reader) = self else { return Ok(media::pixel_aspect(path)) };
+        let (num, den) = reader.read()?.map_or((1, 1), |frame| frame.sample_aspect);
+        reader.seek(0)?;
+        Ok((num > 0 && den > 0 && num != den).then_some((num, den)))
+    }
+
+    /// Goes to the keyframe at or before `time` from the first frame. Media
+    /// Foundation goes that far before it on its own clock, as it lands
+    /// loosely in MPEG streams.
     fn seek(&mut self, time: i64) -> Result<()> {
         match self {
-            Self::Media(reader, _) => reader.seek(time),
-            Self::Nvdec(reader) => reader.seek(time),
+            Self::Own(reader) => reader.seek(time),
+            Self::Media(reader, ..) => reader.seek(time),
+            Self::Nvdec(reader, _) => reader.seek(time),
         }
     }
 
     fn read(&mut self) -> Result<Option<Decoded<'_>>> {
         Ok(match self {
-            Self::Media(reader, stream) => reader.read(*stream)?.map(|d| Decoded::Media(d.sample, d.time)),
-            Self::Nvdec(reader) => reader.read()?.map(Decoded::Nvdec),
+            Self::Own(reader) => reader.read()?.map(Decoded::Own),
+            Self::Media(reader, stream, origin) => {
+                reader.read(*stream)?.map(|d| Decoded::Media(d.sample, d.time - *origin))
+            }
+            Self::Nvdec(reader, origin) => reader.read()?.map(|frame| Decoded::Nvdec(frame, *origin)),
         })
     }
 }

@@ -1,5 +1,7 @@
-//! Probing, thumbnails, animations and waveforms through Media Foundation,
-//! with the GPU decoders where it has none.
+//! Probing, thumbnails, animations and waveforms on Windows: the crate's
+//! own demuxer and decoders, as on macOS and Linux, then Media Foundation
+//! for files they don't read, such as AVI and ASF, or codecs they don't
+//! decode.
 
 use std::ops::Range;
 use std::path::Path;
@@ -8,7 +10,9 @@ use std::time::Duration;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::GUID;
 
-use super::{container_of, fragmented_duration, rate_of, track_names, AudioInfo, Columns, MediaInfo, Ticks, VideoInfo};
+use super::{
+    container_of, fragmented_duration, portable, rate_of, track_names, AudioInfo, Columns, MediaInfo, Ticks, VideoInfo,
+};
 use crate::clock::HNS_PER_SEC;
 use crate::error::{Error, Result};
 use crate::image::Picture;
@@ -16,9 +20,36 @@ use crate::mf;
 use crate::nvdec::{Decoder, NvdecReader};
 use crate::reader::{self, Reader, StreamDesc, StreamKind};
 
+/// The crate's own reading, or Media Foundation's where that fails.
+fn either<T>(own: impl FnOnce() -> Result<T>, media: impl FnOnce() -> Result<T>) -> Result<T> {
+    own().or_else(|first| media().map_err(|second| both(&first, &second)))
+}
+
+/// Why neither the crate nor Media Foundation read a file.
+fn both(own: &Error, media: &Error) -> Error {
+    Error::Unsupported(format!("{}; Media Foundation: {}", reason(own), reason(media)))
+}
+
+fn reason(err: &Error) -> String {
+    match err {
+        Error::Unsupported(why) => why.clone(),
+        err => err.to_string(),
+    }
+}
+
 /// Reads what `path` holds without decoding it.
 pub fn probe(path: impl AsRef<Path>) -> Result<MediaInfo> {
     let path = path.as_ref();
+    match portable::probe(path) {
+        Ok(info) if info.video.is_some() => Ok(info),
+        // Video the demuxer has no codec for, as in AVI or ASF.
+        Ok(info) => Ok(media_probe(path).ok().filter(|media| media.video.is_some()).unwrap_or(info)),
+        Err(first) => media_probe(path).map_err(|second| both(&first, &second)),
+    }
+}
+
+/// [`probe`] through Media Foundation.
+fn media_probe(path: &Path) -> Result<MediaInfo> {
     mf::com_any();
     let reader = Reader::open(path)?;
     let mut duration = length(path, &reader).unwrap_or(0).max(0);
@@ -71,12 +102,25 @@ pub fn probe(path: impl AsRef<Path>) -> Result<MediaInfo> {
 /// Saves the frame shown at `at` (the first frame if `at` is past the end) as
 /// a `width` pixels wide picture, keeping the aspect ratio. The format follows
 /// `out`'s extension: `.jpg`, `.png` or `.bmp`.
-/// Media Foundation decodes it, or a GPU decoder where it has none.
+/// The GPU's decoder decodes it, or the CPU's where the GPU has none.
 pub fn thumbnail(path: impl AsRef<Path>, at: Duration, width: u32, out: impl AsRef<Path>) -> Result<()> {
     thumbnail_with(path.as_ref(), at, width, Decoder::Auto)?.save(out.as_ref())
 }
 
 pub(crate) fn thumbnail_with(path: &Path, at: Duration, width: u32, decoder: Decoder) -> Result<Picture> {
+    match decoder {
+        Decoder::Auto => {
+            let own = || portable::thumbnail_with(path, at, width, decoder);
+            either(own, || media_thumbnail_with(path, at, width, decoder))
+        }
+        Decoder::D3d11va | Decoder::Cpu => portable::thumbnail_with(path, at, width, decoder),
+        Decoder::MediaFoundation | Decoder::Nvdec => media_thumbnail_with(path, at, width, decoder),
+    }
+}
+
+/// A thumbnail read by Media Foundation, and decoded by it or a GPU
+/// decoder where it has none.
+fn media_thumbnail_with(path: &Path, at: Duration, width: u32, decoder: Decoder) -> Result<Picture> {
     mf::com_any();
     let reader = Reader::open(path)?;
     let stream = video_stream(&reader)?;
@@ -256,8 +300,13 @@ fn gpu_thumbnail(path: &Path, size: (u32, u32), target: i64, origin: i64, kind: 
 /// previews.
 pub fn thumbnail_sheet(path: impl AsRef<Path>, columns: u32, rows: u32, width: u32, out: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
-    mf::com_any();
-    let duration = length(path, &Reader::open(path)?).unwrap_or(0).max(0);
+    let duration = either(
+        || portable::length(path),
+        || {
+            mf::com_any();
+            Ok(length(path, &Reader::open(path)?).unwrap_or(0).max(0))
+        },
+    )?;
     super::sheet(duration, (columns, rows), width, out.as_ref(), |at, tile| thumbnail_with(path, at, tile, Decoder::Auto))
 }
 
@@ -269,7 +318,15 @@ pub fn thumbnail_sheet(path: impl AsRef<Path>, columns: u32, rows: u32, width: u
 /// each frame also keeping only what changed. Frames are held in memory
 /// until they are encoded, so keep it short: past 1 GB of frames it fails.
 pub fn animation(path: impl AsRef<Path>, range: Option<Range<Duration>>, width: u32, fps: u32, out: impl AsRef<Path>) -> Result<()> {
-    let path = path.as_ref();
+    let (path, out) = (path.as_ref(), out.as_ref());
+    either(
+        || portable::animation(path, range.clone(), width, fps, out),
+        || media_animation(path, range.clone(), width, fps, out),
+    )
+}
+
+/// [`animation`] through Media Foundation, and a GPU decoder where it has none.
+fn media_animation(path: &Path, range: Option<Range<Duration>>, width: u32, fps: u32, out: &Path) -> Result<()> {
     mf::com_any();
     let fps = fps.clamp(1, 50);
     let reader = Reader::open(path)?;
@@ -336,7 +393,7 @@ pub fn animation(path: impl AsRef<Path>, range: Option<Range<Duration>>, width: 
         gpu(&mut counting).map_err(|second| Error::Unsupported(format!("no decoder for the video: {first}; {second}")))?;
     }
     let frames = ticks.finish()?;
-    super::save_animation(frames, (width, height), fps, out.as_ref())
+    super::save_animation(frames, (width, height), fps, out)
 }
 
 /// Draws the first audio track (or `range` of it) as white bars on a
@@ -349,8 +406,16 @@ pub fn waveform(
     height: u32,
     out: impl AsRef<Path>,
 ) -> Result<()> {
+    let (path, out) = (path.as_ref(), out.as_ref());
+    either(
+        || portable::waveform(path, range.clone(), width, height, out),
+        || media_waveform(path, range.clone(), width, height, out),
+    )
+}
+
+/// [`waveform`] through Media Foundation.
+fn media_waveform(path: &Path, range: Option<Range<Duration>>, width: u32, height: u32, out: &Path) -> Result<()> {
     mf::com_any();
-    let path = path.as_ref();
     let (stream, duration) = {
         let reader = Reader::open(path)?;
         let stream = reader
@@ -368,7 +433,7 @@ pub fn waveform(
         return Err(Error::Unsupported("an empty range".into()));
     }
     let columns = Columns { start, end, width };
-    super::draw_waveform(columns, height, out.as_ref(), |slice| {
+    super::draw_waveform(columns, height, out, |slice| {
         mf::com_any();
         levels(path, stream, &columns, slice)
     })
@@ -470,4 +535,3 @@ fn codec_name(subtype: &GUID) -> String {
         format!("{:#x}", subtype.data1)
     }
 }
-

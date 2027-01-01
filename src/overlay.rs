@@ -225,6 +225,6 @@ impl Overlay {
 }
 
 /// A compiler blob's bytes.
-unsafe fn blob(blob: &ID3DBlob) -> Vec<u8> {
+pub(crate) unsafe fn blob(blob: &ID3DBlob) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()).to_vec() }
 }

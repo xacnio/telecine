@@ -482,7 +482,7 @@ unsafe impl Send for VideoDecoder {}
 /// A decoded picture: one slice of an NV12 or P010 texture array.
 ///
 /// The surface stays the picture's until the next
-/// [`VideoDecoder::receive`]; copy or draw it before then.
+/// [`VideoDecoder::receive`] that returns one; copy or draw it before then.
 pub struct DecodedFrame {
     /// The decoder's texture array: NV12, or P010 when `bit_depth` is 10.
     pub texture: ID3D11Texture2D,
@@ -657,10 +657,8 @@ impl VideoDecoder {
         let frame = match &mut self.inner {
             Inner::Gpu { accel, .. } => {
                 let output = &mut accel.output;
-                let Some(ready) = output.ready.pop_front() else {
-                    output.held = None;
-                    return None;
-                };
+                // The last picture handed out stays until another is.
+                let ready = output.ready.pop_front()?;
                 output.held = Some((ready.generation, ready.slot));
                 let (x, y, width, height) = ready.shown.area;
                 DecodedFrame {
@@ -784,7 +782,7 @@ impl FrameReader {
 
     /// Copies a frame's visible area into tight 8-bit NV12 bytes; HDR is
     /// tone mapped to BT.709.
-    fn nv12(&mut self, frame: &DecodedFrame) -> Result<Vec<u8>> {
+    pub(crate) fn nv12(&mut self, frame: &DecodedFrame) -> Result<Vec<u8>> {
         // SAFETY: Interface queries on a live texture.
         let (device, context) = unsafe {
             let device = frame.texture.GetDevice()?;
@@ -907,7 +905,7 @@ fn reason(err: &Error) -> String {
 }
 
 /// A device on the default GPU with video support and its own locking.
-fn video_device() -> Result<ID3D11Device> {
+pub(crate) fn video_device() -> Result<ID3D11Device> {
     let mut made = None;
     // SAFETY: Plain device creation; the out pointer is valid.
     unsafe {
@@ -928,6 +926,27 @@ fn video_device() -> Result<ID3D11Device> {
     // SAFETY: Turns on the device's own locking.
     let _ = unsafe { device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true) };
     Ok(device)
+}
+
+/// A device every thread may use, as its own locking is on.
+struct Shared(ID3D11Device);
+
+// SAFETY: D3D11 devices are free-threaded; the immediate context has its lock on.
+unsafe impl Send for Shared {}
+
+/// A [`video_device`] kept for the process, for thumbnails and other short
+/// reads one after another, and made again if the GPU was reset. It is
+/// never released, so it doesn't go while the process ends.
+pub(crate) fn shared_device() -> Result<ID3D11Device> {
+    static DEVICE: std::sync::Mutex<Option<Shared>> = std::sync::Mutex::new(None);
+    let mut device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: A state query on a live device.
+    if let Some(Shared(device)) = &*device
+        && unsafe { device.GetDeviceRemovedReason() }.is_ok()
+    {
+        return Ok(device.clone());
+    }
+    Ok(device.insert(Shared(video_device()?)).0.clone())
 }
 
 #[cfg(test)]
@@ -1188,7 +1207,7 @@ pub(crate) mod tests {
     }
 
     /// A device on the CPU's software rasterizer, which decodes no video.
-    fn warp_device() -> ID3D11Device {
+    pub(crate) fn warp_device() -> ID3D11Device {
         let mut made = None;
         // SAFETY: Plain device creation; the out pointer is valid.
         unsafe {

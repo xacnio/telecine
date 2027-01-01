@@ -8,7 +8,6 @@ use crate::clock::HNS_PER_SEC;
 use crate::error::{Error, Result};
 use crate::image::Picture;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod portable;
 #[cfg(windows)]
 mod windows;
@@ -350,6 +349,32 @@ pub(crate) fn read_moov(path: &Path) -> std::io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program stream of MPEG-2 video and DTS sound, as DVDs have, reads
+    /// through the crate's own demuxer and decoders on every system.
+    #[test]
+    fn reads_a_program_stream_with_dts() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/media/testdata/dts.vob");
+        let info = probe(&path).unwrap();
+        let video = info.video.unwrap();
+        assert_eq!((video.codec.as_str(), video.width, video.height, video.fps.round()), ("mpeg2video", 96, 64, 25.0));
+        assert_eq!(info.audio.iter().map(|a| (a.codec.as_str(), a.channels)).collect::<Vec<_>>(), [("dts", 2)]);
+        assert!((info.duration.as_secs_f64() - 0.6).abs() < 0.05, "{:?}", info.duration);
+        let dir = std::env::temp_dir().join(format!("telecine-dts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        thumbnail(&path, Duration::from_millis(300), 48, dir.join("thumb.png")).unwrap();
+        let thumb = Picture::open(&dir.join("thumb.png")).unwrap();
+        assert_eq!((thumb.width, thumb.height), (48, 32));
+        waveform(&path, None, 60, 20, dir.join("wave.png")).unwrap();
+        // The tone fills the whole length.
+        let wave = Picture::open(&dir.join("wave.png")).unwrap();
+        let drawn = (0..60).filter(|x| (0..20).any(|y| wave.pixels[(y * 60 + x) * 4 + 3] > 0)).count();
+        assert!(drawn >= 58, "{drawn} columns drawn");
+        animation(&path, None, 48, 10, dir.join("clip.gif")).unwrap();
+        // Ticks from 0 to 0.6 s: with its sound the file lasts a little longer.
+        assert_eq!(crate::Animation::open(dir.join("clip.gif")).unwrap().frames.len(), 7);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Probes every file in `TC_MEDIA_DIR` and writes its thumbnail and waveform next to it.
     #[test]

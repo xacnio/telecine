@@ -1,22 +1,20 @@
-//! A file's first video track decoded in display order, with seeking: what
-//! Windows' NVDEC reader does for exports and thumbnails, over the
-//! [`Demuxer`] and a [`VideoDecoder`].
+//! A file's first video track decoded in display order, with seeking, for
+//! exports, thumbnails and animations: the [`Demuxer`] and a
+//! [`VideoDecoder`], whose pictures on Windows are GPU textures.
 
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::video_decode::{DecodedFrame, Decoder, VideoDecoder};
-use crate::{Demuxer, TrackKind, VideoCodec};
+use crate::{DecodedFrame, Decoder, Demuxer, TrackKind, VideoCodec, VideoDecoder};
+#[cfg(windows)]
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 pub(crate) struct VideoReader {
     path: PathBuf,
     demuxer: Demuxer<BufReader<File>>,
     track: u32,
-    codec: VideoCodec,
-    /// The visible size the track states.
-    size: (u32, u32),
     decoder: VideoDecoder,
     /// Time of the first frame shown on the packets' clock; frame times
     /// count from it.
@@ -28,7 +26,36 @@ pub(crate) use crate::demuxer::{first_shown, open_demuxer};
 
 impl VideoReader {
     /// Opens the first video track of `path` with `kind`'s decoder.
+    #[cfg(not(windows))]
     pub fn open(path: &Path, kind: Decoder) -> Result<Self> {
+        Self::with(path, |codec| VideoDecoder::with_decoder(codec, kind))
+    }
+
+    /// Opens the first video track of `path` with `kind`'s decoder on a
+    /// device of the default GPU the process keeps.
+    #[cfg(windows)]
+    pub fn open(path: &Path, kind: Decoder) -> Result<Self> {
+        Self::with(path, |codec| Self::decoder(kind, &crate::d3d11va::shared_device()?, codec))
+    }
+
+    /// Opens the first video track of `path` with `kind`'s decoder, its
+    /// pictures textures on `device`: the GPU's decoder, then the CPU's, or
+    /// the CPU's alone. Media Foundation and NVDEC are not read here.
+    #[cfg(windows)]
+    pub fn open_on(path: &Path, kind: Decoder, device: &ID3D11Device) -> Result<Self> {
+        Self::with(path, |codec| Self::decoder(kind, device, codec))
+    }
+
+    #[cfg(windows)]
+    fn decoder(kind: Decoder, device: &ID3D11Device, codec: VideoCodec) -> Result<VideoDecoder> {
+        match kind {
+            Decoder::Auto | Decoder::D3d11va => VideoDecoder::new(device, codec),
+            Decoder::Cpu => VideoDecoder::cpu(device, codec),
+            _ => Err(Error::Unsupported(format!("{kind:?} doesn't read through the demuxer"))),
+        }
+    }
+
+    fn with(path: &Path, decoder: impl FnOnce(VideoCodec) -> Result<VideoDecoder>) -> Result<Self> {
         let demuxer = open_demuxer(path)?;
         let track = demuxer
             .tracks()
@@ -36,9 +63,9 @@ impl VideoReader {
             .find(|t| matches!(t.kind, TrackKind::Video { .. }))
             .ok_or(Error::Unsupported("the file has no video".into()))?
             .clone();
-        let TrackKind::Video { codec, width, height } = track.kind else { unreachable!() };
+        let TrackKind::Video { codec, .. } = track.kind else { unreachable!() };
         let origin = first_shown(path, track.id)?;
-        let mut decoder = VideoDecoder::with_decoder(codec, kind)?;
+        let mut decoder = decoder(codec)?;
         if !track.config.is_empty() {
             decoder.configure(&track.config)?;
         }
@@ -46,22 +73,16 @@ impl VideoReader {
             path: path.to_path_buf(),
             demuxer,
             track: track.id,
-            codec,
-            size: (width, height),
             decoder,
             origin,
             ended: false,
         })
     }
 
-    /// The visible size the track states, 0 where it doesn't.
-    pub fn size(&self) -> (u32, u32) {
-        self.size
-    }
-
-    /// The video's codec.
-    pub fn codec(&self) -> VideoCodec {
-        self.codec
+    /// Whether the CPU decodes, rather than the GPU.
+    #[cfg(windows)]
+    pub fn is_cpu(&self) -> bool {
+        self.decoder.is_cpu()
     }
 
     /// The time of the first frame shown, on the packets' clock.
@@ -90,7 +111,8 @@ impl VideoReader {
     }
 
     /// The next frame in display order, timed from the first frame; `None`
-    /// at the end.
+    /// at the end. On Windows a GPU picture stays on its surface until the
+    /// next one is read.
     pub fn read(&mut self) -> Result<Option<DecodedFrame>> {
         loop {
             if let Some(mut frame) = self.decoder.receive() {

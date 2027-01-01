@@ -187,7 +187,7 @@ mod session;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod video_decode;
 // A file's video decoded frame by frame, for exports and thumbnails.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod video_reader;
 
 pub use animation::{Animation, AnimationFrame};

@@ -1,5 +1,6 @@
-//! Probing, thumbnails, animations and waveforms on macOS and Linux, over
-//! the [`Demuxer`](crate::Demuxer), the video decoders and the audio decoder.
+//! Probing, thumbnails, animations and waveforms over the
+//! [`Demuxer`](crate::Demuxer), the video decoders and the audio decoder;
+//! Windows falls back to Media Foundation for what these don't read.
 
 use std::ops::Range;
 use std::path::Path;
@@ -10,9 +11,8 @@ use crate::clock::HNS_PER_SEC;
 use crate::codec::{AudioCodec, VideoCodec};
 use crate::error::{Error, Result};
 use crate::image::Picture;
-use crate::video_decode::{DecodedFrame, Decoder, FrameReader};
 use crate::video_reader::{first_shown, open_demuxer, shown_size, VideoReader};
-use crate::{AudioDecoder, Demuxer, Track, TrackKind};
+use crate::{AudioDecoder, DecodedFrame, Decoder, Demuxer, FrameReader, Track, TrackKind};
 
 /// Video packets whose times give the frame rate.
 const RATE_PACKETS: usize = 240;
@@ -123,6 +123,7 @@ fn stated_length(path: &Path, stated: Option<i64>) -> Option<i64> {
 /// a `width` pixels wide picture, keeping the aspect ratio. The format follows
 /// `out`'s extension: `.jpg`, `.png` or `.bmp`.
 /// The GPU's decoder decodes it, or the CPU's where the GPU has none.
+#[cfg(not(windows))]
 pub fn thumbnail(path: impl AsRef<Path>, at: Duration, width: u32, out: impl AsRef<Path>) -> Result<()> {
     thumbnail_with(path.as_ref(), at, width, Decoder::Auto)?.save(out.as_ref())
 }
@@ -159,13 +160,20 @@ pub(crate) fn thumbnail_with(path: &Path, at: Duration, width: u32, decoder: Dec
 /// picture at most `width` pixels wide, in reading order, and saves it to `out`
 /// (`.jpg`, `.png` or `.bmp`): a contact sheet, or the sprites of a seek bar's
 /// previews.
+#[cfg(not(windows))]
 pub fn thumbnail_sheet(path: impl AsRef<Path>, columns: u32, rows: u32, width: u32, out: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
-    let duration = match stated_length(path, open_demuxer(path)?.duration()) {
+    let duration = length(path)?;
+    let thumbnail = |at, tile| thumbnail_with(path, at, tile, Decoder::Auto);
+    super::sheet(duration, (columns, rows), width, out.as_ref(), thumbnail)
+}
+
+/// How long `path` plays, 100 ns: as its container says, else as probed.
+pub(super) fn length(path: &Path) -> Result<i64> {
+    Ok(match stated_length(path, open_demuxer(path)?.duration()) {
         Some(duration) => duration,
         None => (probe(path)?.duration.as_nanos() / 100) as i64,
-    };
-    super::sheet(duration, (columns, rows), width, out.as_ref(), |at, tile| thumbnail_with(path, at, tile, Decoder::Auto))
+    })
 }
 
 /// Saves `range` of the video (all of it without one) as a looping animated

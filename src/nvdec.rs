@@ -39,25 +39,29 @@ unsafe extern "C" {
     fn tc_nvdec_close(session: *mut Session);
 }
 
-/// Which decoder reads the video.
+/// Which decoder reads the video, for exports and the media tools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Decoder {
-    /// Media Foundation, or for what it can't decode NVDEC, D3D11 video
-    /// decoding and the CPU in turn.
+    /// The crate's demuxer and [`VideoDecoder`](crate::VideoDecoder), as
+    /// [`D3d11va`](Self::D3d11va); Media Foundation for files the demuxer
+    /// doesn't read, such as AVI and ASF, or video it has no decoder for,
+    /// then NVDEC, D3D11 and the CPU for what Media Foundation reads but
+    /// doesn't decode.
     #[default]
     Auto,
     /// Media Foundation only.
     MediaFoundation,
-    /// NVIDIA GPUs only: H.264, HEVC and AV1, 8-bit 4:2:0. Frames pass
-    /// through system memory on their way to the encoder.
+    /// NVIDIA GPUs only: H.264, HEVC and AV1, 8-bit 4:2:0, in files Media
+    /// Foundation reads. Frames pass through system memory on their way to
+    /// the encoder.
     Nvdec,
-    /// D3D11 video decoding on any GPU: H.264 (8-bit 4:2:0, progressive),
-    /// HEVC (Main and Main 10), VP9 (profile 0) and AV1 (Main); then the CPU
-    /// for what the GPU doesn't decode, VP8 always. Frames pass through
-    /// system memory like NVDEC's.
+    /// The crate's demuxer, then D3D11 video decoding on any GPU: H.264
+    /// (8-bit 4:2:0, progressive), HEVC (Main and Main 10), VP9 (profile 0)
+    /// and AV1 (Main); then the CPU for what the GPU doesn't decode, VP8
+    /// and MPEG-2 always. Frames stay on the GPU.
     D3d11va,
     /// The CPU only, with the decoders of [`VideoDecoder::cpu`](crate::VideoDecoder::cpu):
-    /// this crate's own for H.264, HEVC, VP8, VP9 and AV1.
+    /// this crate's own for H.264, HEVC, VP8, VP9, AV1, MPEG-2 and ProRes.
     Cpu,
 }
 
