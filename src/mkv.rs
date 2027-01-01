@@ -125,6 +125,10 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
                         element(&mut entry, 0x63A2, &private);
                     }
                     AudioCodec::Pcm => return Err(Error::Unsupported("PCM in Matroska output".into())),
+                    AudioCodec::Alac => {
+                        text(&mut entry, 0x86, "A_ALAC");
+                        element(&mut entry, 0x63A2, &track.config);
+                    }
                 }
                 if track.delay > 0 {
                     uint(&mut entry, 0x56AA, track.delay * 1_000_000_000 / track.timescale.max(1) as u64);

@@ -257,6 +257,7 @@ impl Mkv {
                 "A_OPUS" => Some(AudioCodec::Opus),
                 "A_MPEG/L3" | "A_MPEG/L2" | "A_MPEG/L1" => Some(AudioCodec::Mp3),
                 "A_FLAC" => Some(AudioCodec::Flac),
+                "A_ALAC" => Some(AudioCodec::Alac),
                 _ => None,
             };
             let subtitle = match codec {
@@ -287,6 +288,11 @@ impl Mkv {
                 _ => 0,
             };
             let sample_rate = rate.round() as u32;
+            // ALAC's cookie alone, whatever wraps it.
+            let config = match audio {
+                Some(AudioCodec::Alac) => crate::alac::AlacConfig::cookie(&config).map_or(config.clone(), <[u8]>::to_vec),
+                _ => config,
+            };
             self.tracks.insert(number, MkvTrack { default_duration, vp9_size, sample_rate, audio, decoder_delay, flow: None });
             let language = language.filter(|l| l != "und");
             // The codec delay of MP3 counts Layer III's 529 decoder samples,

@@ -208,6 +208,7 @@ fn audio_fourcc(codec: AudioCodec) -> &'static [u8; 4] {
         AudioCodec::Flac => b"fLaC",
         // Nothing streams it: the stream takes encoded or AAC tracks only.
         AudioCodec::Pcm => b"lpcm",
+        AudioCodec::Alac => b"alac",
     }
 }
 

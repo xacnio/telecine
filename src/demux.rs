@@ -372,7 +372,7 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
     // stsd: header, version and flags, entry count, then the entry.
     let entry = children(stbl.get(16..)?).next()?.2;
     let fourcc: [u8; 4] = entry.get(4..8)?.try_into().ok()?;
-    let (media, config) = if matches!(&fourcc, b"mp4a" | b".mp3" | b"Opus" | b"fLaC") {
+    let (media, config) = if matches!(&fourcc, b"mp4a" | b".mp3" | b"Opus" | b"fLaC" | b"alac") {
         let mut channels = u16::from_be_bytes(entry.get(24..26)?.try_into().ok()?);
         let mut sample_rate = u32_at(entry, 32)? >> 16;
         // QuickTime sound descriptions grow with their version.
@@ -392,6 +392,15 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
             // The STREAMINFO block after its 4 byte header.
             b"fLaC" => (AudioCodec::Flac, find(boxes, b"dfLa")?.get(16..50)?.to_vec()),
             b".mp3" => (AudioCodec::Mp3, Vec::new()),
+            b"alac" => {
+                // The cookie after the box's header and flags; QuickTime
+                // puts the box inside a `wave`.
+                let cookie = find(boxes, b"alac").or_else(|| find(find(boxes, b"wave")?.get(8..)?, b"alac"))?.get(12..36)?.to_vec();
+                // Its rate holds past 65535 Hz, where the entry's can't.
+                let config = crate::alac::AlacConfig::parse(&cookie)?;
+                (sample_rate, channels) = (config.sample_rate, config.channels as u16);
+                (AudioCodec::Alac, cookie)
+            }
             _ => match audio_config(esds?.get(12..)?)? {
                 (0x6b | 0x69, _) => (AudioCodec::Mp3, Vec::new()),
                 (_, config) => (AudioCodec::Aac, config),

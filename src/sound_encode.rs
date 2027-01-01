@@ -82,6 +82,7 @@ impl SoundEncoder {
             #[cfg(not(feature = "opus"))]
             AudioCodec::Opus => return Err(Error::Unsupported("Opus needs the opus feature".into())),
             AudioCodec::Pcm => return Err(Error::Unsupported("nothing encodes PCM".into())),
+            AudioCodec::Alac => return Err(Error::Unsupported("nothing encodes ALAC".into())),
         };
         Ok(Self::with(backend, codec, sample_rate, channels, bitrate, frame, delay))
     }

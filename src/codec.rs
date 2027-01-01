@@ -16,6 +16,7 @@ pub enum VideoCodec {
 
 /// Audio codecs: of recorded tracks, and of tracks read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AudioCodec {
     /// AAC-LC: plays everywhere.
     #[default]
@@ -29,6 +30,8 @@ pub enum AudioCodec {
     /// Uncompressed, as WAV files hold it: read and decoded only, nothing
     /// encodes it.
     Pcm,
+    /// Apple Lossless: read and decoded only.
+    Alac,
 }
 
 /// How the encoder spends bits.

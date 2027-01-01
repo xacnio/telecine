@@ -684,6 +684,7 @@ enum Native {
     Flac(FlacDecoder),
     Aac(Box<AacDecoder>),
     Mpeg(Box<MpegDecoder>),
+    Alac(Box<AlacDecoder>),
 }
 
 /// AAC and the length of its last frame, for a broken one.
@@ -713,6 +714,11 @@ struct MpegDecoder {
 
 /// Layer III's decoder delay in samples: its output starts this late.
 const LAYER3_DELAY: usize = 529;
+
+struct AlacDecoder {
+    decoder: crate::alac::AlacDecoder,
+    config: crate::alac::AlacConfig,
+}
 
 struct FlacDecoder {
     decoder: crate::flac::Decoder,
@@ -748,6 +754,10 @@ impl Native {
                 Err(err) => return Err(Error::Unsupported(err.to_string())),
             },
             AudioCodec::Mp3 => Self::Mpeg(Box::default()),
+            AudioCodec::Alac => {
+                let config = crate::alac::AlacConfig::parse(config).ok_or_else(|| Error::Unsupported("ALAC needs its config".into()))?;
+                Self::Alac(Box::new(AlacDecoder { decoder: crate::alac::AlacDecoder::new(config), config }))
+            }
             _ => return Ok(None),
         }))
     }
@@ -772,6 +782,11 @@ impl Native {
                 }
                 Err(_) => vec![0.; aac.last],
             }),
+            Self::Alac(alac) => {
+                // A broken frame comes out as a frame of silence.
+                let channels = alac.config.channels as usize;
+                Ok(alac.decoder.decode(data).unwrap_or_else(|_| vec![0.; alac.config.frame_length as usize * channels]))
+            }
             Self::Mpeg(mpeg) => {
                 // A packet that isn't MPEG audio is left out.
                 let mut samples = mpeg.decoder.decode(data).unwrap_or_default();

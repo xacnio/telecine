@@ -384,6 +384,7 @@ impl Writer<'_> {
                 AudioCodec::Flac => b"fLaC",
                 AudioCodec::Pcm if pcm.is_some_and(|(_, float)| float) => b"fpcm",
                 AudioCodec::Pcm => b"ipcm",
+                AudioCodec::Alac => b"alac",
             });
             b.zeros(6);
             b.u16(1);
@@ -401,6 +402,11 @@ impl Writer<'_> {
                     b.u8(1);
                     b.u8(pcm.map_or(16, |(bits, _)| bits) as u8);
                     b.close(pcmc);
+                }
+                AudioCodec::Alac => {
+                    let alac = b.full(b"alac", 0, 0);
+                    b.raw(&audio.config);
+                    b.close(alac);
                 }
                 AudioCodec::Flac => {
                     let dfla = b.full(b"dfLa", 0, 0);

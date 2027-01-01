@@ -22,6 +22,12 @@ Licensed under the Apache License, Version 2.0 (LICENSE-APACHE).
 Originally developed and contributed by Ittiam Systems Pvt. Ltd, Bangalore
 
 
+== Apple Lossless Audio Codec: Golomb decoding and predictor in src/alac.rs ==
+
+Copyright (c) 2011 Apple Inc. All rights reserved.
+Licensed under the Apache License, Version 2.0 (LICENSE-APACHE).
+
+
 == jxl-oxide: transforms, ICC handling and parameters in src/jxl ==
 
 Copyright (c) Wonwoo Choi
