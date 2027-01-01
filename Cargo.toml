@@ -72,13 +72,10 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.101"
-# Codec libraries loaded at run time, for video decoding on the CPU.
-libloading = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
-libloading = "0.8"
 objc2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMSampleBuffer", "CMTime"] }

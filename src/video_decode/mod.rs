@@ -1,20 +1,19 @@
 //! Video decoding on Linux and macOS with the shape Windows has: the
-//! system's GPU decoder first, then the CPU: this crate's own H.264, VP8,
-//! VP9, AV1, MPEG-2 and ProRes decoders, and decoders from system libraries
-//! loaded at run time. Pictures come back in memory, NV12 or P010. Windows uses the
-//! CPU side only, behind its own `VideoDecoder`.
+//! system's GPU decoder first, then the CPU: this crate's own H.264, HEVC,
+//! VP8, VP9, AV1, MPEG-2 and ProRes decoders. Pictures come back in memory,
+//! NV12 or P010. Windows uses the CPU side only, behind its own
+//! `VideoDecoder`.
 
-mod cpu;
-mod de265;
-#[cfg(windows)]
-mod mft;
+#[cfg(target_os = "linux")]
 mod nal;
 #[cfg(target_os = "linux")]
 mod nvdec;
 
 use std::borrow::Cow;
 
-use crate::error::{Error, Result};
+#[cfg(not(windows))]
+use crate::error::Error;
+use crate::error::Result;
 use crate::frame::tone_map;
 #[cfg(not(windows))]
 use crate::frame::{nv12_to_bgra, scale_nv12_into};
@@ -37,10 +36,7 @@ pub enum Decoder {
     #[cfg(target_os = "linux")]
     VaApi,
     /// The CPU only: this crate's own decoders for H.264, HEVC, VP8, VP9,
-    /// AV1, MPEG-2 and ProRes, and the system's libde265 for the HEVC
-    /// streams the own decoder doesn't take, loaded when first needed. On
-    /// macOS it is looked for by name and in the package managers' folders
-    /// (`/opt/homebrew/lib`, `/usr/local/lib`, `/opt/local/lib`).
+    /// AV1, MPEG-2 and ProRes.
     Cpu,
     /// VideoToolbox only.
     #[cfg(target_os = "macos")]
@@ -69,8 +65,7 @@ impl Decoder {
         }
     }
 
-    /// Why this decoder failed: the CPU's reasons name their libraries,
-    /// the GPU's get the decoder's name.
+    /// Why this decoder failed, the GPU's with the decoder's name.
     fn failed(self, err: &Error) -> String {
         let name = match self {
             #[cfg(target_os = "linux")]
@@ -179,27 +174,13 @@ impl Backend for crate::macos::vt_decode::VtDecoder {
 pub(crate) fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
     Ok(match codec {
         VideoCodec::H264 => Box::new(crate::h264dec::H264Decoder::new()?),
-        VideoCodec::Hevc => Box::new(crate::hevcdec::WithFallback::new(move || {
-            library(codec, || Ok(Box::new(nal::Units::new(codec, de265::De265::new()?))))
-        })?),
+        VideoCodec::Hevc => Box::new(crate::hevcdec::HevcDecoder::new()?),
         VideoCodec::Vp9 => Box::new(crate::vp9dec::Vp9Decoder::new()),
         VideoCodec::Av1 => Box::new(crate::av1dec::Av1Decoder::new()),
         VideoCodec::Vp8 => Box::new(crate::vp8dec::Vp8Decoder::new()?),
         VideoCodec::Mpeg2 => Box::new(crate::mpeg2dec::Mpeg2Decoder::new()?),
         VideoCodec::ProRes => Box::new(crate::prores::ProResDecoder::new()),
     })
-}
-
-/// A decoder from a system library; on Windows, where none is found, the
-/// system's own decoder in software.
-#[cfg_attr(not(windows), allow(unused_variables))]
-fn library(codec: VideoCodec, open: impl FnOnce() -> Result<Box<dyn Backend>>) -> Result<Box<dyn Backend>> {
-    #[cfg(windows)]
-    return open().or_else(|first| {
-        mft::new(codec).map_err(|second| Error::Unsupported(format!("{}; {}", reason(&first), reason(&second))))
-    });
-    #[cfg(not(windows))]
-    open()
 }
 
 impl Backend for crate::h264dec::H264Decoder {
@@ -276,6 +257,7 @@ fn packed(f: crate::h264dec::Frame) -> DecodedFrame {
 }
 
 /// The reason inside an error, without its kind.
+#[cfg(not(windows))]
 fn reason(err: &Error) -> String {
     match err {
         Error::Unsupported(why) => why.clone(),

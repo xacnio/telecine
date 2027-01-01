@@ -338,9 +338,7 @@ impl Accel for Dxva {
 /// (Main, 8 and 10-bit 4:2:0) on any GPU whose driver decodes them. What
 /// the GPU doesn't decode, or turns down on its first pictures, goes to the
 /// CPU, as [`cpu`](Self::cpu) says: this crate's own decoders for H.264,
-/// HEVC, VP8, VP9 and AV1, then for HEVC's range extensions libde265 where
-/// it is found, else the system's own decoder in software. VP8 always
-/// decodes on the CPU. CPU pictures go to the GPU as NV12 or P010 textures.
+/// HEVC, VP8, VP9 and AV1. VP8 always decodes on the CPU. CPU pictures go to the GPU as NV12 or P010 textures.
 ///
 /// Feed it access units, VP8 and VP9 frames as WebM holds them or AV1
 /// temporal units, with [`decode`](Self::decode), then take the
@@ -569,11 +567,10 @@ impl VideoDecoder {
     /// (profiles 0 to 3, 4:4:4 and 4:2:2 brought to 4:2:0), AV1 (profiles 0
     /// to 2, 8 to 12-bit, monochrome, 4:4:4 and 4:2:2 brought to 4:2:0, film
     /// grain applied), MPEG-1/MPEG-2 (4:2:0 and 4:2:2, shown as 4:2:0),
-    /// ProRes (every profile, as 10-bit 4:2:0) and HEVC (Main and Main 10);
-    /// for HEVC's range extensions, libde265 where the program's folder or
-    /// `PATH` has it (`libde265.dll` or its MinGW name), else the decoder of
-    /// Windows and the Store's video extensions, in software. Its pictures
-    /// are copied to NV12 or P010 textures on `device`.
+    /// ProRes (every profile, as 10-bit 4:2:0) and HEVC (Main, Main 10 and
+    /// the range extensions' profiles: 4:0:0 to 4:4:4 and up to 16 bits,
+    /// brought to 4:2:0). Its pictures are copied to NV12 or P010 textures
+    /// on `device`.
     pub fn cpu(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
         let cpu = Box::new(Cpu::new(codec)?);
         Ok(Self { inner: Inner::Cpu(cpu), codec, device: device.clone(), record: Vec::new(), trial: None, deinterlace: true })
@@ -1256,17 +1253,12 @@ pub(crate) mod tests {
             }
             assert!(*got == tight);
         }
-        // HEVC decodes on the CPU where the system has a decoder for it.
-        match VideoDecoder::new(&device, VideoCodec::Hevc) {
-            Ok(decoder) => assert!(decoder.is_cpu()),
-            Err(err) => assert!(err.to_string().contains("libde265.dll"), "{err}"),
-        }
+        // So does HEVC.
+        assert!(VideoDecoder::new(&device, VideoCodec::Hevc).unwrap().is_cpu());
     }
 
-    /// The test streams decode on the CPU to what a reference decoder gives,
-    /// where the system has decoders for them: the codec libraries or its
-    /// own. The times here are the decoding order, which some decoders'
-    /// pictures come back in, so the order of pictures is left out.
+    /// The test streams decode on the CPU to what a reference decoder gives.
+    /// The order of pictures is left out.
     #[test]
     fn decodes_hevc_and_vp9_on_the_cpu() {
         // FNV-1a over each picture's visible rows, luma then chroma, then
@@ -1306,13 +1298,7 @@ pub(crate) mod tests {
         ];
         let device = warp_device();
         for (name, codec, units, expected) in cases {
-            let mut decoder = match VideoDecoder::cpu(&device, codec) {
-                Ok(decoder) => decoder,
-                Err(err) => {
-                    eprintln!("{name}: skipped, {err}");
-                    continue;
-                }
-            };
+            let mut decoder = VideoDecoder::cpu(&device, codec).unwrap();
             let mut frames = Vec::new();
             for (time, unit) in units.iter().enumerate() {
                 decoder.decode(unit, time as i64).unwrap();

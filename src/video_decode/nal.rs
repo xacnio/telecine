@@ -1,7 +1,6 @@
-//! The side of the H.264 and HEVC CPU decoders that reads the stream:
+//! The side of NVDEC's H.264 and HEVC decoding that reads the stream:
 //! configuration records, length prefixes or start codes, the colours the
-//! parameter sets give, the wait for a keyframe and, for libraries that
-//! give pictures in decoding order, display order.
+//! parameter sets give and the wait for a keyframe.
 
 use std::collections::VecDeque;
 
@@ -10,11 +9,8 @@ use crate::bitstream::{nal_units, Signal};
 use crate::error::{Error, Result};
 use crate::{h264, hevc, VideoCodec};
 
-/// A library that decodes access units given as NAL units.
+/// A decoder of access units given as NAL units.
 pub(super) trait NalDecoder: Send {
-    /// Whether pictures come out in decoding order, for [`Units`] to put
-    /// in display order by their times.
-    const DECODING_ORDER: bool;
     /// Decodes one access unit; `time` comes back with its picture.
     fn decode(&mut self, nals: &[&[u8]], time: i64) -> Result<()>;
     /// Ends the stream: every picture held comes out.
@@ -83,9 +79,6 @@ pub(super) struct Units<D> {
     /// it reference what was never decoded.
     start: Option<i64>,
     signal: Signal,
-    /// Pictures that may still have earlier ones coming, and how many may wait.
-    pending: Vec<DecodedFrame>,
-    reorder: usize,
     ready: VecDeque<DecodedFrame>,
 }
 
@@ -100,8 +93,6 @@ impl<D: NalDecoder> Units<D> {
             waiting: true,
             start: None,
             signal: Signal::default(),
-            pending: Vec::new(),
-            reorder: 0,
             ready: VecDeque::new(),
         }
     }
@@ -125,8 +116,8 @@ impl<D: NalDecoder> Units<D> {
         }
     }
 
-    /// Keeps a parameter set, and takes the colours and reordering depth
-    /// a sequence parameter set gives.
+    /// Keeps a parameter set, and takes the colours a sequence parameter
+    /// set gives.
     fn note(&mut self, nal: &[u8]) {
         if self.is_set(nal) && !self.known.iter().any(|known| known == nal) {
             if self.known.len() >= 32 {
@@ -137,7 +128,6 @@ impl<D: NalDecoder> Units<D> {
         match self.codec {
             VideoCodec::H264 if h264::nal_type(nal) == h264::SPS => {
                 if let Some((_, sps)) = h264::sps(nal) {
-                    self.reorder = sps.reorder() as usize;
                     self.signal = Signal {
                         sample_aspect: sps.sample_aspect,
                         full_range: sps.full_range,
@@ -149,7 +139,6 @@ impl<D: NalDecoder> Units<D> {
             }
             VideoCodec::Hevc if hevc::nal_type(nal) == hevc::SPS => {
                 if let Some((_, sps)) = hevc::sps(nal) {
-                    self.reorder = sps.max_num_reorder as usize;
                     self.signal = sps.signal;
                 }
             }
@@ -157,22 +146,13 @@ impl<D: NalDecoder> Units<D> {
         }
     }
 
-    /// Moves what the library gave into display order: a picture is ready
-    /// once more than the reordering depth wait behind it, or with `all`.
-    fn order(&mut self, all: bool) {
+    /// Takes what the decoder gave, but for pictures shown before the
+    /// keyframe decoding started at.
+    fn take(&mut self) {
         while let Some(frame) = self.decoder.receive() {
-            if self.start.is_some_and(|start| frame.time < start) {
-                continue;
-            }
-            if D::DECODING_ORDER {
-                self.pending.push(frame);
-            } else {
+            if !self.start.is_some_and(|start| frame.time < start) {
                 self.ready.push_back(frame);
             }
-        }
-        while !self.pending.is_empty() && (all || self.pending.len() > self.reorder) {
-            let first = (0..self.pending.len()).min_by_key(|&i| self.pending[i].time).unwrap_or(0);
-            self.ready.push_back(self.pending.remove(first));
         }
     }
 
@@ -210,7 +190,7 @@ impl<D: NalDecoder> Backend for Units<D> {
     fn decode(&mut self, data: &[u8], time: i64) -> Result<()> {
         let mut nals = self.split(data);
         // A parameter set sent again unchanged, as streams do before each
-        // keyframe, would make libde265 drop the pictures that lead it.
+        // keyframe, is left out: a decoder may drop the pictures that lead it.
         let repeated: Vec<bool> = nals.iter().map(|nal| self.is_set(nal) && self.known.iter().any(|known| known == nal)).collect();
         for nal in &nals {
             self.note(nal);
@@ -234,13 +214,13 @@ impl<D: NalDecoder> Backend for Units<D> {
         let sets = std::mem::take(&mut self.sets);
         let all: Vec<&[u8]> = sets.iter().map(Vec::as_slice).chain(nals).collect();
         let result = self.decoder.decode(&all, time);
-        self.order(false);
+        self.take();
         result
     }
 
     fn flush(&mut self) -> Result<()> {
         let result = self.decoder.flush();
-        self.order(true);
+        self.take();
         result
     }
 
@@ -248,7 +228,6 @@ impl<D: NalDecoder> Backend for Units<D> {
         self.decoder.reset();
         self.waiting = true;
         self.start = None;
-        self.pending.clear();
         self.ready.clear();
         // A new decoder may need what only the record had.
         self.sets = self.known.clone();

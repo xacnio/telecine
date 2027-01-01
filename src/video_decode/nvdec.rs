@@ -9,12 +9,24 @@ use std::collections::VecDeque;
 use std::ffi::{c_int, c_uint, c_ulong, c_void};
 use std::sync::OnceLock;
 
-use super::cpu::{open, symbols};
 use super::nal::{NalDecoder, Units};
 use super::{Backend, DecodedFrame};
 use crate::bitstream::{av1_key, av1_signal, Signal};
 use crate::error::{Error, Result};
 use crate::{vp9, VideoCodec};
+
+/// The first of `names` the system has.
+fn open(names: &[&str]) -> Option<libloading::Library> {
+    // SAFETY: Loading the driver's libraries runs only their own initialisers.
+    names.iter().find_map(|name| unsafe { libloading::Library::new(name) }.ok())
+}
+
+/// Takes functions from a library by name; `?` on any that is missing.
+macro_rules! symbols {
+    ($library:expr, $ty:ident { $($field:ident: $name:literal),* $(,)? }) => {
+        $ty { $($field: *$library.get(concat!($name, "\0").as_bytes()).ok()?,)* }
+    };
+}
 
 type Status = c_int;
 type Context = *mut c_void;
@@ -635,8 +647,6 @@ impl Drop for Nvdec {
 }
 
 impl NalDecoder for Nvdec {
-    const DECODING_ORDER: bool = false;
-
     fn decode(&mut self, nals: &[&[u8]], time: i64) -> Result<()> {
         if self.parser.is_null() {
             self.start()?;
