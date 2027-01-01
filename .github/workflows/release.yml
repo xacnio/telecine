@@ -32,7 +32,7 @@ jobs:
       FEATURES: ${{ matrix.gpl && 'svt-av1 x264 x265' || 'svt-av1' }}
       MACOSX_DEPLOYMENT_TARGET: "12.3"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Sources
         shell: bash
         run: |
@@ -89,7 +89,7 @@ jobs:
             macOS) otool -L "$dir/telecine"; tar czf "$name.tar.gz" "$dir"; echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV" ;;
           esac
           "$dir/telecine$ext" --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: ${{ env.ASSET }}
           path: ${{ env.ASSET }}
@@ -102,7 +102,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: dist
           merge-multiple: true
