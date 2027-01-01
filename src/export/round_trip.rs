@@ -193,11 +193,12 @@ fn adds_and_replaces_sound() {
 
 #[test]
 fn leaves_out_audio_or_video_and_picks_tracks() {
-    let Some((out, stats)) = export("alone.mkv", |e| e.no_video()) else { return };
+    let Some((out, stats)) = export("alone.mkv", |e| e.no_video().metadata("title", "Sound")) else { return };
     assert_eq!(stats.frames, 0);
     let demuxer = open_demuxer(&out.0).unwrap();
     assert!(demuxer.tracks().iter().all(|t| matches!(t.kind, TrackKind::Audio { .. })));
     assert_eq!(demuxer.tracks().len(), 2);
+    assert!(demuxer.metadata().iter().any(|(k, v)| k == "title" && v == "Sound"));
     let Some((out, _)) = export("silent.mkv", |e| e.no_audio()) else { return };
     assert!(open_demuxer(&out.0).unwrap().tracks().iter().all(|t| matches!(t.kind, TrackKind::Video { .. })));
     let Some((out, _)) = export("second.mkv", |e| e.audio_tracks([1])) else { return };
