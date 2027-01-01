@@ -40,7 +40,7 @@ lists every gap.
 | Audio codecs | AAC, HE-AAC, HE-AAC v2, Opus, MP3, FLAC | AAC, HE-AAC, HE-AAC v2, Opus, MP3, FLAC | AAC, HE-AAC, HE-AAC v2, Opus, MP3, FLAC |
 | Files, replay buffer, streaming | Yes | Yes | Yes |
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
-| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, some DTS, PCM) | Yes: D3D11, the CPU, Media Foundation and NVDEC in export | Yes: VideoToolbox, the CPU | Yes: NVDEC, VA-API, the CPU |
+| Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, some DTS, PCM) | Yes: D3D11, the CPU; Media Foundation for files the demuxer doesn't read | Yes: VideoToolbox, the CPU | Yes: NVDEC, VA-API, the CPU |
 | Export | Yes | Yes: VideoToolbox, SVT-AV1, VP8, VP9 | Yes: VA-API H.264, x264, x265, SVT-AV1, VP8, VP9 |
 | Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL, JPEG XR | Yes, codecs of its own, HEIC and AVIF through the video decoders, camera raw through LibRaw |
 | Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
@@ -67,6 +67,9 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   `x265` or `svt-av1` feature.
 - Linux saves HEIC only with the `x265` feature and AVIF only with
   `svt-av1`, and needs LibRaw installed for camera raw.
+- AVI, ASF (WMV) and FLV files, and video codecs the crate doesn't decode
+  (MPEG-4 Part 2, VC-1, WMV), aren't read; Windows' export and media tools
+  hand them to Media Foundation.
 - Under Wayland the player's window has a title bar only where the compositor
   draws one (xdg-decoration; GNOME doesn't): without it the window moves by
   dragging and resizes from its edges. Compositors without cursor-shape-v1
@@ -91,6 +94,12 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   only as Main (8 and 10-bit 4:2:0); other HEVC, VP9 and AV1 go to the CPU.
   HEIC and AVIF go to the CPU when the GPU turns them down (small pictures,
   under 144 pixels a side on NVDEC).
+- Export and the media tools read files with the crate's demuxer and
+  decoders; Media Foundation only reads what the demuxer doesn't (AVI, ASF,
+  FLV) or decodes what the crate has no decoder for. D3D11 decoding doesn't
+  take MPEG-1, MPEG-2 and VP8 yet, so they decode on the CPU, slower than
+  Media Foundation's decoders did: 1080i MPEG-2 and 1080p VP8 export at
+  about four times real time on 16 threads, half as fast as before.
 
 **On every system**
 
@@ -154,8 +163,6 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   Vorbis or PCM; WebM takes AV1, VP8 or VP9 with Opus or Vorbis. Other
   pairs fail before anything is written. Opus in MPEG-TS is written but not
   read.
-- On Windows, export and the media tools open files through Media
-  Foundation, which can't open an MPEG-PS file with DTS sound.
 
 ## Features in detail
 
@@ -260,17 +267,19 @@ For files you already have:
 - Join, repair and probe.
 - Thumbnails, contact sheets, animated GIFs or WebPs and audio waveforms.
 
-Pictures with non-square pixels come out at their display aspect. Sound is
-read with the crate's own demuxers and decoders (on Windows with Media
-Foundation only where those fail), and keeps its place against the first
-frame shown.
+Pictures with non-square pixels come out at their display aspect. Files are
+read with the crate's own demuxers and decoders on every system, and sound
+keeps its place against the first frame shown.
 
-On Windows, export and the media tools decode video through Media
-Foundation, or for what Media Foundation can't decode through NVDEC on
-NVIDIA, D3D11 video decoding on any GPU, then the CPU as `VideoDecoder`
-does. On macOS and Linux they use `VideoDecoder` (below); crop, turn, scale and watermark run on
-the CPU, and the video is encoded with VideoToolbox on macOS and with VA-API
-H.264 or the x264, x265 and SVT-AV1 features on Linux; VP8 and VP9 on the CPU on both.
+Export and the media tools decode video with `VideoDecoder` (below). On
+Windows the pictures stay on the GPU: the video processor crops, turns and
+scales them, HDR is tone mapped on shaders, the watermark drawn on shaders
+and the GPU's encoder takes them without a copy; Media Foundation reads only
+files the demuxer doesn't (AVI, ASF, FLV) or video the crate has no decoder
+for, and NVDEC decodes when asked for. On macOS and Linux crop, turn, scale
+and watermark run on the CPU, and the video is encoded with VideoToolbox on
+macOS and with VA-API H.264 or the x264, x265 and SVT-AV1 features on Linux;
+VP8 and VP9 on the CPU on both.
 
 ### Video decoding
 
