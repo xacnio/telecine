@@ -19,7 +19,7 @@ lists every gap.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
 - **Editing and export**: cut, crop, scale, watermark, join, repair, thumbnails, GIFs.
 - **Video decoding**: H.264, HEVC, VP9 and AV1 on the GPU (D3D11, NVDEC, VA-API, VideoToolbox),
-  and on the CPU: H.264 (Extended to High 4:4:4, 10-bit and interlaced included), HEVC (range extensions included),
+  MPEG-2 and VP8 too on D3D11 and VA-API (and MPEG-1 on D3D11, MPEG-2 on VideoToolbox), and on the CPU: H.264 (Extended to High 4:4:4, 10-bit and interlaced included), HEVC (range extensions included),
   VP8, VP9, AV1, MPEG-1, MPEG-2 and ProRes with decoders of its own.
 - **Pictures**: open and save JPEG, PNG, WebP, JPEG XL, HEIC, AVIF, TIFF and more, with codecs of its own
   for most; animated GIF, WebP, APNG and JPEG XL, and converting between them.
@@ -97,6 +97,9 @@ codec. Without one, or without VA-API, they need the `x264`, `x265` or
   fails an HEVC P frame that follows another for any program, so HEVC ran
   there only with a key frame every other frame. Intel's and AMD's drivers
   haven't run them.
+- GPU decoding of MPEG-2 and VP8 through VA-API, of MPEG-2 through
+  VideoToolbox and of VP8 through D3D11 hasn't run: no driver at hand
+  decodes them. D3D11's MPEG-1 and MPEG-2 ran on an NVIDIA GPU.
 
 **On Windows**
 
@@ -106,10 +109,11 @@ codec. Without one, or without VA-API, they need the `x264`, `x265` or
   under 144 pixels a side on NVDEC).
 - Export and the media tools read files with the crate's demuxer and
   decoders; Media Foundation only reads what the demuxer doesn't (ASF) or
-  decodes what the crate has no decoder for. D3D11 decoding doesn't
-  take MPEG-1, MPEG-2 and VP8 yet, so they decode on the CPU, slower than
-  Media Foundation's decoders did: 1080i MPEG-2 and 1080p VP8 export at
-  about four times real time on 16 threads, half as fast as before.
+  decodes what the crate has no decoder for. D3D11 decodes MPEG-1, MPEG-2
+  and VP8 where the GPU has them (few have VP8), but interlaced MPEG-2 is
+  deinterlaced on the CPU after it, so 1080i MPEG-2, like 1080p VP8 on the
+  CPU, exports at about four times real time on 16 threads, half as fast as
+  Media Foundation's decoders did.
 
 **On every system**
 
@@ -126,8 +130,11 @@ codec. Without one, or without VA-API, they need the `x264`, `x265` or
   rows beside them, so a stream of one tile uses few threads.
 - Video codecs other than H.264, HEVC, VP8, VP9, AV1, MPEG-1, MPEG-2 and
   ProRes (MPEG-4 Part 2, VC-1 and others) are not decoded; VP8 is decoded
-  on the CPU only. MPEG-1 and MPEG-2 are decoded on
-  the CPU only, 8-bit 4:2:0 and 4:2:2 (no scalable streams, no 4:4:4), and
+  on the GPU by D3D11 and VA-API only, not by NVDEC or VideoToolbox. MPEG-1
+  and MPEG-2 are decoded 8-bit 4:2:0 and 4:2:2 (no scalable streams, no
+  4:4:4), on the GPU 4:2:0 only: MPEG-1 by D3D11, MPEG-2 by D3D11, VA-API
+  and VideoToolbox (progressive sequences only there), not by NVDEC. A
+  stream that turns 4:2:2 after its first pictures stops on the GPU. They
   are not encoded; `PacketRecorder` copies them.
 - ProRes is decoded on the CPU only (not with VideoToolbox on macOS), and
   comes out as 10-bit 4:2:0: 4444's alpha channel is dropped and its 12 bits
@@ -299,9 +306,9 @@ display order with their colour information (BT.601, BT.709, BT.2020, PQ, HLG):
 
 | System | Tried in turn | Pictures come as |
 |---|---|---|
-| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP9; then the CPU (H.264, HEVC, VP8, VP9, AV1, MPEG-1, MPEG-2, ProRes) | The GPU's as NV12 or P010 textures, nothing copied from the GPU; the CPU's as NV12 or P010 in memory, and as textures unless turned off |
-| Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP9), the CPU | NV12 or P010 in memory |
-| macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it), the CPU | NV12 or P010 in memory |
+| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP8, VP9, MPEG-1, MPEG-2; then the CPU (H.264, HEVC, VP8, VP9, AV1, MPEG-1, MPEG-2, ProRes) | The GPU's as NV12 or P010 textures, nothing copied from the GPU; the CPU's as NV12 or P010 in memory, and as textures unless turned off |
+| Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP8, VP9, MPEG-2), the CPU | NV12 or P010 in memory |
+| macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it, progressive MPEG-2), the CPU | NV12 or P010 in memory |
 
 On the CPU, H.264 is decoded by a decoder of this crate (Baseline, Extended
 and Main to High 4:4:4 Predictive: 8 to 14 bits, 4:2:0, 4:2:2 and 4:4:4
@@ -330,7 +337,8 @@ vectors; 45 to 65 frames a second for 1080p on one core, about 80 on 16),
 and ProRes (422 Proxy, LT, standard and HQ, 4444 and 4444 XQ, progressive
 and interlaced; within one level of a reference decoder, about 50 frames a
 second of 1080p 422 HQ on one core and 300 on eight). Interlaced H.264,
-MPEG-2 and ProRes frames come deinterlaced unless
+MPEG-2 and ProRes frames come deinterlaced, MPEG-2 the GPU decoded too (on
+the CPU, after a copy), unless
 `set_deinterlace(false)` asks for the woven fields, which `DecodedFrame` then
 marks. None of these needs a decoder library of the system. On
 Windows, CPU pictures are in memory (`DecodedFrame::luma` and `chroma`) and
@@ -627,6 +635,7 @@ It builds in third-party code under these licenses:
 | libjxl (tables and steps) | `src/jxl` | BSD-3-Clause |
 | jxl-oxide (transforms, ICC) | `src/jxl` | MIT or Apache-2.0 |
 | VP8 data format, RFC 6386 (tables and steps) | `src/webp/vp8` | BSD-3-Clause |
+| Chromium (VA-API's VP8 buffer conventions) | `src/linux/va/params.rs` | BSD-3-Clause |
 | The Independent JPEG Group's software (IDCT, FDCT, upsampling) | `src/jpeg` | IJG license |
 
 [NOTICE](NOTICE) holds their copyright notices and license texts. This
