@@ -6,10 +6,12 @@ mod convert;
 pub(crate) mod encoder;
 mod pipewire;
 mod portal;
+mod pulse;
 mod recorder;
 mod sound;
 pub(crate) mod va;
 mod va_ffi;
 
 pub use capture::Source;
+pub use pulse::audio_devices;
 pub(crate) use recorder::run;

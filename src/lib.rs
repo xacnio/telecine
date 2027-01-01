@@ -112,6 +112,8 @@ mod zlib;
 #[cfg(windows)]
 mod audio;
 mod audio_file;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod audio_input;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
@@ -119,7 +121,7 @@ mod convert;
 #[cfg(windows)]
 mod d3d11va;
 mod decode_audio;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod denoise;
 #[cfg(windows)]
 mod encode;
@@ -180,8 +182,14 @@ pub use segments::{clear_replay_segments, save_replay_segments};
 pub use stream::StreamStats;
 pub use subtitle::{parse_subtitles, subtitle_text, Cue, SubtitleCodec};
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub use audio_input::{AudioDevice, AudioInput, AudioSource};
 #[cfg(windows)]
-pub use audio::AudioSource;
+pub use audio::audio_devices;
+#[cfg(target_os = "linux")]
+pub use linux::audio_devices;
+#[cfg(target_os = "macos")]
+pub use macos::audio_devices;
 pub use audio_file::{save_audio, AudioStats};
 #[cfg(windows)]
 pub use capture::Source;
@@ -199,7 +207,7 @@ pub use gpu::GpuPriority;
 #[cfg(windows)]
 pub use nvdec::{Decoder, NvdecFrames};
 #[cfg(windows)]
-pub use recorder::{AudioInput, AudioTrackStats, Info, Recorder, RecorderBuilder, Stats};
+pub use recorder::{AudioTrackStats, Info, Recorder, RecorderBuilder, Stats};
 #[cfg(target_os = "linux")]
 pub use linux::Source;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), any(feature = "x264", feature = "x265", feature = "svt-av1")))]

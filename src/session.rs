@@ -6,6 +6,7 @@
 //! sound (per track) ─► audio encoder ───────────────┴► writer
 //! ```
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -18,11 +19,14 @@ use crate::linux as platform;
 #[cfg(target_os = "macos")]
 use crate::macos as platform;
 use platform::Source;
+use crate::audio_input::{AudioInput, AudioSource, Level};
 use crate::clock::{now_hns, Pauses, HNS_PER_SEC};
+use crate::denoise::{self, Denoiser};
 use crate::codec::{AudioCodec, RateControl, VideoCodec};
 use crate::error::{Error, Result};
 use crate::mux::{self, AudioTrack, MuxConfig, MuxMsg, MuxStats};
 use crate::output::{self, Container, Outputs};
+use crate::sound_encode::SoundEncoder as Encoder;
 use crate::stream::{Stream, StreamStats};
 
 /// Settings for a recording. Start it with [`RecorderBuilder::start`].
@@ -44,8 +48,8 @@ pub struct RecorderBuilder {
     pub(crate) area: Option<(u32, u32, u32, u32)>,
     pub(crate) keyframe_secs: u32,
     pub(crate) cursor: bool,
-    pub(crate) system_audio: bool,
-    pub(crate) microphone: bool,
+    pub(crate) audio: Vec<AudioInput>,
+    pub(crate) mix_name: String,
     #[cfg(target_os = "macos")]
     pub(crate) exclude_own_audio: bool,
     pub(crate) audio_bitrate_kbps: u32,
@@ -86,8 +90,8 @@ impl RecorderBuilder {
             area: None,
             keyframe_secs: 2,
             cursor: true,
-            system_audio: true,
-            microphone: false,
+            audio: vec![AudioInput::new(AudioSource::System, "System")],
+            mix_name: "Mix".into(),
             #[cfg(target_os = "macos")]
             exclude_own_audio: false,
             #[cfg(all(target_os = "linux", any(feature = "x264", feature = "x265", feature = "svt-av1")))]
@@ -227,17 +231,37 @@ impl RecorderBuilder {
         self
     }
 
-    /// Records what the system plays as a track, on by default. macOS 13 or
-    /// later; on Linux the default output's monitor.
+    /// Records what the system plays as the first track, on by default.
+    /// macOS 13 or later; on Linux the default output's monitor.
     pub fn system_audio(mut self, on: bool) -> Self {
-        self.system_audio = on;
+        self.audio.retain(|a| a.source != AudioSource::System);
+        if on {
+            self.audio.insert(0, AudioInput::new(AudioSource::System, "System"));
+        }
         self
     }
 
-    /// Records the default microphone as a track of its own, after the system
-    /// sound. macOS 15 or later.
+    /// Records the default microphone as a track of its own, after the
+    /// other sources.
     pub fn microphone(mut self, on: bool) -> Self {
-        self.microphone = on;
+        self.audio.retain(|a| a.source != AudioSource::Microphone(None));
+        if on {
+            self.audio.push(AudioInput::new(AudioSource::Microphone(None), "Microphone"));
+        }
+        self
+    }
+
+    /// Audio sources, in place of the ones set before. Their tracks follow in
+    /// this order after the mix track, which exists when any source is
+    /// mixed. The first track plays by default.
+    pub fn audio_tracks(mut self, tracks: impl IntoIterator<Item = AudioInput>) -> Self {
+        self.audio = tracks.into_iter().collect();
+        self
+    }
+
+    /// Title of the mix track; "Mix" by default.
+    pub fn mix_track_name(mut self, name: impl Into<String>) -> Self {
+        self.mix_name = name.into();
         self
     }
 
@@ -286,7 +310,13 @@ impl RecorderBuilder {
             (44_100 | 48_000, _) => {}
             (rate, _) => return Err(Error::Unsupported(format!("{rate} Hz audio; 44100 or 48000 are supported"))),
         }
-        let tracks = self.system_audio as usize + self.microphone as usize;
+        if let Some(input) = self.audio.iter().find(|a| !a.own_track && a.mix.is_none()) {
+            return Err(Error::Unsupported(format!("audio input \"{}\" has no track and isn't mixed", input.name)));
+        }
+        if self.audio_rate != 48_000 && self.audio.iter().any(|a| a.noise_suppression) {
+            return Err(Error::Unsupported("noise suppression takes only 48 kHz audio".into()));
+        }
+        let tracks = self.audio.iter().any(|a| a.mix.is_some()) as usize + self.audio.iter().filter(|a| a.own_track).count();
         self.container.check(self.codec, (tracks > 0).then_some(self.audio_codec))?;
         if let Some(&track) = self.stream_tracks.iter().find(|&&t| t >= tracks.max(1)) {
             return Err(Error::Unsupported(format!("no audio track {track} to stream")));
@@ -300,12 +330,18 @@ impl RecorderBuilder {
         let stop = Arc::new(AtomicBool::new(false));
         let pauses = Arc::new(Pauses::default());
         let counters = Arc::new(Counters::default());
+        let levels: Arc<[Arc<Level>]> = self.audio.iter().map(|a| Arc::new(Level::new(a.muted, a.gain))).collect();
         let (codec, fps, stream_tracks, stream_attempts) =
             (self.codec, self.fps, self.stream_tracks.clone(), self.stream_attempts);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let thread = {
-            let running =
-                Running { stop: stop.clone(), pauses: pauses.clone(), counters: counters.clone(), outputs: outputs.clone() };
+            let running = Running {
+                stop: stop.clone(),
+                pauses: pauses.clone(),
+                counters: counters.clone(),
+                outputs: outputs.clone(),
+                levels: levels.clone(),
+            };
             std::thread::Builder::new()
                 .name("telecine video".into())
                 .spawn(move || platform::run(self, running, ready_tx))
@@ -317,6 +353,7 @@ impl RecorderBuilder {
                 pauses,
                 counters,
                 outputs,
+                levels,
                 thread: Some(thread),
                 info,
                 codec,
@@ -388,6 +425,8 @@ pub(crate) struct Running {
     pub pauses: Arc<Pauses>,
     pub counters: Arc<Counters>,
     outputs: Arc<Mutex<Outputs>>,
+    /// Each audio input's volume.
+    pub levels: Arc<[Arc<Level>]>,
 }
 
 /// A running recording. Call [`Recorder::stop`] to finish the file.
@@ -396,6 +435,7 @@ pub struct Recorder {
     pauses: Arc<Pauses>,
     counters: Arc<Counters>,
     outputs: Arc<Mutex<Outputs>>,
+    levels: Arc<[Arc<Level>]>,
     thread: Option<JoinHandle<Result<()>>>,
     info: Info,
     codec: VideoCodec,
@@ -423,6 +463,34 @@ impl Recorder {
     /// Whether [`Recorder::set_paused`] paused it.
     pub fn is_paused(&self) -> bool {
         self.pauses.is_paused()
+    }
+
+    /// Mutes or unmutes audio input `input`, counted in the order given to
+    /// [`RecorderBuilder::audio_tracks`]. Its track and its part of the mix
+    /// go silent; the track keeps running.
+    pub fn set_muted(&self, input: usize, muted: bool) -> Result<()> {
+        self.level(input)?.set_muted(muted);
+        Ok(())
+    }
+
+    /// Whether audio input `input` is muted.
+    pub fn is_muted(&self, input: usize) -> Result<bool> {
+        Ok(self.level(input)?.is_muted())
+    }
+
+    /// Sets the volume of audio input `input`, 1.0 for the level as captured.
+    pub fn set_gain(&self, input: usize, gain: f32) -> Result<()> {
+        self.level(input)?.set_gain(gain);
+        Ok(())
+    }
+
+    /// The volume of audio input `input`.
+    pub fn gain(&self, input: usize) -> Result<f32> {
+        Ok(self.level(input)?.gain())
+    }
+
+    fn level(&self, input: usize) -> Result<&Level> {
+        self.levels.get(input).map(|l| &**l).ok_or_else(|| Error::Unsupported(format!("no audio input {input}")))
     }
 
     /// False once the recording stopped on its own, such as on an error.
@@ -541,11 +609,83 @@ pub(crate) trait SoundEncoder: Send + 'static {
     fn finish(&mut self, out: &mut Vec<mux::Packet>) -> Result<()>;
 }
 
-/// An audio track ready to record.
-pub(crate) struct AudioSource<E> {
-    pub track: AudioTrack,
-    pub encoder: E,
+/// An audio input the platform opened: its sound, and what keeps the
+/// capture running until the recording ends.
+pub(crate) struct Opened {
     pub rx: Receiver<AudioChunk>,
+    pub keep: Box<dyn Send>,
+}
+
+/// PCM from one input for the mix; `None` once the input ended.
+type MixMsg = (usize, Option<Vec<f32>>);
+
+/// Where an input's sound goes: its own track, the mix, or both.
+struct Outlet {
+    track: Option<(usize, Encoder)>,
+    mix: Option<(usize, mpsc::Sender<MixMsg>)>,
+    level: Arc<Level>,
+    denoiser: Option<Denoiser>,
+}
+
+/// Every audio input opened and its tracks laid out: the mix first when any
+/// input is mixed, then each input with a track of its own, in order.
+pub(crate) struct Audio {
+    tracks: Vec<AudioTrack>,
+    inputs: Vec<(Opened, Outlet, i64)>,
+    mix: Option<(usize, Vec<f32>, Receiver<MixMsg>, Encoder)>,
+}
+
+impl Audio {
+    /// Opens the inputs through `open`, so a missing device fails the start.
+    pub fn open(
+        cfg: &RecorderBuilder,
+        levels: &[Arc<Level>],
+        mut open: impl FnMut(&AudioSource) -> Result<Opened>,
+    ) -> Result<Self> {
+        let encoder = || Encoder::new(cfg.audio_codec, cfg.audio_rate, 2, cfg.audio_bitrate_kbps);
+        let mut tracks = Vec::new();
+        let weights: Vec<f32> = cfg.audio.iter().filter_map(|a| a.mix).collect();
+        let (mix, mix_tx) = if weights.is_empty() {
+            (None, None)
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let encoder = encoder()?;
+            tracks.push(encoder.track(&cfg.mix_name));
+            (Some((0, weights, rx, encoder)), Some(tx))
+        };
+        let mut inputs = Vec::new();
+        let mut slot = 0;
+        for (index, input) in cfg.audio.iter().enumerate() {
+            let track = if input.own_track {
+                let encoder = encoder()?;
+                tracks.push(encoder.track(&input.name));
+                Some((tracks.len() - 1, encoder))
+            } else {
+                None
+            };
+            let mix = match (&mix_tx, input.mix) {
+                (Some(tx), Some(_)) => {
+                    slot += 1;
+                    Some((slot - 1, tx.clone()))
+                }
+                _ => None,
+            };
+            // Earlier by the offset asked for, and by the denoiser's delay.
+            let mut offset = input.offset_ms as i64 * 10_000;
+            if input.noise_suppression {
+                offset += denoise::LATENCY as i64 * HNS_PER_SEC / cfg.audio_rate as i64;
+            }
+            let denoiser = input.noise_suppression.then(|| Denoiser::new(2));
+            let opened = open(&input.source)?;
+            inputs.push((opened, Outlet { track, mix, level: levels[index].clone(), denoiser }, offset));
+        }
+        Ok(Self { tracks, inputs, mix })
+    }
+
+    /// The tracks the file describes.
+    pub fn tracks(&self) -> Vec<AudioTrack> {
+        self.tracks.clone()
+    }
 }
 
 /// The writer and the audio threads, running on the recording clock.
@@ -553,13 +693,14 @@ pub(crate) struct Started {
     pub start: i64,
     writer: JoinHandle<Result<()>>,
     audio: Vec<JoinHandle<Result<()>>>,
+    keep: Vec<Box<dyn Send>>,
 }
 
 /// Starts the writer and the audio threads. The recording clock starts here.
-pub(crate) fn begin<E: SoundEncoder>(
+pub(crate) fn begin(
     cfg: &RecorderBuilder,
     (width, height): (u32, u32),
-    sources: Vec<AudioSource<E>>,
+    audio: Audio,
     (mux_tx, mux_rx): (&SyncSender<MuxMsg>, Receiver<MuxMsg>),
     running: &Running,
 ) -> Result<Started> {
@@ -571,7 +712,7 @@ pub(crate) fn begin<E: SoundEncoder>(
             width,
             height,
             fps: cfg.fps,
-            audio: sources.iter().map(|s| s.track.clone()).collect(),
+            audio: audio.tracks.clone(),
             trim: 0,
         };
         std::thread::Builder::new()
@@ -580,18 +721,30 @@ pub(crate) fn begin<E: SoundEncoder>(
             .map_err(Error::Io)?
     };
     let start = now_hns();
-    let mut audio = Vec::new();
-    for (index, source) in sources.into_iter().enumerate() {
-        let (stop, pauses, mux) = (running.stop.clone(), running.pauses.clone(), mux_tx.clone());
-        let rate = cfg.audio_rate;
-        audio.push(
+    let rate = cfg.audio_rate;
+    let mut threads = Vec::new();
+    let mut keep = Vec::new();
+    if let Some((track, weights, rx, encoder)) = audio.mix {
+        let mux = mux_tx.clone();
+        threads.push(
             std::thread::Builder::new()
-                .name(format!("telecine audio {index}"))
-                .spawn(move || audio_thread(source.rx, source.encoder, (index, rate), start, &stop, &pauses, mux))
+                .name("telecine mix".into())
+                .spawn(move || mix_thread((track, rate), &weights, rx, encoder, mux))
                 .map_err(Error::Io)?,
         );
     }
-    Ok(Started { start, writer, audio })
+    for (index, (opened, outlet, offset)) in audio.inputs.into_iter().enumerate() {
+        let (stop, pauses, mux) = (running.stop.clone(), running.pauses.clone(), mux_tx.clone());
+        keep.push(opened.keep);
+        let rx = opened.rx;
+        threads.push(
+            std::thread::Builder::new()
+                .name(format!("telecine audio {index}"))
+                .spawn(move || input_thread(rx, outlet, (rate, offset), start, &stop, &pauses, mux))
+                .map_err(Error::Io)?,
+        );
+    }
+    Ok(Started { start, writer, audio: threads, keep })
 }
 
 impl Started {
@@ -604,6 +757,7 @@ impl Started {
         running.counters.duration_hns.store((end - self.start).max(0), Ordering::Relaxed);
         let audio: Result<Vec<()>> =
             self.audio.into_iter().map(|t| t.join().map_err(|_| Error::Stopped("an audio track"))?).collect();
+        drop(self.keep);
         let written = self.writer.join().map_err(|_| Error::Stopped("the file writer"))?;
         audio?;
         written
@@ -620,28 +774,92 @@ fn latency(rate: u32) -> i64 {
     rate as i64 / 10
 }
 
-/// Lines captured sound up with the recording clock and encodes it as `track`.
-fn audio_thread(
+/// Scales stereo `pcm` from gain `from` to `to`, sliding across it so a
+/// change doesn't click.
+fn apply_gain(pcm: &mut [f32], from: f32, to: f32) {
+    if from == 1.0 && to == 1.0 {
+        return;
+    }
+    if from == 0.0 && to == 0.0 {
+        pcm.fill(0.0);
+        return;
+    }
+    let frames = (pcm.len() / 2).max(1);
+    for (i, frame) in pcm.chunks_mut(2).enumerate() {
+        let gain = from + (to - from) * (i + 1) as f32 / frames as f32;
+        for s in frame {
+            *s *= gain;
+        }
+    }
+}
+
+fn send(packets: &mut Vec<mux::Packet>, track: usize, mux: &SyncSender<MuxMsg>) -> Result<()> {
+    for packet in packets.drain(..) {
+        mux.send(MuxMsg::Audio(track, packet)).map_err(|_| Error::Stopped("the file writer"))?;
+    }
+    Ok(())
+}
+
+/// Lines an input's sound up with the recording clock, sample-counted from
+/// the start, and hands it to its track and the mix.
+fn input_thread(
     rx: Receiver<AudioChunk>,
-    mut aac: impl SoundEncoder,
-    (track, rate): (usize, u32),
+    mut outlet: Outlet,
+    (rate, offset): (u32, i64),
     start: i64,
     stop: &AtomicBool,
     pauses: &Pauses,
     mux: SyncSender<MuxMsg>,
 ) -> Result<()> {
+    let result = pump(rx, &mut outlet, (rate, offset), start, stop, pauses, &mux);
+    if let Some((track, _)) = &outlet.track {
+        let _ = mux.send(MuxMsg::AudioEnd(*track));
+    }
+    if let Some((slot, mix)) = &outlet.mix {
+        let _ = mix.send((*slot, None));
+    }
+    result
+}
+
+fn pump(
+    rx: Receiver<AudioChunk>,
+    outlet: &mut Outlet,
+    (rate, offset): (u32, i64),
+    start: i64,
+    stop: &AtomicBool,
+    pauses: &Pauses,
+    mux: &SyncSender<MuxMsg>,
+) -> Result<()> {
     let to_frames = |hns: i64| ((hns - start) as i128 * rate as i128 / HNS_PER_SEC as i128) as i64;
     let mut written = 0i64;
     let mut pcm: Vec<f32> = Vec::new();
     let mut packets = Vec::new();
-    let send = |packets: &mut Vec<mux::Packet>| -> Result<()> {
-        for packet in packets.drain(..) {
-            mux.send(MuxMsg::Audio(track, packet)).map_err(|_| Error::Stopped("the file writer"))?;
+    let mut gain = outlet.level.current();
+    let silence = |pcm: &mut Vec<f32>, frames: i64| pcm.resize(pcm.len() + frames.max(0) as usize * 2, 0.0);
+    let mut flush = |pcm: &mut Vec<f32>| -> Result<()> {
+        if pcm.is_empty() {
+            return Ok(());
         }
+        if let Some(denoiser) = &mut outlet.denoiser {
+            denoiser.process_f32(pcm);
+        }
+        let to = outlet.level.current();
+        apply_gain(pcm, gain, to);
+        gain = to;
+        if let Some((slot, mix)) = &outlet.mix {
+            // A closed mix only ends the mix; the track goes on.
+            let _ = mix.send((*slot, Some(pcm.clone())));
+        }
+        if let Some((track, encoder)) = &mut outlet.track {
+            SoundEncoder::encode(encoder, pcm, &mut packets)?;
+            send(&mut packets, *track, mux)?;
+        }
+        pcm.clear();
         Ok(())
     };
-    let silence = |pcm: &mut Vec<f32>, frames: i64| pcm.resize(pcm.len() + frames.max(0) as usize * 2, 0.0);
 
+    // Once stopped: the last frame, and how long late sound is waited for.
+    let mut end: Option<(i64, i64)> = None;
     loop {
         let chunk = match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(chunk) => Some(chunk),
@@ -649,9 +867,14 @@ fn audio_thread(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let idle = chunk.is_none();
+        if end.is_none() && stop.load(Ordering::Acquire) {
+            let now = now_hns();
+            let last = pauses.unpaused(now).map_or(written, to_frames);
+            end = Some((last, now + HNS_PER_SEC / 2));
+        }
         if let Some(chunk) = chunk {
             // Sound from while the recording was paused is dropped.
-            if let Some(at) = pauses.unpaused(chunk.at) {
+            if let Some(at) = pauses.unpaused(chunk.at - offset) {
                 let at = to_frames(at);
                 let frames = (chunk.pcm.len() / 2) as i64;
                 let mut skip = 0;
@@ -665,7 +888,7 @@ fn audio_thread(
                 pcm.extend_from_slice(&chunk.pcm[skip as usize * 2..]);
                 written += frames - skip;
             }
-        } else if let Some(now) = pauses.unpaused(now_hns()) {
+        } else if let Some(now) = pauses.unpaused(now_hns() - offset) {
             // Nothing playing: keep the track running with silence.
             let target = to_frames(now) - latency(rate);
             if target > written + gap(rate) {
@@ -673,22 +896,87 @@ fn audio_thread(
                 written = target;
             }
         }
-        if !pcm.is_empty() {
-            aac.encode(&pcm, &mut packets)?;
-            pcm.clear();
-            send(&mut packets)?;
+        if let Some((last, until)) = end {
+            // Sources keep sending; nothing past the stop goes in.
+            if written > last {
+                let cut = ((written - last) as usize * 2).min(pcm.len());
+                pcm.truncate(pcm.len() - cut);
+                written = last;
+            }
+            if idle || written >= last || now_hns() > until {
+                break;
+            }
         }
-        if stop.load(Ordering::Acquire) && idle {
-            break;
-        }
+        flush(&mut pcm)?;
     }
     // Pad to the stop time so the track ends with the video.
-    if let Some(now) = pauses.unpaused(now_hns()) {
-        silence(&mut pcm, to_frames(now) - written);
+    let last = match end {
+        Some((last, _)) => last,
+        None => pauses.unpaused(now_hns()).map_or(written, to_frames),
+    };
+    silence(&mut pcm, last - written);
+    flush(&mut pcm)?;
+    if let Some((track, encoder)) = &mut outlet.track {
+        SoundEncoder::finish(encoder, &mut packets)?;
+        send(&mut packets, *track, mux)?;
     }
-    aac.encode(&pcm, &mut packets)?;
-    aac.finish(&mut packets)?;
-    send(&mut packets)?;
-    let _ = mux.send(MuxMsg::AudioEnd(track));
     Ok(())
+}
+
+/// Adds the inputs' sound with their weights and encodes the sum as
+/// `track`, as far as every running input has delivered.
+fn mix_thread(
+    (track, rate): (usize, u32),
+    weights: &[f32],
+    rx: Receiver<MixMsg>,
+    mut encoder: Encoder,
+    mux: SyncSender<MuxMsg>,
+) -> Result<()> {
+    let result = mix_loop(rate, weights, rx, &mut encoder, track, &mux);
+    let _ = mux.send(MuxMsg::AudioEnd(track));
+    result
+}
+
+fn mix_loop(
+    rate: u32,
+    weights: &[f32],
+    rx: Receiver<MixMsg>,
+    encoder: &mut Encoder,
+    track: usize,
+    mux: &SyncSender<MuxMsg>,
+) -> Result<()> {
+    let mut queues: Vec<VecDeque<f32>> = vec![VecDeque::new(); weights.len()];
+    let mut ended = vec![false; weights.len()];
+    let mut out: Vec<f32> = Vec::new();
+    let mut packets = Vec::new();
+    let mut mix_out = |queues: &mut [VecDeque<f32>], samples: usize| -> Result<()> {
+        out.clear();
+        out.extend((0..samples).map(|_| {
+            queues.iter_mut().zip(weights).map(|(queue, &weight)| queue.pop_front().map_or(0.0, |s| s * weight)).sum::<f32>()
+        }));
+        SoundEncoder::encode(encoder, &out, &mut packets)?;
+        send(&mut packets, track, mux)
+    };
+    loop {
+        match rx.recv() {
+            Ok((slot, Some(pcm))) => queues[slot].extend(pcm),
+            Ok((slot, None)) => ended[slot] = true,
+            Err(_) => break,
+        }
+        if ended.iter().all(|&e| e) {
+            break;
+        }
+        // An ended input adds silence from here on.
+        let ready = queues.iter().zip(&ended).filter(|(_, e)| !**e).map(|(q, _)| q.len()).min().unwrap_or(0);
+        if ready >= gap(rate) as usize * 2 {
+            mix_out(&mut queues, ready)?;
+        }
+    }
+    // Every input padded itself to the stop time; mix what is left.
+    let rest = queues.iter().map(VecDeque::len).max().unwrap_or(0);
+    if rest > 0 {
+        mix_out(&mut queues, rest)?;
+    }
+    SoundEncoder::finish(encoder, &mut packets)?;
+    send(&mut packets, track, mux)
 }

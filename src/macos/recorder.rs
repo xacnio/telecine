@@ -12,8 +12,7 @@ use super::video::{VideoEncoder, VideoSettings};
 use crate::clock::{now_hns, HNS_PER_SEC};
 use crate::error::{Error, Result};
 use crate::mux::MuxMsg;
-use crate::session::{self, AudioSource, Info, RecorderBuilder, Running};
-use crate::sound_encode::SoundEncoder;
+use crate::session::{self, Info, RecorderBuilder, Running};
 
 pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Result<Info>>) -> Result<()> {
     let setup = (|| {
@@ -21,17 +20,10 @@ pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Resu
         let source_size = cfg.area.map_or(target.size, |a| (a.2, a.3));
         let (width, height) = cfg.size.unwrap_or_else(|| session::fit(source_size, cfg.max_height));
 
-        // One track each, system sound first.
-        let mut sources = Vec::new();
         let shared = Arc::new(Shared::new());
-        for (on, name, slot) in [(cfg.system_audio, "System", &shared.system), (cfg.microphone, "Microphone", &shared.microphone)] {
-            if on {
-                let encoder = SoundEncoder::new(cfg.audio_codec, cfg.audio_rate, 2, cfg.audio_bitrate_kbps)?;
-                let (tx, rx) = mpsc::channel();
-                *slot.lock().unwrap() = Some(tx);
-                sources.push(AudioSource { track: encoder.track(name), encoder, rx });
-            }
-        }
+        let audio = session::Audio::open(&cfg, &running.levels, |source| {
+            super::audio::open_audio(source, cfg.audio_rate, cfg.exclude_own_audio)
+        })?;
 
         // About two seconds of packets; the writer only stalls on a stalled disk.
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(cfg.fps as usize * 2 + 256);
@@ -43,9 +35,9 @@ pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Resu
             fps: cfg.fps,
             cursor: cfg.cursor,
             area: cfg.area,
-            system_audio: cfg.system_audio,
-            microphone: cfg.microphone,
-            exclude_own_audio: cfg.exclude_own_audio,
+            system_audio: false,
+            microphone: false,
+            exclude_own_audio: false,
             audio_rate: cfg.audio_rate,
         };
         let capture = Capture::start(&target, &options, shared)?;
@@ -55,7 +47,7 @@ pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Resu
             std::thread::sleep(Duration::from_millis(2));
         }
         let info = Info { encoder: encoder.name().to_string(), width, height };
-        let started = match session::begin(&cfg, (width, height), sources, (&mux_tx, mux_rx), &running) {
+        let started = match session::begin(&cfg, (width, height), audio, (&mux_tx, mux_rx), &running) {
             Ok(started) => started,
             Err(err) => {
                 capture.stop();

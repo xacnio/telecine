@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use telecine::{Recorder, VideoCodec};
+use telecine::{AudioInput, AudioSource, Recorder, VideoCodec};
 
 use crate::convert::{AudioArg, CodecArg, EncoderArg, PresetArg};
 use crate::{container_for, parse_size, parse_time, Result};
@@ -77,19 +77,22 @@ pub struct Args {
     full_window: bool,
     /// Moves the sound this many milliseconds earlier (later when negative),
     /// for output devices that hand it over late.
-    #[cfg(windows)]
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     audio_offset: i32,
-    /// Audio tracks, comma separated: system, mic, app (the window's
-    /// program) and others (all but it), or none. `name+0.5` also mixes the
-    /// source into a first "Mix" track at that level, `name*0.5` only into it.
-    #[cfg(windows)]
+    /// Audio tracks, comma separated: system, mic, app (the program) and
+    /// others (all but it), mic:ID and out:ID for a microphone or playback
+    /// device from `telecine audio-devices`, or none. `name+0.5` also mixes
+    /// the source into a first "Mix" track at that level, `name*0.5` only
+    /// into it.
     #[arg(long, default_value = "system")]
     tracks: String,
     /// Takes background noise out of the microphone.
-    #[cfg(windows)]
     #[arg(long)]
     denoise: bool,
+    /// The program the app and others tracks follow, by its process id.
+    #[cfg(not(windows))]
+    #[arg(long)]
+    pid: Option<u32>,
     /// Records this monitor, by its place in the list.
     #[cfg(not(windows))]
     #[arg(long)]
@@ -109,14 +112,6 @@ pub struct Args {
     #[cfg(target_os = "linux")]
     #[arg(long)]
     portal_token: Option<String>,
-    /// Leaves the system sound out.
-    #[cfg(not(windows))]
-    #[arg(long)]
-    no_system_audio: bool,
-    /// Records the microphone too.
-    #[cfg(not(windows))]
-    #[arg(long)]
-    microphone: bool,
 }
 
 /// What a line typed while recording asks for.
@@ -125,7 +120,6 @@ enum Command {
     Pause,
     Save,
     /// Mutes or unmutes an audio track, counted from 1.
-    #[cfg(windows)]
     Mute(usize),
 }
 
@@ -138,9 +132,7 @@ fn commands() -> mpsc::Receiver<Command> {
             let command = match line {
                 "p" => Command::Pause,
                 "s" => Command::Save,
-                #[cfg(windows)]
                 "m" => Command::Mute(1),
-                #[cfg(windows)]
                 _ if line.starts_with('m') && line[1..].trim().parse::<usize>().is_ok() => {
                     Command::Mute(line[1..].trim().parse().unwrap_or(1))
                 }
@@ -164,9 +156,8 @@ fn replay_path(path: &Path, n: u32) -> PathBuf {
 /// Runs the recording until it is told to stop or its time is up.
 fn drive(recorder: &Recorder, args: &Args) -> Result<()> {
     let rx = commands();
-    let mute = if cfg!(windows) { ", m N and Enter mutes or unmutes audio track N" } else { "" };
     eprintln!(
-        "Enter stops, p and Enter pauses or resumes{}{mute}",
+        "Enter stops, p and Enter pauses or resumes{}, m N and Enter mutes or unmutes audio track N",
         if args.replay.is_some() { ", s and Enter saves the replay" } else { "" }
     );
     let began = Instant::now();
@@ -194,7 +185,6 @@ fn drive(recorder: &Recorder, args: &Args) -> Result<()> {
                     Err(e) => eprintln!("saving the replay: {e}"),
                 }
             }
-            #[cfg(windows)]
             Ok(Command::Mute(n)) => {
                 let input = n.saturating_sub(1);
                 match recorder.is_muted(input).and_then(|muted| recorder.set_muted(input, !muted).map(|_| !muted)) {
@@ -228,9 +218,48 @@ fn codec(args: &Args) -> VideoCodec {
     }
 }
 
+/// The sound sources `--tracks` names; `pid` is the program app and others
+/// follow.
+fn audio_inputs(args: &Args, pid: Option<u32>) -> Result<Vec<AudioInput>> {
+    let mut audio = Vec::new();
+    for part in args.tracks.split(',').map(str::trim).filter(|t| !t.is_empty() && *t != "none") {
+        let (name, mix) = match part.find(['+', '*']) {
+            Some(at) => (&part[..at], Some((&part[at..at + 1], part[at + 1..].parse().unwrap_or(1.0)))),
+            None => (part, None),
+        };
+        let need_pid = || pid.ok_or(if cfg!(windows) { "the app and others tracks need --window" } else { "the app and others tracks need --pid" });
+        let (kind, id) = name.split_once(':').map_or((name, None), |(kind, id)| (kind, Some(id.to_string())));
+        let input = match (kind, id) {
+            ("system", None) => AudioInput::new(AudioSource::System, "System Audio"),
+            ("mic", id) => AudioInput::new(AudioSource::Microphone(id), "Microphone"),
+            ("out", Some(id)) => AudioInput::new(AudioSource::Playback(id), "Playback"),
+            ("app", None) => AudioInput::new(AudioSource::Process(need_pid()?), "Application"),
+            ("others", None) => AudioInput::new(AudioSource::SystemExcept(need_pid()?), "Other Apps"),
+            _ => return Err(format!("unknown audio track {name}").into()),
+        };
+        let input = input.offset_ms(args.audio_offset).noise_suppression(args.denoise && kind == "mic");
+        audio.push(match mix {
+            Some(("+", weight)) => input.mixed(weight),
+            Some((_, weight)) => input.mix_only(weight),
+            None => input,
+        });
+    }
+    Ok(audio)
+}
+
+/// `telecine audio-devices`: the playback devices and microphones.
+pub fn devices() -> Result<()> {
+    for device in telecine::audio_devices()? {
+        let kind = if device.input { "mic" } else { "out" };
+        let default = if device.default { " (default)" } else { "" };
+        println!("{kind}:{}  {}{default}", device.id, device.name);
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub fn run(args: Args) -> Result<()> {
-    use telecine::{AudioInput, AudioSource, Encoder, Source};
+    use telecine::{Encoder, Source};
 
     let container = container_for(&args.output, !args.regular).ok_or("the output must end in .mp4, .mov, .mkv, .webm or .ts")?;
     let (source, pid) = match &args.window {
@@ -240,27 +269,7 @@ pub fn run(args: Args) -> Result<()> {
         }
         None => (Source::PrimaryMonitor, None),
     };
-    let mut audio = Vec::new();
-    for part in args.tracks.split(',').map(str::trim).filter(|t| !t.is_empty() && *t != "none") {
-        let (name, mix) = match part.find(['+', '*']) {
-            Some(at) => (&part[..at], Some((&part[at..at + 1], part[at + 1..].parse().unwrap_or(1.0)))),
-            None => (part, None),
-        };
-        let need_pid = || pid.ok_or("the app and others tracks need --window");
-        let input = match name {
-            "system" => AudioInput::new(AudioSource::System, "System Audio"),
-            "mic" => AudioInput::new(AudioSource::Microphone(None), "Microphone"),
-            "app" => AudioInput::new(AudioSource::Process(need_pid()?), "Application"),
-            "others" => AudioInput::new(AudioSource::SystemExcept(need_pid()?), "Other Apps"),
-            other => return Err(format!("unknown audio track {other}").into()),
-        };
-        let input = input.offset_ms(args.audio_offset).noise_suppression(args.denoise && name == "mic");
-        audio.push(match mix {
-            Some(("+", weight)) => input.mixed(weight),
-            Some((_, weight)) => input.mix_only(weight),
-            None => input,
-        });
-    }
+    let audio = audio_inputs(&args, pid)?;
     let encoder = match args.encoder {
         EncoderArg::Gpu => Encoder::Hardware,
         #[cfg(feature = "x264")]
@@ -339,8 +348,7 @@ pub fn run(args: Args) -> Result<()> {
         .fps(args.fps)
         .rate_control(crate::convert::rate(args.bitrate, args.max_bitrate, args.quality))
         .cursor(!args.no_cursor)
-        .system_audio(!args.no_system_audio)
-        .microphone(args.microphone)
+        .audio_tracks(audio_inputs(&args, args.pid)?)
         .audio_codec(args.audio.into())
         .audio_bitrate_kbps(args.audio_bitrate);
     #[cfg(all(target_os = "linux", any(feature = "x264", feature = "x265", feature = "svt-av1")))]

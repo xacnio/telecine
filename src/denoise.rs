@@ -11,9 +11,9 @@ const FRAME: usize = DenoiseState::FRAME_SIZE;
 pub(crate) struct Denoiser {
     states: Vec<Box<DenoiseState<'static>>>,
     channels: usize,
-    /// Input still short of a whole frame.
-    pending: Vec<i16>,
-    ready: VecDeque<i16>,
+    /// Input still short of a whole frame, at 16-bit scale.
+    pending: Vec<f32>,
+    ready: VecDeque<f32>,
     input: Vec<f32>,
     output: Vec<f32>,
 }
@@ -30,7 +30,7 @@ impl Denoiser {
             channels,
             pending: Vec::new(),
             // The frame held back, as silence at the start.
-            ready: VecDeque::from(vec![0; FRAME * channels]),
+            ready: VecDeque::from(vec![0.0; FRAME * channels]),
             input: vec![0.0; FRAME],
             output: vec![0.0; FRAME],
         }
@@ -38,26 +38,40 @@ impl Denoiser {
 
     /// Replaces `pcm` with the same number of denoised samples.
     pub fn process(&mut self, pcm: &mut [i16]) {
-        self.pending.extend_from_slice(pcm);
+        self.pending.extend(pcm.iter().map(|&s| s as f32));
+        self.run();
+        for s in pcm.iter_mut() {
+            *s = self.ready.pop_front().unwrap_or(0.0).round().clamp(-32768.0, 32767.0) as i16;
+        }
+    }
+
+    /// The same for samples in -1..1.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn process_f32(&mut self, pcm: &mut [f32]) {
+        self.pending.extend(pcm.iter().map(|&s| s * 32768.0));
+        self.run();
+        for s in pcm.iter_mut() {
+            *s = self.ready.pop_front().unwrap_or(0.0) / 32768.0;
+        }
+    }
+
+    /// Denoises the whole frames pending.
+    fn run(&mut self) {
         let block = FRAME * self.channels;
         let whole = self.pending.len() / block * block;
-        let mut done = vec![0i16; whole];
-        for (frames, out) in self.pending[..whole].chunks_exact(block).zip(done.chunks_exact_mut(block)) {
+        for start in (0..whole).step_by(block) {
+            let frames = &mut self.pending[start..start + block];
             for (c, state) in self.states.iter_mut().enumerate() {
                 for (i, s) in self.input.iter_mut().enumerate() {
-                    *s = frames[i * self.channels + c] as f32;
+                    *s = frames[i * self.channels + c];
                 }
                 state.process_frame(&mut self.output, &self.input);
                 for (i, s) in self.output.iter().enumerate() {
-                    out[i * self.channels + c] = s.round().clamp(-32768.0, 32767.0) as i16;
+                    frames[i * self.channels + c] = s.clamp(-32768.0, 32767.0);
                 }
             }
         }
-        self.pending.drain(..whole);
-        self.ready.extend(done);
-        for s in pcm.iter_mut() {
-            *s = self.ready.pop_front().unwrap_or(0);
-        }
+        self.ready.extend(self.pending.drain(..whole));
     }
 }
 

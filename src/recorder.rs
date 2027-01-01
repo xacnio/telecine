@@ -22,7 +22,8 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW};
 
 use crate::codec::{RateControl, VideoCodec};
-use crate::audio::{self, AudioSource, AudioStats, Input, Level, MixMsg, Outlet};
+use crate::audio::{self, AudioStats, Input, MixMsg, Outlet};
+use crate::audio_input::{AudioInput, AudioSource, Level};
 use crate::capture::{Capture, CaptureOptions, Latest, Shared, Source};
 use crate::clock::{now_hns, Pauses, Timer, HNS_PER_SEC};
 use crate::denoise::{self, Denoiser};
@@ -38,83 +39,6 @@ use crate::mux::{self, AudioTrack, MuxConfig, MuxMsg, MuxStats};
 use crate::output::{self, Container, Outputs};
 use crate::stream::{Stream, StreamStats};
 use crate::{convert::Converter, mf};
-
-/// One audio source of the recording: a track of its own, part of the mix
-/// track, or both.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AudioInput {
-    /// What to capture.
-    pub source: AudioSource,
-    /// Track title players show.
-    pub name: String,
-    /// Weight in the mix track, 1.0 for the level as captured; `None` leaves it out.
-    pub mix: Option<f32>,
-    /// Gets a track of its own.
-    pub own_track: bool,
-    /// Moves the sound this many milliseconds earlier (later when negative),
-    /// for audio paths that hand it over late, like some virtual devices.
-    pub offset_ms: i32,
-    /// Starts muted; see [`Recorder::set_muted`].
-    pub muted: bool,
-    /// Volume, 1.0 for the level as captured; see [`Recorder::set_gain`].
-    pub gain: f32,
-    /// Takes background noise out, for a microphone. Needs 48 kHz audio
-    /// and delays the source by 20 ms, which the recording makes up for.
-    pub noise_suppression: bool,
-}
-
-impl AudioInput {
-    /// A track of its own, not in the mix.
-    pub fn new(source: AudioSource, name: impl Into<String>) -> Self {
-        Self {
-            source,
-            name: name.into(),
-            mix: None,
-            own_track: true,
-            offset_ms: 0,
-            muted: false,
-            gain: 1.0,
-            noise_suppression: false,
-        }
-    }
-
-    /// Starts muted.
-    pub fn muted(mut self, muted: bool) -> Self {
-        self.muted = muted;
-        self
-    }
-
-    /// Scales the volume by `gain`, 1.0 for the level as captured.
-    pub fn gain(mut self, gain: f32) -> Self {
-        self.gain = gain;
-        self
-    }
-
-    /// Takes background noise out, such as fans and hiss on a microphone.
-    pub fn noise_suppression(mut self, on: bool) -> Self {
-        self.noise_suppression = on;
-        self
-    }
-
-    /// Moves the sound `ms` milliseconds earlier, or later when negative.
-    pub fn offset_ms(mut self, ms: i32) -> Self {
-        self.offset_ms = ms;
-        self
-    }
-
-    /// Also adds it to the mix track with `weight`.
-    pub fn mixed(mut self, weight: f32) -> Self {
-        self.mix = Some(weight);
-        self
-    }
-
-    /// Only in the mix track, with `weight`.
-    pub fn mix_only(mut self, weight: f32) -> Self {
-        self.mix = Some(weight);
-        self.own_track = false;
-        self
-    }
-}
 
 /// Settings for a recording. Start it with [`RecorderBuilder::start`].
 #[derive(Clone, Debug)]

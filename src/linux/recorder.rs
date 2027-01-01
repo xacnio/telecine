@@ -14,13 +14,12 @@ mod encoding {
 
     use super::super::capture::Screen;
     use super::super::convert::{draw_pointer, to_nv12, Nv12};
-    use super::super::sound::Input;
+    use super::super::sound::open_audio;
     use super::super::encoder::{EncoderSettings, VideoEncoder};
     use super::*;
     use crate::clock::{now_hns, HNS_PER_SEC};
     use crate::mux::{MuxMsg, Packet};
-    use crate::session::{self, AudioSource};
-    use crate::sound_encode::SoundEncoder;
+    use crate::session;
 
     /// VA-API for H.264 when asked and a GPU takes it, else the CPU.
     /// Returns the encoder and its name.
@@ -44,10 +43,10 @@ mod encoding {
             let (width, height) = cfg.size.unwrap_or_else(|| session::fit(screen.size(), cfg.max_height));
             let (codec, encoder_name) = open_encoder(&cfg, width, height)?;
 
-            let sources = audio(&cfg, &running)?;
+            let audio = session::Audio::open(&cfg, &running.levels, |source| open_audio(source, cfg.audio_rate, &running.stop))?;
             let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(cfg.fps as usize * 2 + 256);
             let info = Info { encoder: encoder_name, width, height, portal_token: screen.token() };
-            let started = session::begin(&cfg, (width, height), sources, (&mux_tx, mux_rx), &running)?;
+            let started = session::begin(&cfg, (width, height), audio, (&mux_tx, mux_rx), &running)?;
             // A few frames of slack; beyond that the pacer drops.
             let (frames_tx, frames_rx) = mpsc::sync_channel::<(Nv12, i64)>(3);
             let (spare_tx, spare_rx) = mpsc::channel::<Nv12>();
@@ -74,21 +73,6 @@ mod encoding {
         paced?;
         encoded?;
         rest
-    }
-
-    /// One track per sound input, system sound first.
-    fn audio(cfg: &RecorderBuilder, running: &Running) -> Result<Vec<AudioSource<SoundEncoder>>> {
-        let mut sources = Vec::new();
-        for (on, name, device) in [(cfg.system_audio, "System", Some(c"@DEFAULT_MONITOR@")), (cfg.microphone, "Microphone", None)] {
-            if on {
-                let input = Input::open(device, cfg.audio_rate)?;
-                let encoder = SoundEncoder::new(cfg.audio_codec, cfg.audio_rate, 2, cfg.audio_bitrate_kbps)?;
-                let (tx, rx) = mpsc::channel();
-                input.spawn(tx, running.stop.clone())?;
-                sources.push(AudioSource { track: encoder.track(name), encoder, rx });
-            }
-        }
-        Ok(sources)
     }
 
     /// Grabs, converts and queues a frame `fps` times a second until stopped.

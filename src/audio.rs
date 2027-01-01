@@ -6,7 +6,7 @@
 //! packet's QPC time when Windows provides it, else from the wall clock.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +29,7 @@ use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, WaitForSingleObject,
 };
 
+use crate::audio_input::{AudioDevice, AudioSource, Level};
 use crate::clock::{now_hns, Pauses, HNS_PER_SEC};
 use crate::denoise::Denoiser;
 use crate::encode::sound::SoundEncoder;
@@ -51,19 +52,43 @@ fn latency(rate: u32) -> i64 {
 }
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
-/// Where a track's audio comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AudioSource {
-    /// Everything the default speakers play.
-    System,
-    /// Everything a playback device plays, by its endpoint id.
-    Playback(String),
-    /// Everything except one process and its children, such as the recorder's own app.
-    SystemExcept(u32),
-    /// One process and its children, such as a game. Windows 10 2004 or later.
-    Process(u32),
-    /// The default microphone, or one by its endpoint id.
-    Microphone(Option<String>),
+/// The active playback devices and microphones.
+pub fn audio_devices() -> Result<Vec<AudioDevice>> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Media::Audio::{eAll, IMMEndpoint, DEVICE_STATE_ACTIVE};
+    use windows::Win32::System::Com::{CoTaskMemFree, STGM_READ};
+
+    com_thread()?;
+    let id_of = |device: &IMMDevice| -> Result<String> {
+        unsafe {
+            let id = device.GetId().context("Listing audio devices")?;
+            let text = id.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(id.0 as *const _));
+            Ok(text)
+        }
+    };
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).context("Listing audio devices")?;
+        let default = |flow| devices.GetDefaultAudioEndpoint(flow, eConsole).ok().and_then(|d| id_of(&d).ok());
+        let defaults = [default(eRender), default(eCapture)];
+        let list = devices.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE).context("Listing audio devices")?;
+        let mut out = Vec::new();
+        for i in 0..list.GetCount().context("Listing audio devices")? {
+            let device = list.Item(i).context("Listing audio devices")?;
+            let id = id_of(&device)?;
+            let input = device.cast::<IMMEndpoint>().and_then(|e| e.GetDataFlow()).is_ok_and(|flow| flow == eCapture);
+            // The device's friendly name.
+            let key = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+            let name = device
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|store| store.GetValue(&key))
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let default = defaults[input as usize].as_deref() == Some(id.as_str());
+            out.push(AudioDevice { id, name, input, default });
+        }
+        Ok(out)
+    }
 }
 
 pub(crate) struct AudioStats {
@@ -228,39 +253,6 @@ pub(crate) struct Outlet {
     pub denoiser: Option<Denoiser>,
 }
 
-/// A source's volume, changed while recording.
-pub(crate) struct Level {
-    muted: AtomicBool,
-    gain: AtomicU32,
-}
-
-impl Level {
-    pub fn new(muted: bool, gain: f32) -> Self {
-        Self { muted: AtomicBool::new(muted), gain: AtomicU32::new(gain.max(0.0).to_bits()) }
-    }
-
-    pub fn set_muted(&self, muted: bool) {
-        self.muted.store(muted, Ordering::Relaxed);
-    }
-
-    pub fn is_muted(&self) -> bool {
-        self.muted.load(Ordering::Relaxed)
-    }
-
-    pub fn set_gain(&self, gain: f32) {
-        self.gain.store(gain.max(0.0).to_bits(), Ordering::Relaxed);
-    }
-
-    pub fn gain(&self) -> f32 {
-        f32::from_bits(self.gain.load(Ordering::Relaxed))
-    }
-
-    /// The gain to use now: 0 while muted.
-    fn now(&self) -> f32 {
-        if self.is_muted() { 0.0 } else { self.gain() }
-    }
-}
-
 /// Scales `pcm` from gain `from` to `to`, sliding across it so a change
 /// doesn't click.
 fn apply_gain(pcm: &mut [i16], from: f32, to: f32) {
@@ -352,7 +344,7 @@ fn pump(
     let to_frames = |hns: i64| ((hns - start) as i128 * rate as i128 / HNS_PER_SEC as i128) as i64;
     let mut written: i64 = 0;
     let mut pcm: Vec<i16> = Vec::with_capacity(rate as usize * channels / 10);
-    let mut gain = outlet.level.now();
+    let mut gain = outlet.level.current();
 
     let mut flush = |pcm: &mut Vec<i16>, written: &mut i64| -> Result<()> {
         if pcm.is_empty() {
@@ -363,7 +355,7 @@ fn pump(
         if let Some(denoiser) = &mut outlet.denoiser {
             denoiser.process(pcm);
         }
-        let to = outlet.level.now();
+        let to = outlet.level.current();
         apply_gain(pcm, gain, to);
         gain = to;
         if let Some((slot, mix)) = &outlet.mix {
@@ -534,5 +526,18 @@ impl Drop for Event {
     fn drop(&mut self) {
         // SAFETY: Created by CreateEventW and closed once.
         let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "needs sound devices"]
+    fn lists_sound_devices() {
+        let devices = super::audio_devices().unwrap();
+        for device in &devices {
+            eprintln!("{device:?}");
+        }
+        assert!(devices.iter().all(|d| !d.id.is_empty() && !d.name.is_empty()));
     }
 }

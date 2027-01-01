@@ -35,6 +35,8 @@ all-features = true
 native-tls = { version = "0.2", optional = true }
 telecine-x264-sys = { version = "0.1.2", path = "crates/telecine-x264-sys", optional = true }
 telecine-x265-sys = { version = "0.1.2", path = "crates/telecine-x265-sys", optional = true }
+# RNNoise in Rust, for the microphone's noise suppression.
+nnnoiseless = { version = "0.5", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
@@ -68,11 +70,10 @@ windows = { version = "0.101", features = [
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_HiDpi",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.101"
-# RNNoise in Rust, for the microphone's noise suppression.
-nnnoiseless = { version = "0.5", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

@@ -33,8 +33,8 @@ lists every gap.
 | System | Windows 10 1903 or later | macOS 12.3 or later | X11, or Wayland through the desktop portal |
 | Capture | Monitor, window (client area or whole), fixed area of either | Display, part of one, window | Monitor, part of one, window; under Wayland the one picked in the screen sharing dialog |
 | Video encoding | NVENC, Media Foundation (AMD, Intel), x264, x265, SVT-AV1 | VideoToolbox: H.264, HEVC | VA-API: H.264; CPU: x264, x265, SVT-AV1 |
-| Audio capture | System, one process, all but one process, any playback device, microphones | System sound (macOS 13), microphone (macOS 15) | System sound and microphone from PulseAudio or PipeWire |
-| Audio tracks while recording | One per source, mixed or both; volume, mute, noise suppression, delay; volume and mute change live | System sound and microphone as two tracks; nothing changes live | System sound and microphone as two tracks; nothing changes live |
+| Audio capture | System, one process, all but one process, any playback device, microphones | The same; system sound and processes need macOS 13, a playback device macOS 14.2 | The same, from PulseAudio or PipeWire |
+| Audio tracks while recording | One per source, mixed or both; volume, mute, noise suppression, delay; volume and mute change live | The same | The same |
 | Live capture controls | Pause, move the area, cover picture, freeze, restart capture, snapshots | Pause | Pause |
 | Audio codecs | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC |
 | Files, replay buffer, streaming | Yes | Yes | Yes |
@@ -54,10 +54,6 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 **On macOS and Linux, compared with Windows**
 
-- Recording takes only system sound and the default microphone, as two
-  tracks. One process's sound, everything but one process, a chosen playback
-  device or microphone, mixing tracks, per-track volume, mute, delay and noise
-  suppression are Windows only.
 - While recording, only pause works. Moving the area, a cover picture,
   freezing the picture, restarting the capture and snapshots are Windows only,
   and so are capturing a window's client area alone, secondary windows and the
@@ -129,15 +125,17 @@ when no GPU takes it.
 
 ### Audio
 
-On Windows, telecine records system sound, one process (such as a game),
-everything but one process, any playback device and microphones. Each source
-can be its own track, mixed into one, or both. Each has its own volume and
-mute that can change while recording, and a microphone can have noise
-suppression. Tracks are encoded as AAC, Opus, MP3 or FLAC.
+telecine records system sound, one process (such as a game) with the
+processes it started, everything but one process, any playback device and
+microphones. Each source can be its own track, mixed into one, or both. Each
+has its own volume and mute that can change while recording, and a microphone
+can have noise suppression. `audio_devices` lists the playback devices and
+microphones. Tracks are encoded as AAC, Opus, MP3 or FLAC.
 
-On macOS, system sound (macOS 13) and the microphone (macOS 15) are recorded;
-on Linux, system sound and the microphone come from PulseAudio or PipeWire.
-Both encode their tracks as AAC, Opus, MP3 or FLAC. Windows encodes AAC, MP3
+Windows uses WASAPI; macOS uses ScreenCaptureKit for system and process sound
+(macOS 13), the microphone's audio unit, and a process tap for a playback
+device (macOS 14.2); Linux uses PulseAudio or PipeWire's PulseAudio server,
+with a program's streams followed as they come and go. Windows encodes AAC, MP3
 and FLAC through Media Foundation; macOS uses AudioToolbox for AAC; elsewhere
 AAC-LC, MP3 and FLAC have encoders of this crate's own.
 
@@ -350,6 +348,7 @@ telecine gif clip.mp4 moment.gif -s 12 -e 16 --width 480 --fps 15   # or moment.
 telecine convert moment.gif moment.webp     # animated; --quality 100 is lossless
 telecine repair cut-off.mp4
 telecine record game.mp4 --window "Game" --tracks app,mic --denoise -t 60
+telecine audio-devices                      # ids for --tracks mic:ID and out:ID
 telecine play clip.mp4                      # keys below; drop another file on the window to play it
 telecine play film.mkv --audio-track 2 --speed 1.5 --loop
 telecine play film.mp4 --sub film.tr.srt    # film.srt or film.vtt beside it is found by itself

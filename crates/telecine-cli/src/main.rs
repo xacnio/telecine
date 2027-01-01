@@ -38,6 +38,8 @@ enum Command {
     Repair(convert::RepairArgs),
     /// Records the screen and its sound.
     Record(record::Args),
+    /// Lists the playback devices and microphones a recording can take.
+    AudioDevices,
     /// Plays a file in a window.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Play(play::Args),
@@ -54,6 +56,7 @@ fn main() -> ExitCode {
         Command::Join(args) => convert::join(args),
         Command::Repair(args) => convert::repair(args),
         Command::Record(args) => record::run(args),
+        Command::AudioDevices => record::devices(),
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         Command::Play(args) => play::run(args),
         Command::Thumbnail(args) => picture::thumbnail(args),

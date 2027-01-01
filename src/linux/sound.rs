@@ -7,9 +7,10 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use crate::audio_input::AudioSource;
 use crate::clock::{now_hns, HNS_PER_SEC};
 use crate::error::{Error, Result};
-use crate::session::AudioChunk;
+use crate::session::{AudioChunk, Opened};
 
 const SAMPLE_FLOAT32LE: c_int = 5;
 const STREAM_RECORD: c_int = 2;
@@ -44,6 +45,27 @@ type New = unsafe extern "C" fn(
 type Read = unsafe extern "C" fn(stream: *mut c_void, data: *mut c_void, bytes: usize, error: *mut c_int) -> c_int;
 type Latency = unsafe extern "C" fn(stream: *mut c_void, error: *mut c_int) -> u64;
 type Free = unsafe extern "C" fn(stream: *mut c_void);
+
+/// Opens `source` as interleaved stereo at `rate`: devices through
+/// PulseAudio's simple API, programs through monitor streams.
+pub(crate) fn open_audio(source: &AudioSource, rate: u32, stop: &Arc<AtomicBool>) -> Result<Opened> {
+    let device = match source {
+        AudioSource::System => Some(c"@DEFAULT_MONITOR@".to_owned()),
+        AudioSource::Playback(sink) => Some(name(&format!("{sink}.monitor"))?),
+        AudioSource::Microphone(None) => None,
+        AudioSource::Microphone(Some(id)) => Some(name(id)?),
+        AudioSource::Process(pid) => return super::pulse::programs(*pid, false, rate),
+        AudioSource::SystemExcept(pid) => return super::pulse::programs(*pid, true, rate),
+    };
+    let input = Input::open(device.as_deref(), rate)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = input.spawn(tx, stop.clone())?;
+    Ok(Opened { rx, keep: Box::new(thread) })
+}
+
+fn name(text: &str) -> Result<std::ffi::CString> {
+    std::ffi::CString::new(text).map_err(|_| Error::Unsupported(format!("no sound device \"{text}\"")))
+}
 
 /// An open recording stream.
 pub(crate) struct Input {

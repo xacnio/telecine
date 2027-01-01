@@ -1,5 +1,6 @@
 //! Screen, window and audio capture with ScreenCaptureKit.
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -14,8 +15,8 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
 use objc2_foundation::{NSArray, NSError, NSString};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoStatus,
-    SCStreamOutput, SCStreamOutputType,
+    SCContentFilter, SCRunningApplication, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
+    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
 };
 
 use super::ffi::{self, Cf, CFTypeRef};
@@ -329,6 +330,7 @@ pub(crate) struct Options {
 
 pub(crate) struct Capture {
     stream: Retained<SCStream>,
+    stopped: std::sync::atomic::AtomicBool,
     _output: Retained<Output>,
     _queue: DispatchRetained<DispatchQueue>,
     pub shared: Arc<Shared>,
@@ -402,16 +404,154 @@ impl Capture {
                     .map_err(|e| Error::Os { context: "Starting capture", message: reason(Retained::as_ptr(&e).cast_mut()) })?;
             }
             wait(|handler| stream.startCaptureWithCompletionHandler(Some(handler)), "Starting capture")?;
-            Ok(Self { stream, _output: output, _queue: queue, shared })
+            Ok(Self { stream, stopped: Default::default(), _output: output, _queue: queue, shared })
         }
     }
 
     pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
         // SAFETY: A started stream.
         let _ = wait(|handler| unsafe { self.stream.stopCaptureWithCompletionHandler(Some(handler)) }, "Stopping capture");
         // Ends the audio threads' input.
         self.shared.system.lock().unwrap().take();
         self.shared.microphone.lock().unwrap().take();
+    }
+}
+
+/// What a sound-only capture hears.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Heard {
+    /// Everything the system plays.
+    System,
+    /// The apps of a process and its children.
+    Programs(u32),
+    /// Everything but them.
+    AllBut(u32),
+}
+
+/// The parent of process `pid`.
+fn parent(pid: u32) -> Option<u32> {
+    unsafe extern "C" {
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
+    }
+    // `struct proc_bsdinfo`, whose parent id is its fifth field.
+    const BSD_INFO: i32 = 3;
+    let mut info = [0u64; 17];
+    // SAFETY: A buffer of the struct's exact size, 136 bytes.
+    let got = unsafe { proc_pidinfo(pid as i32, BSD_INFO, 0, info.as_mut_ptr().cast(), 136) };
+    (got == 136).then(|| (info[2] & 0xffff_ffff) as u32)
+}
+
+/// Whether process `pid` is `root` or one of its children.
+fn descends_from(mut pid: u32, root: u32) -> bool {
+    for _ in 0..64 {
+        if pid == root {
+            return true;
+        }
+        match parent(pid) {
+            Some(up) if up > 1 && up != pid => pid = up,
+            _ => return false,
+        }
+    }
+    false
+}
+
+impl Capture {
+    /// A capture of sound alone, into `tx`. A stream needs a picture too: the
+    /// main display's is asked for at its smallest, once a second, and left
+    /// unused.
+    pub fn sound(heard: Heard, rate: u32, exclude_own: bool, tx: Sender<AudioChunk>) -> Result<Self> {
+        // SAFETY: A plain query.
+        if !unsafe { ffi::CGPreflightScreenCaptureAccess() } {
+            // SAFETY: Shows the system prompt once.
+            unsafe { ffi::CGRequestScreenCaptureAccess() };
+            return Err(Error::Os {
+                context: "Recording sound",
+                message: "screen and system audio recording isn't allowed for this app; allow it in System Settings, \
+                          Privacy & Security, Screen & System Audio Recording"
+                    .into(),
+            });
+        }
+        let content = shareable()?;
+        let shared = Arc::new(Shared::new());
+        *shared.system.lock().unwrap() = Some(tx);
+        // SAFETY: Objects from the capture service, used as documented.
+        unsafe {
+            let main = ffi::CGMainDisplayID();
+            let display = content
+                .displays()
+                .iter()
+                .find(|d| d.displayID() == main)
+                .or_else(|| content.displays().firstObject())
+                .ok_or_else(|| Error::Unsupported("no display to capture with".into()))?;
+            let apps = |root: u32| -> Result<Retained<NSArray<SCRunningApplication>>> {
+                let found: Vec<_> =
+                    content.applications().iter().filter(|a| descends_from(a.processID() as u32, root)).collect();
+                if found.is_empty() {
+                    return Err(Error::Unsupported(format!("no app of process {root} to record")));
+                }
+                Ok(NSArray::from_retained_slice(&found))
+            };
+            let filter = match heard {
+                Heard::System => {
+                    SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new())
+                }
+                Heard::Programs(root) => {
+                    let apps = apps(root)?;
+                    SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
+                        SCContentFilter::alloc(),
+                        &display,
+                        &apps,
+                        &NSArray::new(),
+                    )
+                }
+                Heard::AllBut(root) => {
+                    let apps = apps(root)?;
+                    SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+                        SCContentFilter::alloc(),
+                        &display,
+                        &apps,
+                        &NSArray::new(),
+                    )
+                }
+            };
+            let config = SCStreamConfiguration::new();
+            if !config.respondsToSelector(sel!(setCapturesAudio:)) {
+                return Err(Error::Unsupported("recording sound needs macOS 13 or later".into()));
+            }
+            config.setWidth(2);
+            config.setHeight(2);
+            config.setMinimumFrameInterval(CMTime { value: 1, timescale: 1, flags: CMTimeFlags::Valid, epoch: 0 });
+            config.setCapturesAudio(true);
+            config.setExcludesCurrentProcessAudio(exclude_own);
+            config.setSampleRate(rate as isize);
+            config.setChannelCount(2);
+            let output = Output::new(shared.clone());
+            let stream = SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &filter,
+                &config,
+                Some(ProtocolObject::from_ref(&*output)),
+            );
+            let queue = DispatchQueue::new("telecine sound capture", None);
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    ProtocolObject::from_ref(&*output),
+                    SCStreamOutputType::Audio,
+                    Some(&queue),
+                )
+                .map_err(|e| Error::Os { context: "Recording sound", message: reason(Retained::as_ptr(&e).cast_mut()) })?;
+            wait(|handler| stream.startCaptureWithCompletionHandler(Some(handler)), "Recording sound")?;
+            Ok(Self { stream, stopped: Default::default(), _output: output, _queue: queue, shared })
+        }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            self.stop();
+        }
     }
 }
 
