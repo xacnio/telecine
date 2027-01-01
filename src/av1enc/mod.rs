@@ -4,11 +4,15 @@
 //! picture header and one key frame of intra blocks.
 //!
 //! Each superblock is searched by rate and distortion: partitions (none,
-//! horizontal, vertical, split, down to 4x4), the luma and chroma intra
-//! modes with angle deltas, transform depths and types. The reconstruction
-//! runs through the decoder's own prediction and inverse transforms, then
-//! the deblocking filter and CDEF chosen for the frame, so it matches what
-//! a decoder makes. Tiles are searched and coded on threads of their own.
+//! horizontal, vertical, split, down to 4x4; from 16x16 up the quarters
+//! first, the rest only when they don't split again), the luma and chroma
+//! intra modes ranked by SATD with angle deltas, chroma from luma,
+//! transform depths and types. Levels are chosen by rate and distortion
+//! (each rounded or one less, and the end of block) at the costs of the
+//! adapted CDFs. The reconstruction runs through the decoder's own
+//! prediction and inverse transforms, then the deblocking filter and CDEF
+//! chosen for the frame, so it matches what a decoder makes. Tiles are
+//! searched and coded on threads of their own.
 
 #![allow(clippy::needless_range_loop)] // index loops mirror the spec
 
@@ -62,7 +66,7 @@ pub(crate) struct Still {
 }
 
 /// Distortion for a bit, over the square of the quantizer step.
-const LAMBDA: f32 = 0.136;
+const LAMBDA: f32 = 0.0925;
 
 /// `plane` padded to `w` x `h` by repeating its last row and column.
 fn padded(data: &[u8], stride: usize, vw: usize, vh: usize, w: usize, h: usize) -> Plane<u8> {

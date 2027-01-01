@@ -58,8 +58,26 @@ pub(super) fn scale2(tx_size: u8) -> f32 {
 
 /// The forward transform of the `w` x `h` residual `res` (rows `w` apart)
 /// into `out[i * tw + j]`, row i and column j of the coefficients the
-/// decoder reads, tw and th capped at 32.
-pub(super) fn forward(res: &[i32], tx_size: u8, tx_type: u8, out: &mut [f32]) {
+/// decoder reads, tw and th capped at 32. `tmp` holds 2048 values between
+/// the passes.
+pub(super) fn forward(res: &[i32], tx_size: u8, tx_type: u8, out: &mut [f32], tmp: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present.
+        return unsafe { forward_avx2(res, tx_size, tx_type, out, tmp) };
+    }
+    forward_any(res, tx_size, tx_type, out, tmp)
+}
+
+/// [`forward`] built for AVX2: the same sums in the same order, wider.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn forward_avx2(res: &[i32], tx_size: u8, tx_type: u8, out: &mut [f32], tmp: &mut [f32]) {
+    forward_any(res, tx_size, tx_type, out, tmp)
+}
+
+#[inline(always)]
+fn forward_any(res: &[i32], tx_size: u8, tx_type: u8, out: &mut [f32], tmp: &mut [f32]) {
     let (log2w, log2h) = (TX_W_LOG2[tx_size as usize] as u32, TX_H_LOG2[tx_size as usize] as u32);
     let (w, h) = (1usize << log2w, 1usize << log2h);
     let (tw, th) = (w.min(32), h.min(32));
@@ -69,7 +87,8 @@ pub(super) fn forward(res: &[i32], tx_size: u8, tx_type: u8, out: &mut [f32]) {
     let rect = if log2w.abs_diff(log2h) == 1 { std::f32::consts::SQRT_2 } else { 1.0 };
     let scale = (1u32 << (TRANSFORM_ROW_SHIFT[tx_size as usize] + 4)) as f32 * rect;
     // Rows: tmp[y][j] = sum over x of res[y][x] * fr[x][j].
-    let mut tmp = [0f32; 64 * 32];
+    let tmp = &mut tmp[..h * tw];
+    tmp.fill(0.0);
     for y in 0..h {
         let row = &mut tmp[y * tw..(y + 1) * tw];
         for (x, &r) in res[y * w..(y + 1) * w].iter().enumerate() {
@@ -97,48 +116,70 @@ pub(super) fn forward(res: &[i32], tx_size: u8, tx_type: u8, out: &mut [f32]) {
 }
 
 /// Sum of absolute Hadamard coefficients of the `w` x `h` difference
-/// (rows `stride` apart), in 8x8 parts (4x4 when a side is 4), scaled to
-/// an orthonormal transform's.
-pub(super) fn satd(diff: &[i32], stride: usize, w: usize, h: usize) -> u32 {
-    let n = if w >= 8 && h >= 8 { 8 } else { 4 };
-    let mut total = 0u32;
-    let mut b = [0i32; 64];
-    for by in (0..h).step_by(n) {
-        for bx in (0..w).step_by(n) {
-            for y in 0..n {
-                b[y * n..(y + 1) * n].copy_from_slice(&diff[(by + y) * stride + bx..][..n]);
+/// between the rows of `src` and `pred` (each row `w` long), in 8x8 parts
+/// (4x4 when a side is 4), scaled to an orthonormal transform's.
+pub(super) fn satd<'a>(src: impl Fn(usize) -> &'a [u8], pred: impl Fn(usize) -> &'a [u8], w: usize, h: usize) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present.
+        return unsafe { satd_avx2(src, pred, w, h) };
+    }
+    satd_any(src, pred, w, h)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn satd_avx2<'a>(src: impl Fn(usize) -> &'a [u8], pred: impl Fn(usize) -> &'a [u8], w: usize, h: usize) -> u32 {
+    satd_any(src, pred, w, h)
+}
+
+#[inline(always)]
+fn satd_any<'a>(src: impl Fn(usize) -> &'a [u8], pred: impl Fn(usize) -> &'a [u8], w: usize, h: usize) -> u32 {
+    let mut total = 0;
+    if w >= 8 && h >= 8 {
+        for by in (0..h).step_by(8) {
+            for bx in (0..w).step_by(8) {
+                let d = std::array::from_fn(|i| {
+                    let (s, p) = (&src(by + i)[bx..bx + 8], &pred(by + i)[bx..bx + 8]);
+                    std::array::from_fn(|k| s[k] as i32 - p[k] as i32)
+                });
+                total += hadamard::<8>(d) / 8;
             }
-            for y in 0..n {
-                hadamard(&mut b[y * n..(y + 1) * n]);
+        }
+    } else {
+        for by in (0..h).step_by(4) {
+            for bx in (0..w).step_by(4) {
+                let d = std::array::from_fn(|i| {
+                    let (s, p) = (&src(by + i)[bx..bx + 4], &pred(by + i)[bx..bx + 4]);
+                    std::array::from_fn(|k| s[k] as i32 - p[k] as i32)
+                });
+                total += hadamard::<4>(d) / 4;
             }
-            let mut col = [0i32; 8];
-            let mut sum = 0u32;
-            for x in 0..n {
-                for y in 0..n {
-                    col[y] = b[y * n + x];
-                }
-                hadamard(&mut col[..n]);
-                sum += col[..n].iter().map(|v| v.unsigned_abs()).sum::<u32>();
-            }
-            total += sum / n as u32;
         }
     }
     total
 }
 
-fn hadamard(v: &mut [i32]) {
-    let n = v.len();
-    let mut h = 1;
-    while h < n {
-        for i in (0..n).step_by(2 * h) {
-            for j in i..i + h {
-                let (a, b) = (v[j], v[j + h]);
-                v[j] = a + b;
-                v[j + h] = a - b;
+/// Sum of the absolute 2D Hadamard transform of `d`.
+#[inline(always)]
+fn hadamard<const N: usize>(mut d: [[i32; N]; N]) -> u32 {
+    for pass in 0..2 {
+        let mut h = N / 2;
+        while h >= 1 {
+            for i in 0..N {
+                if i & h == 0 {
+                    let (a, b) = (d[i], d[i + h]);
+                    d[i] = std::array::from_fn(|k| a[k] + b[k]);
+                    d[i + h] = std::array::from_fn(|k| a[k] - b[k]);
+                }
             }
+            h /= 2;
         }
-        h *= 2;
+        if pass == 0 {
+            d = std::array::from_fn(|i| std::array::from_fn(|k| d[k][i]));
+        }
     }
+    d.iter().flatten().map(|v| v.unsigned_abs()).sum()
 }
 
 #[cfg(test)]
@@ -169,7 +210,7 @@ mod tests {
                     *r = (40.0 * ((x * 0.07).sin() + (y * 0.05).cos())) as i32 + noise;
                 }
                 let mut c = vec![0f32; 1024];
-                forward(&res, tx, tx_type, &mut c);
+                forward(&res, tx, tx_type, &mut c, &mut [0.0; 2048]);
                 let mut coefs: Vec<i32> = c.iter().map(|v| v.round() as i32).collect();
                 let mut plane = Plane::<u16>::new(64, 64);
                 plane.data.fill(512);

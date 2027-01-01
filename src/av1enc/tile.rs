@@ -6,12 +6,12 @@
 //! the search, only adapts the CDFs, or is coded; their contexts mirror the
 //! decoder's.
 
-use super::ec::{Adapter, Counter, Writer};
+use super::ec::{cost_of, Adapter, Counter, Writer};
 use super::fwd;
 use crate::av1dec::cdf::Cdfs;
 use crate::av1dec::coef::{self, CoefBlock, CoefCtx, LEVELS, TX_CLASS_2D, TX_CLASS_HORIZ, TX_CLASS_VERT};
 use crate::av1dec::common::*;
-use crate::av1dec::intra::{self, IntraParams};
+use crate::av1dec::intra::{self, CflParams, IntraParams};
 use crate::av1dec::itx;
 use crate::av1dec::tables::*;
 use crate::av1dec::tile::MAX_TX_DEPTH;
@@ -81,6 +81,8 @@ pub(super) struct BlockDec {
     pub uv_mode: u8,
     pub angle_y: i8,
     pub angle_uv: i8,
+    /// `CflAlphaU` and `CflAlphaV` of chroma from luma.
+    pub cfl: [i8; 2],
     /// Times the largest transform is split.
     pub depth: u8,
     pub tx_size: u8,
@@ -315,14 +317,34 @@ fn write_y_mode<W: Writer>(w: &mut W, cdf: &mut Cdfs, ctx: (usize, usize), size:
     }
 }
 
-fn write_uv_mode<W: Writer>(w: &mut W, cdf: &mut Cdfs, size: u8, y_mode: u8, mode: u8, angle: i8) {
+fn write_uv_mode<W: Writer>(w: &mut W, cdf: &mut Cdfs, size: u8, y_mode: u8, mode: u8, angle: i8, alpha: [i8; 2]) {
     if cfl_allowed(size) {
         w.symbol(mode as usize, &mut cdf.uv_mode_cfl_allowed[y_mode as usize]);
     } else {
         w.symbol(mode as usize, &mut cdf.uv_mode_cfl_not_allowed[y_mode as usize]);
     }
+    if mode == UV_CFL_PRED {
+        write_cfl_alphas(w, cdf, alpha);
+    }
     if size >= BLOCK_8X8 && is_directional(mode) {
         w.symbol((angle + 3) as usize, &mut cdf.angle_delta[(mode - V_PRED) as usize]);
+    }
+}
+
+/// `read_cfl_alphas( )`: the joint signs, then each magnitude not zero.
+fn write_cfl_alphas<W: Writer>(w: &mut W, cdf: &mut Cdfs, alpha: [i8; 2]) {
+    let sign = |a: i8| match a {
+        0 => 0,
+        a if a < 0 => 1,
+        _ => 2,
+    };
+    let (su, sv) = (sign(alpha[0]), sign(alpha[1]));
+    w.symbol(su * 3 + sv - 1, &mut cdf.cfl_sign);
+    if su != 0 {
+        w.symbol(alpha[0].unsigned_abs() as usize - 1, &mut cdf.cfl_alpha[(su - 1) * 3 + sv]);
+    }
+    if sv != 0 {
+        w.symbol(alpha[1].unsigned_abs() as usize - 1, &mut cdf.cfl_alpha[(sv - 1) * 3 + su]);
     }
 }
 
@@ -662,7 +684,7 @@ impl<'f, 'a> Replay<'f, 'a> {
         }
         write_y_mode(w, cdf, y_mode_ctx(f, &g), size, d.y_mode, d.angle_y);
         if g.has_chroma {
-            write_uv_mode(w, cdf, size, d.y_mode, d.uv_mode, d.angle_uv);
+            write_uv_mode(w, cdf, size, d.y_mode, d.uv_mode, d.angle_uv, d.cfl);
         }
         write_tx_depth(w, cdf, size, tx_depth_ctx(f, &g), d.depth);
         if d.skip {
@@ -699,6 +721,10 @@ struct Snapshot {
     decoded: [[u64; BD]; 3],
 }
 
+/// A chroma candidate coded: its cost, mode, angle delta, alphas, U, V and
+/// what it leaves.
+type ChromaPick = (f32, u8, i8, [i8; 2], Coded, Coded, Option<Snapshot>);
+
 /// A luma candidate after its transform blocks are coded.
 struct Coded {
     dist: f32,
@@ -723,8 +749,13 @@ pub(super) struct Tile<'f, 'a> {
     lv: Box<[u8; LEVELS]>,
     res: Box<[i32; 64 * 64]>,
     coefs: Box<[f32; 1024]>,
+    ftmp: Box<[f32; 2048]>,
     dq: Box<[i32; 1024]>,
-    /// Whether luma tries every transform type, or only the likeliest.
+    rd: Box<RdScratch>,
+    costs: Box<CoefCosts>,
+    /// Snapshots to reuse.
+    pool: Vec<Snapshot>,
+    /// Whether luma tries every transform type, or only the DCT.
     all_types: bool,
 }
 
@@ -743,7 +774,11 @@ impl<'f, 'a> Tile<'f, 'a> {
             res: Box::new([0; 64 * 64]),
             all_types: false,
             coefs: Box::new([0.0; 1024]),
+            ftmp: Box::new([0.0; 2048]),
             dq: Box::new([0; 1024]),
+            rd: Box::new(RdScratch::default()),
+            costs: CoefCosts::new(),
+            pool: Vec::new(),
         }
     }
 
@@ -758,6 +793,7 @@ impl<'f, 'a> Tile<'f, 'a> {
     pub fn sb(&mut self, r: usize, c: usize) -> Vec<Node> {
         self.clear_decoded(r, c);
         self.cost_cdf.clone_from(&self.adapt_cdf);
+        self.costs.update(&self.cost_cdf);
         let (_, nodes) = self.partition(r, c, BLOCK_64X64);
         self.replay.sb(&mut Adapter, &mut self.adapt_cdf, &nodes, r, c);
         nodes
@@ -812,47 +848,62 @@ impl<'f, 'a> Tile<'f, 'a> {
         })
     }
 
-    fn save(&self, g: &Geom) -> Snapshot {
+    fn save(&mut self, g: &Geom) -> Snapshot {
         let f = self.f;
-        let rects = self.rects(g);
-        let rec = std::array::from_fn(|p| {
-            let (x, y, w, h) = rects[p];
-            let mut v = Vec::with_capacity(16 * w * h);
+        let mut s = self.pool.pop().unwrap_or_else(|| Snapshot {
+            rects: Default::default(),
+            rec: Default::default(),
+            ctx: Default::default(),
+            grid: Vec::new(),
+            inter_tx: Vec::new(),
+            lf_tx: Default::default(),
+            decoded: [[0; BD]; 3],
+        });
+        s.rects = self.rects(g);
+        for p in 0..3 {
+            let (x, y, w, h) = s.rects[p];
+            let v = &mut s.rec[p];
+            v.clear();
             for row in 4 * y..4 * (y + h) {
                 // SAFETY: This tile's own samples, read by this thread only.
                 v.extend_from_slice(unsafe { f.rec[p].row(4 * x, row, 4 * w) });
             }
-            v
-        });
-        let ctx = std::array::from_fn(|p| {
-            let (x, y, w, h) = rects[p];
-            [
-                self.ctx.above_level[p][x..x + w].to_vec(),
-                self.ctx.above_dc[p][x..x + w].to_vec(),
-                self.ctx.left_level[p][y..y + h].to_vec(),
-                self.ctx.left_dc[p][y..y + h].to_vec(),
-            ]
-        });
-        let (x, y, w, h) = rects[0];
-        let mut grid = Vec::with_capacity(w * h);
-        let mut inter_tx = Vec::with_capacity(w * h);
-        for r in y..y + h {
-            for c in x..x + w {
-                grid.push(f.grid.get(r, c));
-                inter_tx.push(f.inter_tx.get(r * f.mi_cols + c));
+            let ctx = &mut s.ctx[p];
+            for (v, a) in ctx.iter_mut().zip([
+                &self.ctx.above_level[p][x..x + w],
+                &self.ctx.above_dc[p][x..x + w],
+                &self.ctx.left_level[p][y..y + h],
+                &self.ctx.left_dc[p][y..y + h],
+            ]) {
+                v.clear();
+                v.extend_from_slice(a);
             }
-        }
-        let lf_tx = std::array::from_fn(|p| {
-            let (x, y, w, h) = rects[p];
-            let mut v = Vec::with_capacity(w * h);
+            let v = &mut s.lf_tx[p];
+            v.clear();
             for r in y..y + h {
                 for c in x..x + w {
                     v.push(f.lf_tx[p].get(r * f.lf_cols[p] + c));
                 }
             }
-            v
-        });
-        Snapshot { rects, rec, ctx, grid, inter_tx, lf_tx, decoded: self.decoded }
+        }
+        let (x, y, w, h) = s.rects[0];
+        s.grid.clear();
+        s.inter_tx.clear();
+        for r in y..y + h {
+            for c in x..x + w {
+                s.grid.push(f.grid.get(r, c));
+                s.inter_tx.push(f.inter_tx.get(r * f.mi_cols + c));
+            }
+        }
+        s.decoded = self.decoded;
+        s
+    }
+
+    /// Keeps a snapshot's memory for the next one.
+    fn recycle(&mut self, s: Option<Snapshot>) {
+        if let Some(s) = s {
+            self.pool.push(s);
+        }
     }
 
     fn restore(&mut self, s: &Snapshot) {
@@ -906,7 +957,11 @@ impl<'f, 'a> Tile<'f, 'a> {
         let has_cols = c + half < f.mi_cols;
         let g = self.bounds.geom(f, r, c, size);
         let pctx = partition_ctx(f, &g, MI_W_LOG2[size as usize]);
+        // From 16x16 up, four quarters are tried first: when two or more of
+        // them split again, the block is not coded whole or in halves.
+        let split_first = size >= BLOCK_16X16;
         let options: &[u8] = match (has_rows, has_cols) {
+            (true, true) if split_first => &[PARTITION_SPLIT, PARTITION_NONE, PARTITION_HORZ, PARTITION_VERT],
             (true, true) => &[PARTITION_NONE, PARTITION_SPLIT, PARTITION_HORZ, PARTITION_VERT],
             (false, true) => &[PARTITION_HORZ, PARTITION_SPLIT],
             (true, false) => &[PARTITION_VERT, PARTITION_SPLIT],
@@ -916,7 +971,12 @@ impl<'f, 'a> Tile<'f, 'a> {
         let mut best: Option<(f32, Vec<Node>, Option<Snapshot>)> = None;
         // The cost of the whole block, and whether it has no residual.
         let mut whole: Option<(f32, bool)> = None;
+        // Quarters split again.
+        let mut deeper = 0;
         for (i, &p) in options.iter().enumerate() {
+            if split_first && p != PARTITION_SPLIT && deeper >= 2 {
+                continue;
+            }
             // A block that costs little whole is not split; nor one with
             // nothing to code into four.
             if whole.is_some_and(|(j, skip)| j < CHEAP_BITS * f.lambda || (skip && p == PARTITION_SPLIT)) {
@@ -953,6 +1013,7 @@ impl<'f, 'a> Tile<'f, 'a> {
                 _ => {
                     for (dr, dc) in [(0, 0), (0, half), (half, 0), (half, half)] {
                         let (sj, sn) = self.partition(r + dr, c + dc, sub);
+                        deeper += matches!(sn.first(), Some(Node::Part(PARTITION_SPLIT))) as u32;
                         j += sj;
                         nodes.extend(sn);
                     }
@@ -963,13 +1024,17 @@ impl<'f, 'a> Tile<'f, 'a> {
             }
             if best.as_ref().is_none_or(|b| j < b.0) {
                 let snapshot = (i + 1 < options.len()).then(|| self.save(&g));
-                best = Some((j, nodes, snapshot));
+                if let Some(old) = best.replace((j, nodes, snapshot)) {
+                    self.recycle(old.2);
+                }
             }
         }
         let (j, nodes, snapshot) = best.expect("an option");
-        if let Some(s) = snapshot {
-            self.restore(&s);
+        if let Some(s) = &snapshot {
+            self.restore(s);
         }
+        self.recycle(snapshot);
+        self.recycle(start);
         (j, nodes)
     }
 
@@ -1007,20 +1072,21 @@ impl<'f, 'a> Tile<'f, 'a> {
             let coded = self.code_plane(&g, &d, 0);
             let j = coded.dist + lambda * (coded.bits + mode_bits) as f32;
             if best.as_ref().is_none_or(|b| j < b.0) {
-                best = Some((j, mode, angle, depth, coded, None));
-                if let Some(b) = &mut best {
-                    b.5 = Some(self.save(&g));
+                // Only a block of transforms of one type is not coded again.
+                let snapshot =
+                    (coef::get_tx_set(d.tx_size, false, REDUCED_TX_SET) == coef::TX_SET_DCTONLY).then(|| self.save(&g));
+                if let Some(old) = best.replace((j, mode, angle, depth, coded, snapshot)) {
+                    self.recycle(old.5);
                 }
             }
             n += 1;
-            // Other transform depths for the best mode.
-            if n == candidates.len() {
-                let (_, m, a, dd, ..) = best.as_ref().expect("a candidate");
-                for depth in 0..=deepest {
-                    if depth != *dd {
-                        tries.push((*m, *a, depth));
-                    }
-                }
+            // The best mode with its transform whole, then split in four
+            // unless whole was better.
+            let (_, m, a, dd, ..) = best.as_ref().expect("a candidate");
+            if n == candidates.len() && deepest >= 1 {
+                tries.push((*m, *a, 0));
+            } else if n == candidates.len() + 1 && *dd != 0 && deepest >= 2 {
+                tries.push((*m, *a, 2));
             }
         }
         let (_, mode, angle, depth, mut luma, snapshot) = best.expect("a candidate");
@@ -1034,9 +1100,12 @@ impl<'f, 'a> Tile<'f, 'a> {
             self.all_types = true;
             luma = self.code_plane(&g, &d, 0);
             self.all_types = false;
+            self.recycle(snapshot);
         } else if let Some(s) = snapshot {
             self.restore(&s);
+            self.recycle(Some(s));
         }
+        self.recycle(Some(start));
         let mut dist = luma.dist;
         let mut coef_bits = luma.bits;
         d.txs = luma.txs;
@@ -1045,28 +1114,34 @@ impl<'f, 'a> Tile<'f, 'a> {
         if g.has_chroma {
             let candidates = self.chroma_candidates(&g, &d);
             let start = self.save(&g);
-            let mut best: Option<(f32, u8, i8, Coded, Coded, Option<Snapshot>)> = None;
-            for (i, &(mode, angle)) in candidates.iter().enumerate() {
+            let mut best: Option<ChromaPick> = None;
+            for (i, &(mode, angle, alpha)) in candidates.iter().enumerate() {
                 if i > 0 {
                     self.restore(&start);
                 }
                 d.uv_mode = mode;
                 d.angle_uv = angle;
-                let mode_bits = self.bits(|w, cdf| write_uv_mode(w, cdf, size, d.y_mode, mode, angle));
+                d.cfl = alpha;
+                let mode_bits = self.bits(|w, cdf| write_uv_mode(w, cdf, size, d.y_mode, mode, angle, alpha));
                 let u = self.code_plane(&g, &d, 1);
                 let v = self.code_plane(&g, &d, 2);
                 let j = u.dist + v.dist + lambda * (u.bits + v.bits + mode_bits) as f32;
                 if best.as_ref().is_none_or(|b| j < b.0) {
                     let snapshot = (i + 1 < candidates.len()).then(|| self.save(&g));
-                    best = Some((j, mode, angle, u, v, snapshot));
+                    if let Some(old) = best.replace((j, mode, angle, alpha, u, v, snapshot)) {
+                        self.recycle(old.6);
+                    }
                 }
             }
-            let (_, mode, angle, u, v, snapshot) = best.expect("a candidate");
-            if let Some(s) = snapshot {
-                self.restore(&s);
+            let (_, mode, angle, alpha, u, v, snapshot) = best.expect("a candidate");
+            if let Some(s) = &snapshot {
+                self.restore(s);
             }
+            self.recycle(snapshot);
+            self.recycle(Some(start));
             d.uv_mode = mode;
             d.angle_uv = angle;
+            d.cfl = alpha;
             dist += u.dist + v.dist;
             coef_bits += u.bits + v.bits;
             d.txs.extend(u.txs);
@@ -1083,7 +1158,7 @@ impl<'f, 'a> Tile<'f, 'a> {
             w.symbol(dd.skip as usize, &mut cdf.skip[sctx]);
             write_y_mode(w, cdf, ymctx, size, dd.y_mode, dd.angle_y);
             if g.has_chroma {
-                write_uv_mode(w, cdf, size, dd.y_mode, dd.uv_mode, dd.angle_uv);
+                write_uv_mode(w, cdf, size, dd.y_mode, dd.uv_mode, dd.angle_uv, dd.cfl);
             }
             write_tx_depth(w, cdf, size, tdctx, dd.depth);
         });
@@ -1196,16 +1271,9 @@ impl<'f, 'a> Tile<'f, 'a> {
     /// prediction in `rec` over a `w` x `h` area of a plane.
     fn satd(&mut self, plane: usize, x: usize, y: usize, w: usize, h: usize) -> u32 {
         let f = self.f;
-        let src = f.src[plane];
-        for i in 0..h {
-            // SAFETY: This tile's own samples.
-            let p = unsafe { f.rec[plane].row(x, y + i, w) };
-            let s = &src.row(y + i)[x..x + w];
-            for j in 0..w {
-                self.res[i * w + j] = s[j] as i32 - p[j] as i32;
-            }
-        }
-        fwd::satd(&self.res[..w * h], w, w, h)
+        let (src, rec) = (f.src[plane], &f.rec[plane]);
+        // SAFETY: This tile's own samples.
+        fwd::satd(|i| &src.row(y + i)[x..x + w], |i| unsafe { rec.row(x, y + i, w) }, w, h)
     }
 
     /// The luma modes worth coding: each mode predicted over the whole
@@ -1226,19 +1294,20 @@ impl<'f, 'a> Tile<'f, 'a> {
         let mut ranked: Vec<(f32, u8, i8)> = (0..=PAETH_PRED).map(|m| (score(self, m, 0), m, 0)).collect();
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
         if size >= BLOCK_8X8 {
-            let directional: Vec<u8> = ranked.iter().filter(|c| is_directional(c.1)).take(2).map(|c| c.1).collect();
-            for m in directional {
+            // Angle deltas of the best directional mode.
+            if let Some(m) = ranked.iter().find(|c| is_directional(c.1)).map(|c| c.1) {
                 for a in [-3i8, -2, -1, 1, 2, 3] {
                     ranked.push((score(self, m, a), m, a));
                 }
             }
             ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
-        ranked.iter().take(3).map(|c| (c.1, c.2)).collect()
+        ranked.iter().take(2).map(|c| (c.1, c.2)).collect()
     }
 
-    /// The chroma modes worth coding, ranked as luma's are.
-    fn chroma_candidates(&mut self, g: &Geom, d: &BlockDec) -> Vec<(u8, i8)> {
+    /// The chroma modes worth coding, ranked as luma's are, with the
+    /// alphas of chroma from luma.
+    fn chroma_candidates(&mut self, g: &Geom, d: &BlockDec) -> Vec<(u8, i8, [i8; 2])> {
         let f = self.f;
         let size = g.size;
         let psize = SUBSAMPLED_SIZE[size as usize][1][1];
@@ -1254,19 +1323,104 @@ impl<'f, 'a> Tile<'f, 'a> {
                 intra::predict(&f.rec[plane], x, y, &p);
                 s += t.satd(plane, x, y, w, h);
             }
-            let bits = t.bits(|w, cdf| write_uv_mode(w, cdf, size, y_mode, mode, angle));
+            let bits = t.bits(|w, cdf| write_uv_mode(w, cdf, size, y_mode, mode, angle, [0; 2]));
             s as f32 + lambda * bits as f32
         };
-        let mut ranked: Vec<(f32, u8, i8)> = (0..=PAETH_PRED).map(|m| (score(self, m, 0), m, 0)).collect();
+        let mut ranked: Vec<(f32, u8, i8, [i8; 2])> =
+            (0..=PAETH_PRED).map(|m| (score(self, m, 0), m, 0, [0; 2])).collect();
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
         if size >= BLOCK_8X8 && is_directional(ranked[0].1) {
             let m = ranked[0].1;
             for a in [-3i8, -2, -1, 1, 2, 3] {
-                ranked.push((score(self, m, a), m, a));
+                ranked.push((score(self, m, a), m, a, [0; 2]));
             }
             ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
-        ranked.iter().take(2).map(|c| (c.1, c.2)).collect()
+        let mut out: Vec<_> = ranked.iter().take(2).map(|c| (c.1, c.2, c.3)).collect();
+        if cfl_allowed(size) {
+            let alpha = self.cfl_alphas(g, d, log2w, log2h, x, y);
+            if alpha != [0; 2] {
+                out.push((UV_CFL_PRED, 0, alpha));
+            }
+        }
+        out
+    }
+
+    /// The last luma transform block's right and bottom ends, `MaxLumaW`
+    /// and `MaxLumaH`.
+    fn max_luma(&self, g: &Geom, d: &BlockDec) -> (usize, usize) {
+        let tx = d.tx_size;
+        tx_blocks(self.f, g, 0, tx).last().map_or((0, 0), |(x, y, _, _)| (x + tx_w(tx), y + tx_h(tx)))
+    }
+
+    /// Chroma from luma parameters of the chroma block at (x, y).
+    fn cfl_params(
+        &self,
+        g: &Geom,
+        d: &BlockDec,
+        (log2w, log2h): (u32, u32),
+        (x, y): (usize, usize),
+        alpha: i8,
+    ) -> CflParams {
+        let (max_luma_w, max_luma_h) = self.max_luma(g, d);
+        CflParams {
+            start_x: x,
+            start_y: y,
+            log2w,
+            log2h,
+            sub_x: 1,
+            sub_y: 1,
+            max_luma_w,
+            max_luma_h,
+            alpha: alpha as i32,
+            bit_depth: 8,
+        }
+    }
+
+    /// The alphas of chroma from luma with the least squared error over the
+    /// `1 << log2w` x `1 << log2h` chroma block at (x, y), the DC prediction
+    /// left in it.
+    fn cfl_alphas(&mut self, g: &Geom, d: &BlockDec, log2w: u32, log2h: u32, x: usize, y: usize) -> [i8; 2] {
+        let f = self.f;
+        let (w, h) = (1usize << log2w, 1usize << log2h);
+        let c = self.cfl_params(g, d, (log2w, log2h), (x, y), 0);
+        // The luma detail as `cfl` makes it, less its average.
+        let max_lx = c.max_luma_w - 2;
+        let max_ly = c.max_luma_h - 2;
+        let l = &mut self.res[..w * h];
+        let mut sum = 0i32;
+        for i in 0..h {
+            let ly = ((y + i) << 1).min(max_ly);
+            for j in 0..w {
+                let lx = ((x + j) << 1).min(max_lx);
+                let v = f.rec[0].get(lx, ly) as i32
+                    + f.rec[0].get(lx + 1, ly) as i32
+                    + f.rec[0].get(lx, ly + 1) as i32
+                    + f.rec[0].get(lx + 1, ly + 1) as i32;
+                l[i * w + j] = v << 1;
+                sum += v << 1;
+            }
+        }
+        let avg = round2(sum, log2w + log2h);
+        l.iter_mut().for_each(|v| *v -= avg);
+        let mut out = [0i8; 2];
+        for plane in 1..3 {
+            let p = self.intra_params(g, plane, DC_PRED, 0, log2w, log2h, x, y);
+            intra::predict(&f.rec[plane], x, y, &p);
+            let (mut rl, mut ll) = (0i64, 0i64);
+            for i in 0..h {
+                let s = &f.src[plane].row(y + i)[x..x + w];
+                for j in 0..w {
+                    let r = s[j] as i32 - f.rec[plane].get(x + j, y + i) as i32;
+                    let v = self.res[i * w + j];
+                    rl += (r * v) as i64;
+                    ll += (v * v) as i64;
+                }
+            }
+            let a = if ll == 0 { 0.0 } else { 64.0 * rl as f64 / ll as f64 };
+            out[plane - 1] = a.round().clamp(-16.0, 16.0) as i8;
+        }
+        out
     }
 
     /// Predicts, transforms, quantizes and reconstructs the transform
@@ -1277,6 +1431,8 @@ impl<'f, 'a> Tile<'f, 'a> {
         let tx = if plane == 0 { d.tx_size } else { uv_tx(g.size) };
         let (tw, th) = (tx_w(tx), tx_h(tx));
         let (mode, angle) = if plane == 0 { (d.y_mode, d.angle_y) } else { (d.uv_mode, d.angle_uv) };
+        let cfl = plane > 0 && mode == UV_CFL_PRED;
+        let mode = if cfl { DC_PRED } else { mode };
         let (vw, vh) = f.visible(plane);
         let mut out = Coded { dist: 0.0, bits: 0, txs: Vec::new() };
         let blocks: Vec<_> = tx_blocks(f, g, plane, tx).collect();
@@ -1284,6 +1440,10 @@ impl<'f, 'a> Tile<'f, 'a> {
             let (log2w, log2h) = (TX_W_LOG2[tx as usize] as u32, TX_H_LOG2[tx as usize] as u32);
             let p = self.intra_params(g, plane, mode, angle, log2w, log2h, x, y);
             intra::predict(&f.rec[plane], x, y, &p);
+            if cfl {
+                let c = self.cfl_params(g, d, (log2w, log2h), (x, y), d.cfl[plane - 1]);
+                intra::cfl(&f.rec[plane], &f.rec[0], &c);
+            }
             let src = f.src[plane];
             for i in 0..th {
                 // SAFETY: This tile's own samples.
@@ -1356,7 +1516,6 @@ impl<'f, 'a> Tile<'f, 'a> {
             TX_64X64 | TX_32X64 | TX_64X32 => 2,
             _ => 0,
         };
-        let staged;
         let types: &[u8] = if b.plane > 0 {
             &[0xff]
         } else {
@@ -1364,10 +1523,8 @@ impl<'f, 'a> Tile<'f, 'a> {
             if set == coef::TX_SET_DCTONLY {
                 &[DCT_DCT]
             } else if !self.all_types {
-                // While modes are searched: DCT, identity and the one the mode suggests.
-                let t = MODE_TO_TXFM[b.y_mode as usize];
-                staged = [DCT_DCT, IDTX, t];
-                &staged[..if t == DCT_DCT { 2 } else { 3 }]
+                // While modes are searched, the DCT alone.
+                &[DCT_DCT]
             } else if set == coef::TX_SET_INTRA_1 {
                 &[DCT_DCT, ADST_DCT, DCT_ADST, ADST_ADST, IDTX, V_DCT, H_DCT]
             } else {
@@ -1375,51 +1532,42 @@ impl<'f, 'a> Tile<'f, 'a> {
             }
         };
         let lambda = if b.plane > 0 { f.lambda * CHROMA_LAMBDA } else { f.lambda };
-        // All zero.
-        let zero_bits = {
+        let (w4, h4) = ((tw >> 2) as u32, (th >> 2) as u32);
+        let txs = tx as usize;
+        let tx_sz_ctx = (TX_SIZE_SQR[txs] as usize + TX_SIZE_SQR_UP[txs] as usize).div_ceil(2);
+        let ptype = usize::from(b.plane > 0);
+        let (skip_cdf, sign) = {
             let cc = self.ctx.coef(b.plane, &mut self.tx_types, &mut self.lv[..]);
-            let mut counter = Counter::default();
-            let mut lv = [0u8; LEVELS];
-            write_coeffs(&mut counter, &mut self.cost_cdf, b, &cc, DCT_DCT, &[], &mut lv);
-            counter.bits
+            let zctx = coef::all_zero_ctx(b, &cc, w4, h4);
+            let sctx = coef::dc_sign_ctx(b, &cc, w4, h4);
+            (&self.cost_cdf.txb_skip[tx_sz_ctx][zctx], &self.cost_cdf.dc_sign[ptype][sctx])
+        };
+        // All zero.
+        let zero_bits = sym_cost(skip_cdf, 1);
+        let q = Quant {
+            dc: f.dc_q as u32,
+            ac: f.ac_q as u32,
+            shift: dq_shift,
+            inv_scale,
+            lambda: lambda * RDOQ_LAMBDA,
+            dc_sign: [sym_cost(sign, 0), sym_cost(sign, 1)],
+            head: sym_cost(skip_cdf, 0),
         };
         let mut best = (energy + lambda * zero_bits as f32, TxDec::default(), zero_bits);
+        // No coefficient can reach half a step.
+        let step = f.dc_q.min(f.ac_q) as f32 / (1 << dq_shift) as f32;
+        let types = if energy * scale < 0.16 * step * step { &[][..] } else { types };
         for &t in types {
             let tx_type = if t == 0xff { coef::compute_tx_type(b, &self.tx_types) } else { t };
-            fwd::forward(&self.res[..tw * th], tx, tx_type, &mut self.coefs[..]);
-            let scan = coef::get_scan(tx, tx_type);
-            let mut levels = vec![0i32; cw * ch];
-            let mut dist = energy;
-            let mut eob = 0;
-            for (c, &pos) in scan.iter().enumerate() {
-                let pos = pos as usize;
-                let v = self.coefs[pos];
-                let step = if pos == 0 { f.dc_q } else { f.ac_q };
-                let a = v.abs() * (1 << dq_shift) as f32 / step as f32;
-                let level = (a + 0.5 - DEADZONE).max(0.0) as u32;
-                if level > 0 {
-                    // The dequantized value the decoder will use.
-                    let deq = ((level.wrapping_mul(step as u32) & 0xFFFFFF) >> dq_shift) as f32;
-                    let e = v.abs() - deq;
-                    dist += (e * e - v * v) * inv_scale;
-                    levels[c] = if v < 0.0 { -(level as i32) } else { level as i32 };
-                    eob = c + 1;
-                }
-            }
-            if eob == 0 {
+            fwd::forward(&self.res[..tw * th], tx, tx_type, &mut self.coefs[..], &mut self.ftmp[..]);
+            let Some((eob, delta, bits)) = rdoq(&self.costs, b, tx_type, &self.coefs[..cw * ch], &q, &mut self.rd)
+            else {
                 continue;
-            }
-            levels.truncate(eob);
-            let bits = {
-                let cc = self.ctx.coef(b.plane, &mut self.tx_types, &mut self.lv[..]);
-                let mut counter = Counter::default();
-                let mut lv = [0u8; LEVELS];
-                write_coeffs(&mut counter, &mut self.cost_cdf, b, &cc, tx_type, &levels, &mut lv);
-                counter.bits
             };
-            let j = dist.max(0.0) + lambda * bits as f32;
+            let bits = bits + tx_type_cost(&self.cost_cdf, b, tx_type);
+            let j = (energy + delta).max(0.0) + lambda * bits as f32;
             if j < best.0 {
-                best = (j, TxDec { tx_type, levels }, bits);
+                best = (j, TxDec { tx_type, levels: self.rd.out[..eob].to_vec() }, bits);
             }
         }
         if b.plane == 0 {
@@ -1455,11 +1603,361 @@ impl<'f, 'a> Tile<'f, 'a> {
     }
 }
 
-/// How far below one half a value's fraction must reach to round up.
-const DEADZONE: f32 = 0.1;
+/// Each coefficient's place in the scan, by transform size and class.
+static ISCAN: std::sync::LazyLock<Vec<[Vec<u16>; 3]>> = std::sync::LazyLock::new(|| {
+    (0..TX_SIZES_ALL as u8)
+        .map(|tx| {
+            std::array::from_fn(|class| {
+                let t = match class as u8 {
+                    TX_CLASS_2D => DCT_DCT,
+                    TX_CLASS_HORIZ => H_DCT,
+                    _ => V_DCT,
+                };
+                debug_assert_eq!(coef::get_tx_class(t), class as u8);
+                let scan = coef::get_scan(tx, t);
+                let mut inv = vec![0u16; scan.len()];
+                for (i, &p) in scan.iter().enumerate() {
+                    inv[p as usize] = i as u16;
+                }
+                inv
+            })
+        })
+        .collect()
+});
+
+/// The cost of symbol `s` of `cdf`, in 1/256 bits.
+#[inline]
+fn sym_cost(cdf: &[u16], s: usize) -> u32 {
+    let lo = if s == 0 { 0 } else { u32::from(cdf[s - 1]) };
+    cost_of(u32::from(cdf[s]) - lo)
+}
+
+/// What turns coefficients into levels and back.
+struct Quant {
+    dc: u32,
+    ac: u32,
+    /// `dqDenom` as a shift.
+    shift: u32,
+    /// Squared error in samples of squared error in coefficients.
+    inv_scale: f32,
+    lambda: f32,
+    /// Bits of a positive and a negative DC.
+    dc_sign: [u32; 2],
+    /// Bits of saying the block has levels.
+    head: u32,
+}
+
+impl Quant {
+    /// The decoder's dequantized magnitude of `level`.
+    #[inline]
+    fn deq(&self, level: u32, dc: bool) -> f32 {
+        let step = if dc { self.dc } else { self.ac };
+        ((level.wrapping_mul(step) & 0xFFFFFF) >> self.shift) as f32
+    }
+}
+
+/// Work space of [`rdoq`].
+struct RdScratch {
+    lv: [u8; LEVELS],
+    /// The levels chosen, in scan order.
+    out: [i32; 1024],
+}
+
+impl Default for RdScratch {
+    fn default() -> Self {
+        Self { lv: [0; LEVELS], out: [0; 1024] }
+    }
+}
+
+/// The bits of the coefficient symbols, in 1/256 bits, from the CDFs a
+/// superblock starts with.
+struct CoefCosts {
+    /// By `txSzCtx`, plane type, context and symbol.
+    base: [[[[u16; 4]; 42]; 2]; 5],
+    base_eob: [[[[u16; 3]; 4]; 2]; 5],
+    /// The bits above the base range of levels up to 15, the Golomb code
+    /// aside, by the set of `coeff_br` CDFs, plane type and context.
+    br: [[[[u16; 16]; 21]; 2]; 4],
+    /// Each end of block class with its raw bits, by `eobMultisize`, plane
+    /// type and whether the class is one-dimensional.
+    eob_pt: [[[[u16; 11]; 2]; 2]; 7],
+    /// The first bit below the class, by `txSzCtx`, plane type and class less 3.
+    eob_extra: [[[[u16; 2]; 9]; 2]; 5],
+}
+
+impl CoefCosts {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            base: [[[[0; 4]; 42]; 2]; 5],
+            base_eob: [[[[0; 3]; 4]; 2]; 5],
+            br: [[[[0; 16]; 21]; 2]; 4],
+            eob_pt: [[[[0; 11]; 2]; 2]; 7],
+            eob_extra: [[[[0; 2]; 9]; 2]; 5],
+        })
+    }
+
+    fn update(&mut self, cdfs: &Cdfs) {
+        let c = |cdf: &[u16], s: usize| sym_cost(cdf, s) as u16;
+        for t in 0..5 {
+            for p in 0..2 {
+                for (ctx, cdf) in cdfs.coeff_base[t][p].iter().enumerate() {
+                    self.base[t][p][ctx] = std::array::from_fn(|s| c(cdf, s));
+                }
+                for (ctx, cdf) in cdfs.coeff_base_eob[t][p].iter().enumerate() {
+                    self.base_eob[t][p][ctx] = std::array::from_fn(|s| c(cdf, s));
+                }
+                for (k, cdf) in cdfs.eob_extra[t][p].iter().enumerate() {
+                    self.eob_extra[t][p][k] = [c(cdf, 0), c(cdf, 1)];
+                }
+                if t < 4 {
+                    for (ctx, cdf) in cdfs.coeff_br[t][p].iter().enumerate() {
+                        let mut bits = [0u16; 16];
+                        for (level, b) in bits.iter_mut().enumerate().skip(3) {
+                            let mut rem = level - 3;
+                            for _ in 0..4 {
+                                let br = rem.min(3);
+                                *b += c(cdf, br);
+                                rem -= br;
+                                if br < 3 {
+                                    break;
+                                }
+                            }
+                        }
+                        self.br[t][p][ctx] = bits;
+                    }
+                }
+            }
+        }
+        for m in 0..7 {
+            for p in 0..2 {
+                for c1d in 0..2 {
+                    let pt: &[u16] = match m {
+                        0 => &cdfs.eob_pt_16[p][c1d],
+                        1 => &cdfs.eob_pt_32[p][c1d],
+                        2 => &cdfs.eob_pt_64[p][c1d],
+                        3 => &cdfs.eob_pt_128[p][c1d],
+                        4 => &cdfs.eob_pt_256[p][c1d],
+                        5 => &cdfs.eob_pt_512[p],
+                        _ => &cdfs.eob_pt_1024[p],
+                    };
+                    for s in 0..m + 5 {
+                        self.eob_pt[m][p][c1d][s] = c(pt, s) + 256 * (s as u16).saturating_sub(2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bits of the part of a level above the base range, its sign aside.
+#[inline]
+fn br_cost(table: &[u16; 16], level: u32) -> u32 {
+    let bits = table[level.min(15) as usize] as u32;
+    if level < 15 {
+        return bits;
+    }
+    // The Golomb code of what is left above 14.
+    let x = level - 14;
+    bits + 256 * (2 * (32 - x.leading_zeros()) - 1)
+}
+
+/// Levels of the coefficients `coefs` (row by row, as the decoder reads
+/// them), chosen by rate and distortion: each one rounded, one less or
+/// zero, last to first with the contexts of those after it, and the end of
+/// block with the least cost. Gives the end of block, the change in squared
+/// error from all zero and the bits (the type aside), or none when all are
+/// zero; the levels, in scan order, are left in `rd.out`.
+fn rdoq(
+    costs: &CoefCosts,
+    b: &CoefBlock,
+    tx_type: u8,
+    coefs: &[f32],
+    q: &Quant,
+    rd: &mut RdScratch,
+) -> Option<(usize, f32, u32)> {
+    let tx_size = b.tx_size;
+    let txs = tx_size as usize;
+    let scan = coef::get_scan(tx_size, tx_type);
+    let tx_class = coef::get_tx_class(tx_type);
+    let bwl = TX_W_LOG2[txs].min(5) as usize;
+    let bhl = TX_H_LOG2[txs].min(5) as usize;
+    let tw = 1usize << bwl;
+    let th = 1usize << bhl;
+    let area = tw * th;
+    let stride = tw + 4;
+    let tx_sz_ctx = (TX_SIZE_SQR[txs] as usize + TX_SIZE_SQR_UP[txs] as usize).div_ceil(2);
+    let ptype = usize::from(b.plane > 0);
+    let c1d = usize::from(tx_class != TX_CLASS_2D);
+    let scale = (1u32 << q.shift) as f32;
+    let (inv_dc, inv_ac) = (scale / q.dc as f32, scale / q.ac as f32);
+
+    // The last coefficient that rounds to a level: the furthest in the
+    // scan of those at least half a step.
+    let iscan = &ISCAN[txs][tx_class as usize];
+    let half = 0.5 / inv_ac;
+    let mut eob = 0;
+    for (&v, &i) in coefs[1..area].iter().zip(&iscan[1..area]) {
+        eob = eob.max(if v.abs() >= half { i + 1 } else { 0 });
+    }
+    let mut eob = eob as usize;
+    if eob == 0 {
+        if coefs[0].abs() * inv_dc < 0.5 {
+            return None;
+        }
+        eob = 1;
+    }
+
+    let lv = &mut rd.lv[..stride * (th + 4)];
+    lv.fill(0);
+    let (base_off, br_off): ([usize; 5], [usize; 3]) = match tx_class {
+        TX_CLASS_2D => ([1, stride, stride + 1, 2, 2 * stride], [1, stride, stride + 1]),
+        TX_CLASS_HORIZ => ([1, stride, 2, 3, 4], [1, stride, 2]),
+        _ => ([1, stride, 2 * stride, 3 * stride, 4 * stride], [1, stride, 2 * stride]),
+    };
+    let base_ctx_offset = &COEFF_BASE_CTX_OFFSET[txs];
+    let br_set = tx_sz_ctx.min(TX_32X32 as usize);
+    let base_costs = &costs.base[tx_sz_ctx][ptype];
+    let eob_costs = &costs.base_eob[tx_sz_ctx][ptype];
+    let br_costs = &costs.br[br_set][ptype];
+    let lambda = q.lambda;
+    let pt_bits = &costs.eob_pt[bwl + bhl - 4][ptype][c1d];
+    let extra_bits = &costs.eob_extra[tx_sz_ctx][ptype];
+    // Sums over the coefficients from the current one on: cost, bits and
+    // change in error of the levels chosen; error of those after it at zero.
+    let (mut cost, mut bits, mut delta, mut after) = (0.0f32, 0u32, 0.0f32, 0.0f32);
+    // The best end of block: its cost, bits and change in error less the
+    // sums above at that point, the end, and the last level.
+    let mut best_end = (f32::INFINITY, 0i64, 0.0f32, 0usize, 0i32);
+    for c in (0..eob).rev() {
+        let pos = scan[c] as usize;
+        let row = pos >> bwl;
+        let col = pos & (tw - 1);
+        let li = pos + row * 4;
+        let dc = pos == 0;
+        let v = coefs[pos].abs();
+        let a = v * if dc { inv_dc } else { inv_ac };
+        let zero = v * v * q.inv_scale;
+        let mut mag = 0;
+        for o in base_off {
+            mag += lv[li + o].min(3) as usize;
+        }
+        let m = ((mag + 1) >> 1).min(4);
+        let bctx = if tx_class == TX_CLASS_2D {
+            if pos == 0 { 0 } else { m + base_ctx_offset[row.min(4)][col.min(4)] as usize }
+        } else {
+            let idx = if tx_class == TX_CLASS_VERT { row } else { col };
+            m + COEFF_BASE_POS_CTX_OFFSET[idx.min(2)] as usize
+        };
+        let top = (a + 0.5) as u32;
+        let base = &base_costs[bctx];
+        if top == 0 {
+            let b = base[0] as u32;
+            cost += zero + lambda * b as f32;
+            bits += b;
+            after += zero;
+            lv[li] = 0;
+            rd.out[c] = 0;
+            continue;
+        }
+        let mut mag = 0;
+        for o in br_off {
+            mag += lv[li + o] as usize;
+        }
+        let mag = ((mag + 1) >> 1).min(6);
+        let brctx = if pos == 0 {
+            mag
+        } else {
+            let near = match tx_class {
+                TX_CLASS_2D => row < 2 && col < 2,
+                TX_CLASS_HORIZ => col == 0,
+                _ => row == 0,
+            };
+            mag + if near { 7 } else { 14 }
+        };
+        let ectx = if c == 0 {
+            0
+        } else if c <= area / 8 {
+            1
+        } else if c <= area / 4 {
+            2
+        } else {
+            3
+        };
+        let zero_bits = base[0] as u32;
+        // Cost, level, bits and error of the level as one of many, and as the last.
+        let mut pick = (zero + lambda * zero_bits as f32, 0u32, zero_bits, zero);
+        let mut last = (f32::INFINITY, 0, 0, 0.0);
+        let sign = if c == 0 { q.dc_sign[(coefs[pos] < 0.0) as usize] } else { 256 };
+        for level in top.saturating_sub(1).max(1)..=top {
+            let e = v - q.deq(level, dc);
+            let d = e * e * q.inv_scale;
+            let b = br_cost(&br_costs[brctx], level) + sign;
+            let b0 = b + base[level.min(3) as usize] as u32;
+            let j = d + lambda * b0 as f32;
+            if j < pick.0 {
+                pick = (j, level, b0, d);
+            }
+            let b1 = b + eob_costs[ectx][level.min(3) as usize - 1] as u32;
+            let jl = d + lambda * b1 as f32;
+            if jl < last.0 {
+                last = (jl, level, b1, d);
+            }
+        }
+        let negative = coefs[pos] < 0.0;
+        let signed = |l: u32| if negative { -(l as i32) } else { l as i32 };
+        rd.out[c] = signed(pick.1);
+        lv[li] = pick.1.min(15) as u8;
+        cost += pick.0;
+        bits += pick.2;
+        delta += pick.3 - zero;
+        // Ending the block here.
+        let e = c + 1;
+        let eob_pt = if e < 3 { e } else { floor_log2(e as u32 - 1) as usize + 2 };
+        let mut eb = pt_bits[eob_pt - 1] as u32;
+        if eob_pt >= 3 {
+            let extra = e - ((1 << (eob_pt - 2)) + 1);
+            eb += extra_bits[eob_pt - 3][extra >> (eob_pt - 3) & 1] as u32;
+        }
+        let j = last.0 + after + lambda * eb as f32 - cost;
+        if j < best_end.0 {
+            best_end = (j, (last.2 + eb) as i64 - bits as i64, last.3 - zero - delta, e, signed(last.1));
+        }
+        after += zero;
+    }
+    let (_, end_bits, end_delta, eob, last) = best_end;
+    if eob == 0 {
+        return None;
+    }
+    rd.out[eob - 1] = last;
+    Some((eob, delta + end_delta, (bits as i64 + end_bits) as u32 + q.head))
+}
+
+/// The bits of the transform type of a luma block with levels.
+fn tx_type_cost(cdfs: &Cdfs, b: &CoefBlock, tx_type: u8) -> u32 {
+    if b.plane > 0 {
+        return 0;
+    }
+    let txs = b.tx_size as usize;
+    let set = coef::get_tx_set(b.tx_size, false, b.reduced_tx_set);
+    if set == 0 || b.tx_type_qindex == 0 {
+        return 0;
+    }
+    let sqr = TX_SIZE_SQR[txs] as usize;
+    let dir = b.y_mode as usize;
+    if set == coef::TX_SET_INTRA_1 {
+        let i = TX_TYPE_INTRA_INV_SET1.iter().position(|&t| t == tx_type).unwrap_or(1);
+        sym_cost(&cdfs.intra_tx_type_set1[sqr][dir], i)
+    } else {
+        let i = TX_TYPE_INTRA_INV_SET2.iter().position(|&t| t == tx_type).unwrap_or(1);
+        sym_cost(&cdfs.intra_tx_type_set2[sqr][dir], i)
+    }
+}
 
 /// Chroma's rate weight against luma's: its errors count for more.
-const CHROMA_LAMBDA: f32 = 0.6;
+const CHROMA_LAMBDA: f32 = 0.55;
+
+/// The rate weight of the levels against the modes': levels a little finer.
+const RDOQ_LAMBDA: f32 = 0.9;
 
 /// Blocks cheaper whole than this many bits (in 1/256) are not split.
 const CHEAP_BITS: f32 = 128.0 * 256.0;
