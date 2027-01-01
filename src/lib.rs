@@ -45,10 +45,10 @@ mod frame;
 mod gif;
 mod heif;
 mod h264;
-// Headers for VA-API, tested everywhere.
-#[cfg(any(target_os = "linux", test))]
+// Headers for VA-API, tested everywhere; the HEVC ones serve the own encoder too.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod h264_write;
-#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod hevc_write;
 #[cfg(any(target_os = "linux", test))]
 mod av1_write;
@@ -70,6 +70,8 @@ mod hwdec;
 mod h264dec;
 // HEVC on the CPU.
 mod hevcdec;
+// HEVC still pictures on the CPU, for HEIC files.
+mod hevcenc;
 // VP8 on the CPU.
 mod vp8dec;
 // VP8 and VP9 encoding on the CPU.

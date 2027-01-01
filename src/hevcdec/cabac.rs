@@ -7,10 +7,10 @@
 use super::tables::{CONTEXTS, INIT, RANGE_LPS, STAT_COEFF, TRANS_LPS};
 
 /// pStateIdx * 2 + valMps of each context.
-pub(super) type Contexts = [u8; CONTEXTS];
+pub(crate) type Contexts = [u8; CONTEXTS];
 
 /// Contexts for `init_type` 0 to 2 and SliceQpY.
-pub(super) fn contexts(init_type: usize, slice_qp: i32) -> Contexts {
+pub(crate) fn contexts(init_type: usize, slice_qp: i32) -> Contexts {
     let mut ctx = [0u8; CONTEXTS];
     let qp = slice_qp.clamp(0, 51);
     for (c, &value) in ctx.iter_mut().zip(&INIT[init_type.min(2)]) {

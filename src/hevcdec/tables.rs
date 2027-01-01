@@ -2,49 +2,49 @@
 //! intra angles, interpolation filters and the deblocking thresholds.
 
 /// Context indices of each syntax element in one array.
-pub(super) const SAO_MERGE: usize = 0;
-pub(super) const SAO_TYPE: usize = 1;
-pub(super) const SPLIT_CU: usize = 2;
-pub(super) const BYPASS: usize = 5;
-pub(super) const CU_SKIP: usize = 6;
-pub(super) const PRED_MODE: usize = 9;
-pub(super) const PART_MODE: usize = 10;
-pub(super) const PREV_INTRA: usize = 14;
-pub(super) const INTRA_CHROMA: usize = 15;
-pub(super) const RQT_ROOT: usize = 16;
-pub(super) const MERGE_FLAG: usize = 17;
-pub(super) const MERGE_IDX: usize = 18;
-pub(super) const INTER_PRED: usize = 19;
-pub(super) const REF_IDX: usize = 24;
-pub(super) const MVP_FLAG: usize = 26;
-pub(super) const SPLIT_TRANSFORM: usize = 27;
-pub(super) const CBF_LUMA: usize = 30;
-pub(super) const CBF_CHROMA: usize = 32;
-pub(super) const MVD_GT0: usize = 36;
-pub(super) const MVD_GT1: usize = 37;
-pub(super) const QP_DELTA: usize = 38;
-pub(super) const TRANSFORM_SKIP: usize = 40;
-pub(super) const LAST_X: usize = 42;
-pub(super) const LAST_Y: usize = 60;
-pub(super) const CODED_SUB_BLOCK: usize = 78;
-pub(super) const SIG: usize = 82;
-pub(super) const GT1: usize = 124;
-pub(super) const GT2: usize = 148;
+pub(crate) const SAO_MERGE: usize = 0;
+pub(crate) const SAO_TYPE: usize = 1;
+pub(crate) const SPLIT_CU: usize = 2;
+pub(crate) const BYPASS: usize = 5;
+pub(crate) const CU_SKIP: usize = 6;
+pub(crate) const PRED_MODE: usize = 9;
+pub(crate) const PART_MODE: usize = 10;
+pub(crate) const PREV_INTRA: usize = 14;
+pub(crate) const INTRA_CHROMA: usize = 15;
+pub(crate) const RQT_ROOT: usize = 16;
+pub(crate) const MERGE_FLAG: usize = 17;
+pub(crate) const MERGE_IDX: usize = 18;
+pub(crate) const INTER_PRED: usize = 19;
+pub(crate) const REF_IDX: usize = 24;
+pub(crate) const MVP_FLAG: usize = 26;
+pub(crate) const SPLIT_TRANSFORM: usize = 27;
+pub(crate) const CBF_LUMA: usize = 30;
+pub(crate) const CBF_CHROMA: usize = 32;
+pub(crate) const MVD_GT0: usize = 36;
+pub(crate) const MVD_GT1: usize = 37;
+pub(crate) const QP_DELTA: usize = 38;
+pub(crate) const TRANSFORM_SKIP: usize = 40;
+pub(crate) const LAST_X: usize = 42;
+pub(crate) const LAST_Y: usize = 60;
+pub(crate) const CODED_SUB_BLOCK: usize = 78;
+pub(crate) const SIG: usize = 82;
+pub(crate) const GT1: usize = 124;
+pub(crate) const GT2: usize = 148;
 /// sig_coeff_flag of transform skip and bypass blocks with
 /// transform_skip_context_enabled_flag: luma, chroma.
-pub(super) const SIG_SKIP: usize = 154;
-pub(super) const CHROMA_QP_OFFSET: usize = 156;
-pub(super) const CHROMA_QP_OFFSET_IDX: usize = 157;
-pub(super) const RES_SCALE: usize = 158;
-pub(super) const RES_SCALE_SIGN: usize = 166;
-pub(super) const RDPCM: usize = 168;
-pub(super) const RDPCM_DIR: usize = 170;
+pub(crate) const SIG_SKIP: usize = 154;
+pub(crate) const CHROMA_QP_OFFSET: usize = 156;
+pub(crate) const CHROMA_QP_OFFSET_IDX: usize = 157;
+pub(crate) const RES_SCALE: usize = 158;
+pub(crate) const RES_SCALE_SIGN: usize = 166;
+pub(crate) const RDPCM: usize = 168;
+pub(crate) const RDPCM_DIR: usize = 170;
 /// cbf_cb and cbf_cr at transform depth 4, in 4:4:4.
-pub(super) const CBF_CHROMA_4: usize = 172;
+pub(crate) const CBF_CHROMA_4: usize = 172;
 /// StatCoeff of persistent_rice_adaptation_enabled_flag, kept with the
 /// contexts as they are stored and synchronised the same way.
-pub(super) const STAT_COEFF: usize = 173;
-pub(super) const CONTEXTS: usize = 177;
+pub(crate) const STAT_COEFF: usize = 173;
+pub(crate) const CONTEXTS: usize = 177;
 
 const LAST_0: [u8; 18] = [110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63];
 const LAST_1: [u8; 18] = [125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123, 108];
@@ -69,7 +69,7 @@ const GT1_2: [u8; 24] = [154, 196, 167, 167, 154, 152, 167, 182, 182, 134, 149, 
 
 /// initValue of every context for initType 0, 1 and 2 (Tables 9-5 to 9-37);
 /// elements an initType never codes hold 154.
-pub(super) const INIT: [[u8; CONTEXTS]; 3] = {
+pub(crate) const INIT: [[u8; CONTEXTS]; 3] = {
     let mut t = [[154u8; CONTEXTS]; 3];
     let head: [[u8; 42]; 3] = [
         [
@@ -132,7 +132,7 @@ pub(super) const INIT: [[u8; CONTEXTS]; 3] = {
 };
 
 /// `rangeTabLps` by pStateIdx and qRangeIdx.
-pub(super) const RANGE_LPS: [[u8; 4]; 64] = [
+pub(crate) const RANGE_LPS: [[u8; 4]; 64] = [
     [128, 176, 208, 240], [128, 167, 197, 227], [128, 158, 187, 216], [123, 150, 178, 205], [116, 142, 169, 195], [111, 135, 160, 185],
     [105, 128, 152, 175], [100, 122, 144, 166], [95, 116, 137, 158], [90, 110, 130, 150], [85, 104, 123, 142], [81, 99, 117, 135],
     [77, 94, 111, 128], [73, 89, 105, 122], [69, 85, 100, 116], [66, 80, 95, 110], [62, 76, 90, 104], [59, 72, 86, 99],
@@ -147,7 +147,7 @@ pub(super) const RANGE_LPS: [[u8; 4]; 64] = [
 ];
 
 /// `transIdxLps`; after an MPS the state goes up by one, to 62 at most.
-pub(super) const TRANS_LPS: [u8; 64] = [
+pub(crate) const TRANS_LPS: [u8; 64] = [
     0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12, 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21, 21, 22, 22, 23, 24, 24, 25, 26, 26,
     27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33, 33, 33, 34, 34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
@@ -192,31 +192,31 @@ const fn vertical<const N: usize>(size: usize) -> [(u8, u8); N] {
 }
 
 /// Positions in a 4x4 sub-block by scanIdx: diagonal, horizontal, vertical.
-pub(super) const SCAN4: [[(u8, u8); 16]; 3] = [diagonal(4), horizontal(4), vertical(4)];
+pub(crate) const SCAN4: [[(u8, u8); 16]; 3] = [diagonal(4), horizontal(4), vertical(4)];
 /// Sub-blocks of an 8x8 block by scanIdx.
-pub(super) const SCAN2: [[(u8, u8); 4]; 3] = [diagonal(2), horizontal(2), vertical(2)];
+pub(crate) const SCAN2: [[(u8, u8); 4]; 3] = [diagonal(2), horizontal(2), vertical(2)];
 /// Sub-blocks of 16x16 and 32x32 blocks, always diagonal.
-pub(super) const SCAN_SUB4: [(u8, u8); 16] = diagonal(4);
-pub(super) const SCAN_SUB8: [(u8, u8); 64] = diagonal(8);
+pub(crate) const SCAN_SUB4: [(u8, u8); 16] = diagonal(4);
+pub(crate) const SCAN_SUB8: [(u8, u8); 64] = diagonal(8);
 /// Diagonal scan of a whole 8x8 block, for scaling lists.
-pub(super) const DIAG8: [(u8, u8); 64] = diagonal(8);
+pub(crate) const DIAG8: [(u8, u8); 64] = diagonal(8);
 
 /// `ctxIdxMap` of sig_coeff_flag in 4x4 blocks.
-pub(super) const SIG_4X4: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
+pub(crate) const SIG_4X4: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
 
 /// `intraPredAngle` by mode 2 to 34.
-pub(super) const INTRA_ANGLE: [i32; 35] = [
+pub(crate) const INTRA_ANGLE: [i32; 35] = [
     0, 0, 32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21,
     26, 32,
 ];
 /// `invAngle` by mode 11 to 25.
-pub(super) const INV_ANGLE: [i32; 15] = [-4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910, -1638, -4096];
+pub(crate) const INV_ANGLE: [i32; 15] = [-4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910, -1638, -4096];
 
 /// Luma interpolation filters by fractional position.
-pub(super) const LUMA_FILTER: [[i32; 8]; 4] =
+pub(crate) const LUMA_FILTER: [[i32; 8]; 4] =
     [[0, 0, 0, 64, 0, 0, 0, 0], [-1, 4, -10, 58, 17, -5, 1, 0], [-1, 4, -11, 40, 40, -11, 4, -1], [0, 1, -5, 17, 58, -10, 4, -1]];
 /// Chroma interpolation filters by eighth position.
-pub(super) const CHROMA_FILTER: [[i32; 4]; 8] = [
+pub(crate) const CHROMA_FILTER: [[i32; 4]; 8] = [
     [0, 64, 0, 0],
     [-2, 58, 10, -2],
     [-4, 54, 16, -2],
@@ -234,7 +234,7 @@ const DCT_MAGNITUDE: [i32; 33] = [
 
 /// The 32-point transform matrix, rows by frequency (8.6.4.2); smaller
 /// transforms take every (32 / N)th row.
-pub(super) const DCT: [[i8; 32]; 32] = {
+pub(crate) const DCT: [[i8; 32]; 32] = {
     let mut m = [[0i8; 32]; 32];
     let mut k = 0;
     while k < 32 {
@@ -257,19 +257,19 @@ pub(super) const DCT: [[i8; 32]; 32] = {
 };
 
 /// The 4x4 sine transform for intra luma.
-pub(super) const DST: [[i32; 4]; 4] = [[29, 55, 74, 84], [74, 74, 0, -74], [84, -29, -74, 55], [55, -84, 74, -29]];
+pub(crate) const DST: [[i32; 4]; 4] = [[29, 55, 74, 84], [74, 74, 0, -74], [84, -29, -74, 55], [55, -84, 74, -29]];
 
 /// IntraPredModeC in 4:2:2 by the mode derived as in 4:2:0 (Table 8-3).
-pub(super) const MODE_422: [u8; 35] = [
+pub(crate) const MODE_422: [u8; 35] = [
     0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20, 21, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 28,
     29, 29, 30, 31,
 ];
 
 /// `levelScale`.
-pub(super) const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
+pub(crate) const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
 
 /// QpC by qPi for 4:2:0 (Table 8-10).
-pub(super) fn chroma_qp(qpi: i32) -> i32 {
+pub(crate) fn chroma_qp(qpi: i32) -> i32 {
     const T: [i32; 14] = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37];
     match qpi {
         ..30 => qpi,
@@ -279,12 +279,12 @@ pub(super) fn chroma_qp(qpi: i32) -> i32 {
 }
 
 /// β′ by Q.
-pub(super) const BETA: [u8; 52] = [
+pub(crate) const BETA: [u8; 52] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36,
     38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64,
 ];
 /// tC′ by Q.
-pub(super) const TC: [u8; 54] = [
+pub(crate) const TC: [u8; 54] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8,
     9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
 ];

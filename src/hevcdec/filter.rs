@@ -195,7 +195,7 @@ fn deblock_row_any(job: &PictureJob, l: &Layout, g: &Grid, r: usize) {
 /// Filters four lines across a luma edge: `at` is q0 of the first line,
 /// `step` goes from p0 to q0, `along` from one line to the next (8.7.2.5.3).
 #[allow(clippy::too_many_arguments)]
-fn luma_edge(b: &mut [u16], at: usize, step: usize, along: usize, beta: i32, tc: i32, no_p: bool, no_q: bool, depth: u32) {
+pub(crate) fn luma_edge(b: &mut [u16], at: usize, step: usize, along: usize, beta: i32, tc: i32, no_p: bool, no_q: bool, depth: u32) {
     let max = (1i32 << depth) - 1;
     let px = |b: &[u16], line: usize, i: usize| b[at + line * along - (i + 1) * step] as i32;
     let qx = |b: &[u16], line: usize, i: usize| b[at + line * along + i * step] as i32;
@@ -257,7 +257,7 @@ fn luma_edge(b: &mut [u16], at: usize, step: usize, along: usize, beta: i32, tc:
 
 /// Filters four lines across a chroma edge (8.7.2.5.5).
 #[allow(clippy::too_many_arguments)]
-fn chroma_edge(b: &mut [u16], at: usize, step: usize, along: usize, tc: i32, no_p: bool, no_q: bool, depth: u32) {
+pub(crate) fn chroma_edge(b: &mut [u16], at: usize, step: usize, along: usize, tc: i32, no_p: bool, no_q: bool, depth: u32) {
     if tc == 0 {
         return;
     }

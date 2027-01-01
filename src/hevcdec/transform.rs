@@ -7,7 +7,7 @@ use super::tables::{DCT, DST};
 /// residuals in place: the first stage clipped to `clip`, the second
 /// shifted down by `shift`. Only the first `cols` columns and `rows` rows
 /// may hold coefficients.
-pub(super) fn inverse(c: &mut [i32], log2: u32, dst: bool, shift: u32, clip: (i32, i32), cols: usize, rows: usize) {
+pub(crate) fn inverse(c: &mut [i32], log2: u32, dst: bool, shift: u32, clip: (i32, i32), cols: usize, rows: usize) {
     #[cfg(target_arch = "x86_64")]
     if super::inter::wide() {
         // SAFETY: The CPU has AVX2.

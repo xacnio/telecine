@@ -36,6 +36,8 @@ pub(crate) struct Stream {
     pub sign_data_hiding: bool,
     pub transform_skip: bool,
     pub cu_qp_delta: bool,
+    /// One substream a CTB row, with its entry point in the slice header.
+    pub entropy_sync: bool,
 }
 
 impl Stream {
@@ -63,6 +65,7 @@ impl Stream {
             sign_data_hiding: false,
             transform_skip: false,
             cu_qp_delta: false,
+            entropy_sync: false,
         }
     }
 
@@ -214,7 +217,7 @@ impl Stream {
         b.flag(false); // weighted biprediction
         b.flag(false); // transquant bypass
         b.flag(false); // tiles
-        b.flag(false); // entropy coding sync
+        b.flag(self.entropy_sync);
         b.flag(false); // loop filter across slices
         b.flag(false); // deblocking control
         b.flag(false); // scaling lists
@@ -229,6 +232,12 @@ impl Stream {
     /// byte alignment: an IDR, or a P slice referring to the picture
     /// before. `poc` counts from the IDR.
     pub fn slice_header(&self, idr: bool, poc: u32, qp_delta: i32) -> Vec<u8> {
+        self.slice_header_with_entry_points(idr, poc, qp_delta, &[])
+    }
+
+    /// The same with the escaped sizes of the substreams but the last, when
+    /// `entropy_sync` is on.
+    pub fn slice_header_with_entry_points(&self, idr: bool, poc: u32, qp_delta: i32, sizes: &[u32]) -> Vec<u8> {
         let mut b = BitWriter::default();
         b.flag(true); // first slice segment
         if idr {
@@ -256,6 +265,16 @@ impl Stream {
             b.ue(0); // five merge candidates
         }
         b.se(qp_delta);
+        if self.entropy_sync {
+            b.ue(sizes.len() as u32);
+            if let Some(&largest) = sizes.iter().max() {
+                let length = (32 - (largest - 1).leading_zeros()).max(1);
+                b.ue(length - 1);
+                for &size in sizes {
+                    b.bits(length, size - 1);
+                }
+            }
+        }
         let kind = if idr { IDR_W_RADL } else { TRAIL_R };
         // byte_alignment(): the same bits as the trailing bits.
         nal_unit(&[kind << 1, 1], &b.trailing())

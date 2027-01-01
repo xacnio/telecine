@@ -5,18 +5,18 @@
 //! thread, each waiting on the rows of its references, and the wavefront
 //! rows, tiles or slices of a picture on the threads left over.
 
-mod cabac;
-mod filter;
+pub(crate) mod cabac;
+pub(crate) mod filter;
 #[cfg(test)]
 mod hash;
 mod inter;
-mod intra;
+pub(crate) mod intra;
 mod mv;
 mod picture;
 mod residual;
 mod slice;
-mod tables;
-mod transform;
+pub(crate) mod tables;
+pub(crate) mod transform;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};

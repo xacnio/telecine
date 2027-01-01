@@ -8,12 +8,12 @@
 
 use super::tables::{INTRA_ANGLE, INV_ANGLE};
 
-pub(super) const PLANAR: u32 = 0;
-pub(super) const DC: u32 = 1;
+pub(crate) const PLANAR: u32 = 0;
+pub(crate) const DC: u32 = 1;
 
 /// Fills the neighbours that aren't available (8.4.4.2.2): `available`
 /// marks each, in the order of `p`.
-pub(super) fn substitute(p: &mut [u16], available: &[bool], bit_depth: u32) {
+pub(crate) fn substitute(p: &mut [u16], available: &[bool], bit_depth: u32) {
     let Some(start) = available.iter().position(|&a| a) else {
         p.fill(1 << (bit_depth - 1));
         return;
@@ -29,7 +29,7 @@ pub(super) fn substitute(p: &mut [u16], available: &[bool], bit_depth: u32) {
 
 /// Which filters intra prediction of a block uses.
 #[derive(Clone, Copy)]
-pub(super) struct Tools {
+pub(crate) struct Tools {
     /// Filtering of the neighbours by mode and size.
     pub filter: bool,
     /// The strong smoothing of 32x32 blocks.
@@ -42,7 +42,7 @@ pub(super) struct Tools {
 
 /// Predicts an `n` x `n` block into `out`, rows `stride` apart, from the
 /// neighbours `p` (4n + 1 of them), which it may filter.
-pub(super) fn predict(
+pub(crate) fn predict(
     p: &mut [u16],
     n: usize,
     mode: u32,
