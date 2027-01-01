@@ -33,7 +33,7 @@ lists every gap.
 | Status | Complete, tested on real hardware | Most features ([gaps](#whats-missing)); built and checked, not run on a Mac yet | Most features ([gaps](#whats-missing)); tested in containers, recording not run on a real desktop yet |
 | System | Windows 10 1903 or later | macOS 12.3 or later | X11, or Wayland through the desktop portal |
 | Capture | Monitor, window (client area or whole, with its pop-ups or without), fixed area of either | Display, part of one, window (client area or whole, with its menus or without) | Monitor, part of one, window (client area or whole, with its pop-ups or without); under Wayland the one picked in the screen sharing dialog |
-| Video encoding | NVENC, Media Foundation (AMD, Intel), x264, x265, SVT-AV1; CPU: VP8, VP9 | VideoToolbox: H.264, HEVC; CPU: VP8, VP9 | VA-API: H.264; CPU: x264, x265, SVT-AV1, VP8, VP9 |
+| Video encoding | NVENC, Media Foundation (AMD, Intel), x264, x265, SVT-AV1; CPU: VP8, VP9 | VideoToolbox: H.264, HEVC; CPU: VP8, VP9 | VA-API: H.264, HEVC, AV1; CPU: x264, x265, SVT-AV1, VP8, VP9 |
 | Audio capture | System, one process, all but one process, any playback device, microphones | The same; system sound and processes need macOS 13, a playback device macOS 14.2 | The same, from PulseAudio or PipeWire |
 | Audio tracks while recording | One per source, mixed or both; volume, mute, noise suppression, delay; volume and mute change live | The same | The same |
 | Live capture controls | Pause, move the area, cover picture, freeze, restart capture, snapshots | The same | The same |
@@ -41,14 +41,15 @@ lists every gap.
 | Files, replay buffer, streaming | Yes | Yes | Yes |
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
 | Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, some DTS, PCM) | Yes: D3D11, the CPU; Media Foundation for files the demuxer doesn't read | Yes: VideoToolbox, the CPU | Yes: NVDEC, VA-API, the CPU |
-| Export | Yes | Yes: VideoToolbox, SVT-AV1, VP8, VP9 | Yes: VA-API H.264, x264, x265, SVT-AV1, VP8, VP9 |
+| Export | Yes | Yes: VideoToolbox, SVT-AV1, VP8, VP9 | Yes: VA-API H.264, HEVC and AV1, x264, x265, SVT-AV1, VP8, VP9 |
 | Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL, JPEG XR | Yes, codecs of its own, HEIC and AVIF through the video decoders, camera raw through LibRaw |
 | Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
 | Player (`telecine play`) | Yes: D3D11, WASAPI | Yes: AppKit, AudioUnit (not run on a Mac yet) | Yes: Wayland or X11, PulseAudio |
 
-On Linux, H.264 is encoded on the GPU through VA-API (Intel, AMD and others
-with a VA-API driver). HEVC and AV1, and machines without VA-API, need one of
-the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
+On Linux, H.264, HEVC and AV1 are encoded on the GPU through VA-API (Intel,
+AMD and others with a VA-API driver) where the driver has an encoder for the
+codec. Without one, or without VA-API, they need the `x264`, `x265` or
+`svt-av1` feature. Opus sound needs the `opus` feature
 (on by default); AAC, MP3 and FLAC need none.
 
 ## What's missing
@@ -63,10 +64,10 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   strip. Under Wayland a window picked in the dialog comes as the desktop
   draws it, so the client area and secondary windows settings don't apply.
 - macOS encodes only H.264 and HEVC on the GPU; AV1 needs the `svt-av1`
-  feature. Linux encodes only H.264 on the GPU (VA-API); HEVC and AV1 need the
-  `x265` or `svt-av1` feature.
-- Linux saves HEIC only with the `x265` feature and AVIF only with
-  `svt-av1`, and needs LibRaw installed for camera raw.
+  feature.
+- Linux saves HEIC and AVIF only on a GPU whose VA-API driver encodes HEVC
+  or AV1, or with the `x265` or `svt-av1` feature, and needs LibRaw
+  installed for camera raw.
 - AVI, ASF (WMV) and FLV files, and video codecs the crate doesn't decode
   (MPEG-4 Part 2, VC-1, WMV), aren't read; Windows' export and media tools
   hand them to Media Foundation.
@@ -89,6 +90,12 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   through virtual devices; a file dragged over it got as far as the window
   accepting it, not to the drop. Its own title bar was only seen drawn, not
   clicked.
+- Linux: VA-API's HEVC and AV1 encoders have run only on Mesa's d3d12
+  driver under WSL (NVIDIA): encoding at a constant quantizer and CBR, 8 and
+  10-bit, recording AV1 under Xvfb, and saving AVIF and HEIC. That driver
+  fails an HEVC P frame that follows another for any program, so HEVC ran
+  there only with a key frame every other frame. Intel's and AMD's drivers
+  haven't run them.
 
 **On Windows**
 
@@ -198,8 +205,9 @@ a token from the first recording skips the dialog the next time.
 
 NVENC is used directly. Rate control: CBR, VBR, constant quality, constant QP
 and lossless. On macOS, VideoToolbox encodes H.264 and HEVC. On Linux, VA-API
-encodes H.264 with CBR, VBR or constant QP, falling back to the CPU encoders
-when no GPU takes it.
+encodes H.264, HEVC (Main and Main 10) and AV1 (8 and 10-bit) with CBR, VBR
+or constant QP, falling back to the CPU encoders when the GPU has no encoder
+for the codec. Recording and export hand it 8-bit pictures.
 
 VP9 is encoded on the CPU on every system by an encoder of the crate's own
 (profile 0, 8-bit 4:2:0), picked with `Encoder::Hardware` and
@@ -281,8 +289,8 @@ and the GPU's encoder takes them without a copy; Media Foundation reads only
 files the demuxer doesn't (AVI, ASF, FLV) or video the crate has no decoder
 for, and NVDEC decodes when asked for. On macOS and Linux crop, turn, scale
 and watermark run on the CPU, and the video is encoded with VideoToolbox on
-macOS and with VA-API H.264 or the x264, x265 and SVT-AV1 features on Linux;
-VP8 and VP9 on the CPU on both.
+macOS and with VA-API (H.264, HEVC, AV1) or the x264, x265 and SVT-AV1
+features on Linux; VP8 and VP9 on the CPU on both.
 
 ### Video decoding
 
@@ -390,9 +398,10 @@ Windows.
 Linux opens HEIC and AVIF through `VideoDecoder` (NVDEC, VA-API, or on the
 CPU the crate's own HEVC and AV1 decoders): 8 and 10-bit 4:2:0, grids, transparency, turns,
 mirrors and crops, nclx colours and ICC profiles, HDR tone mapped to SDR. It
-saves AVIF with SVT-AV1 (`svt-av1` feature) and HEIC with x265 (`x265`
-feature). Camera raw opens through the system's LibRaw, loaded at run time
-(`libraw23` or `libraw20`), developed to sRGB with the camera's white
+saves AVIF and HEIC through the GPU's AV1 or HEVC encoder (VA-API), else
+with SVT-AV1 (`svt-av1` feature) or x265 (`x265` feature). Camera raw
+opens through the system's LibRaw, loaded at run time (`libraw23` or
+`libraw20`), developed to sRGB with the camera's white
 balance. macOS opens what ImageIO can't read of HEIC and AVIF the same way,
 and saves AVIF or HEIC with SVT-AV1 or x265 where ImageIO has no encoder.
 
