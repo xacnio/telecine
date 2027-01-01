@@ -148,6 +148,7 @@ pub fn run(args: Args) -> Result<()> {
     let mut totals: BTreeMap<u32, Totals> = BTreeMap::new();
     let mut count = 0u64;
     let metadata = demuxer.metadata().to_vec();
+    let cover = demuxer.cover().map(|c| (crate::picture::cover_kind(c), c.len()));
     if args.json {
         write!(out, "{{\"file\":{},\"duration\":", json_string(&name))?;
         match demuxer.duration() {
@@ -157,6 +158,10 @@ pub fn run(args: Args) -> Result<()> {
         let tags: Vec<String> =
             metadata.iter().map(|(k, v)| format!("{}:{}", json_string(k), json_string(v))).collect();
         write!(out, ",\"tags\":{{{}}}", tags.join(","))?;
+        match cover {
+            Some((kind, bytes)) => write!(out, ",\"cover\":{{\"format\":{},\"bytes\":{bytes}}}", json_string(kind))?,
+            None => write!(out, ",\"cover\":null")?,
+        }
         if args.packets {
             write!(out, ",\"packets\":[")?;
         }
@@ -232,6 +237,9 @@ pub fn run(args: Args) -> Result<()> {
     }
     for (key, value) in &metadata {
         writeln!(out, "  {key}: {value}")?;
+    }
+    if let Some((kind, bytes)) = cover {
+        writeln!(out, "  cover: {kind}, {:.1} KB", bytes as f64 / 1024.0)?;
     }
     for track in &tracks {
         let mut line = format!("  track {}: {}", track.id, describe(track));

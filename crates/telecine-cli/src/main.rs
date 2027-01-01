@@ -54,6 +54,14 @@ enum Command {
     Thumbnail(picture::ThumbnailArgs),
     /// Saves part of a video as an animated GIF or WebP.
     Gif(picture::GifArgs),
+    /// Saves frames of a video as numbered pictures: every frame, or one
+    /// every so long.
+    Frames(picture::FramesArgs),
+    /// Makes pictures into a video: a cover over a song, a slideshow, or a
+    /// numbered sequence of frames.
+    Slideshow(picture::SlideshowArgs),
+    /// Saves a file's cover picture.
+    Cover(picture::CoverArgs),
 }
 
 fn main() -> ExitCode {
@@ -70,6 +78,9 @@ fn main() -> ExitCode {
         Command::Play(args) => play::run(args),
         Command::Thumbnail(args) => picture::thumbnail(args),
         Command::Gif(args) => picture::gif(args),
+        Command::Frames(args) => picture::frames(args),
+        Command::Slideshow(args) => picture::slideshow(args),
+        Command::Cover(args) => picture::cover(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -308,6 +319,47 @@ mod tests {
         }
         assert_eq!(telecine::Animation::open(&webp).unwrap(), animation);
         assert_eq!(telecine::Animation::open(&back).unwrap(), animation);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn run(args: &[&str]) -> Result<()> {
+        let words = std::iter::once("telecine").chain(args.iter().copied());
+        let cli = Cli::try_parse_from(words).map_err(|e| e.to_string())?;
+        match cli.command {
+            Command::Convert(args) => convert::run(*args),
+            Command::Frames(args) => picture::frames(args),
+            Command::Cover(args) => picture::cover(args),
+            Command::Slideshow(args) => picture::slideshow(args),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn saves_frames_and_covers() {
+        let dir = std::env::temp_dir().join(format!("telecine-cli-frames-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let video = concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/media/testdata/dts.vob");
+        // One a fifth of a second into a directory, and every frame by a pattern.
+        run(&["frames", video, &path("every"), "--every", "0.2", "--format", "jpg"]).unwrap();
+        let names = |sub: &str| {
+            let entries = std::fs::read_dir(dir.join(sub)).unwrap();
+            let mut names: Vec<String> = entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names("every"), ["frame-00001.jpg", "frame-00002.jpg", "frame-00003.jpg"]);
+        run(&["frames", video, &path("all/%03d.png"), "-s", "0.2", "--height", "32"]).unwrap();
+        assert_eq!(names("all").len(), 10);
+        assert_eq!(telecine::Picture::open(&dir.join("all/001.png")).unwrap().width, 48);
+
+        // A cover into an MP3, then out of it as it went in.
+        let art = path("all/001.png");
+        run(&["convert", video, &path("sound.mp3"), "--cover", &art]).unwrap();
+        run(&["cover", &path("sound.mp3"), &path("back.png")]).unwrap();
+        assert_eq!(std::fs::read(dir.join("back.png")).unwrap(), std::fs::read(&art).unwrap());
+        run(&["convert", &path("sound.mp3"), &path("bare.mp3"), "--strip-metadata"]).unwrap();
+        assert!(run(&["cover", &path("bare.mp3"), &path("none.png")]).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

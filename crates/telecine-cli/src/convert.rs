@@ -12,7 +12,8 @@ use crate::{container_for, describe, parse_time, Result, HNS};
 #[derive(clap::Args)]
 pub struct Args {
     /// The file to read, or an HLS playlist's http(s) address, which is
-    /// copied as it arrives, or a picture to save in another format.
+    /// copied as it arrives, or a picture to save in another format or
+    /// make into a video with the sound of --replace-audio.
     input: PathBuf,
     /// For HLS: the best variant at most this tall.
     #[arg(long)]
@@ -200,6 +201,10 @@ pub struct Args {
     /// far into its file the output starts.
     #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
     audio_offset: f64,
+    /// Puts this picture in the output as its cover: in MP4, MOV, MKV, MP3
+    /// and FLAC. The source's cover is kept otherwise.
+    #[arg(long)]
+    cover: Option<PathBuf>,
     #[command(flatten)]
     tags: TagArgs,
 }
@@ -214,9 +219,10 @@ pub(crate) struct TagArgs {
     /// more. An empty value takes the key out. The source's tags are kept.
     #[arg(long = "metadata", value_name = "KEY=VALUE", value_parser = parse_tag)]
     metadata: Vec<(String, String)>,
-    /// Leaves out the source's tags; --title and --metadata still go in.
+    /// Leaves out the source's tags and cover; --title, --metadata and
+    /// --cover still go in.
     #[arg(long)]
-    strip_metadata: bool,
+    pub(crate) strip_metadata: bool,
 }
 
 impl TagArgs {
@@ -262,7 +268,7 @@ pub(crate) fn parse_track(text: &str) -> std::result::Result<usize, String> {
 }
 
 /// A frame rate: a number or a fraction such as 30000/1001.
-fn parse_rate(text: &str) -> std::result::Result<(u32, u32), String> {
+pub(crate) fn parse_rate(text: &str) -> std::result::Result<(u32, u32), String> {
     let number = |text: &str| text.trim().parse::<u32>().map_err(|e| e.to_string());
     let (num, den) = match text.split_once('/') {
         Some((num, den)) => (number(num)?, number(den)?),
@@ -507,7 +513,14 @@ pub fn run(args: Args) -> Result<()> {
             return Err("--trim-silence and --normalize need a container: write .mka or .mp4 with --no-video".into());
         }
         let track = args.audio_track.first().copied().unwrap_or(1);
-        let stats = telecine::save_audio(&args.input, track - 1, &args.output)?;
+        let stats = match (&args.cover, args.tags.strip_metadata) {
+            (Some(path), _) => {
+                let cover = crate::picture::cover_bytes(path)?;
+                telecine::save_audio_with_cover(&args.input, track - 1, &args.output, Some(&cover))?
+            }
+            (None, true) => telecine::save_audio_with_cover(&args.input, track - 1, &args.output, None)?,
+            (None, false) => telecine::save_audio(&args.input, track - 1, &args.output)?,
+        };
         eprintln!(
             "wrote {:.3} s, {} Hz, {}{}",
             stats.samples as f64 / stats.sample_rate.max(1) as f64,
@@ -519,6 +532,10 @@ pub fn run(args: Args) -> Result<()> {
     }
     if matches!(extension.as_deref(), Some(e) if PICTURES.contains(&e)) {
         return picture(&args);
+    }
+    let input = args.input.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    if matches!(input.as_deref(), Some(e) if PICTURES.contains(&e)) && !crate::is_url(&args.input) {
+        return picture_video(args);
     }
     if args.copy || stream || crate::is_url(&args.input) {
         let filters = args.crop.is_some()
@@ -686,6 +703,57 @@ fn trimmed(mut args: Args) -> Result<Args> {
     Ok(args)
 }
 
+/// A picture into a video, as long as the sound of --replace-audio or
+/// --add-audio, else as --end says (5 seconds by default).
+fn picture_video(args: Args) -> Result<()> {
+    let output = PathBuf::from(&args.output);
+    let container =
+        container_for(&output, args.fragmented).ok_or("the output must end in .mp4, .mov, .mkv, .webm or .ts")?;
+    let (encoder, codec) = encoder_for(args.encoder, args.preset, args.codec)?;
+    let rate = match (args.quality, args.max_bitrate) {
+        (None, Some(_)) => rate(args.bitrate, args.max_bitrate, None),
+        (quality, _) => telecine::RateControl::Quality(quality.unwrap_or(70)),
+    };
+    let mut show = telecine::Slideshow::new([&args.input], &output)
+        .container(container)
+        .codec(codec)
+        .encoder(encoder)
+        .rate(rate)
+        .keyframe_interval(args.keyframe_interval)
+        .audio_bitrate_kbps(args.audio_bitrate);
+    match args.replace_audio.as_ref().or(args.add_audio.as_ref()) {
+        Some(sound) => show = show.sound(sound),
+        None => show = show.duration(args.end.unwrap_or(Duration::from_secs(5))),
+    }
+    if let Some((num, den)) = args.fps {
+        show = show.frame_rate(num, den);
+    }
+    if let Some(height) = args.height {
+        let picture = telecine::Picture::open(&args.input)?;
+        let width = (height as u64 * picture.width as u64 / picture.height.max(1) as u64) as u32;
+        show = show.size(width, height);
+    }
+    if args.tags.strip_metadata {
+        show = show.strip_metadata();
+    }
+    for (key, value) in args.tags.given() {
+        show = show.metadata(&key, &value);
+    }
+    if let Some(path) = &args.cover {
+        show = show.cover(crate::picture::cover_bytes(path)?);
+    }
+    let stats = show.run(|_| true)?;
+    eprintln!(
+        "wrote {} frames, {}x{}, {:.1} s, {:.1} MB",
+        stats.frames,
+        stats.width,
+        stats.height,
+        stats.duration.as_secs_f64(),
+        stats.bytes as f64 / 1e6
+    );
+    Ok(())
+}
+
 /// Packets as they are into the new container or the stream.
 fn copy(args: Args, stream: bool) -> Result<()> {
     let (mut demuxer, _) = crate::open_input(&args.input, args.hls_height)?;
@@ -726,6 +794,13 @@ fn copy(args: Args, stream: bool) -> Result<()> {
     .fps(fps);
     for (key, value) in args.tags.over(demuxer.metadata()) {
         builder = builder.metadata(&key, &value);
+    }
+    let cover = match &args.cover {
+        Some(path) => Some(crate::picture::cover_bytes(path)?),
+        None => demuxer.cover().filter(|_| !args.tags.strip_metadata).map(<[u8]>::to_vec),
+    };
+    if let Some(cover) = &cover {
+        builder = builder.cover(cover);
     }
 
     let mut edits = false;
@@ -948,6 +1023,9 @@ fn encode(args: Args) -> Result<()> {
     for (key, value) in args.tags.given() {
         export = export.metadata(&key, &value);
     }
+    if let Some(path) = &args.cover {
+        export = export.cover(crate::picture::cover_bytes(path)?);
+    }
     export = effects(export, &args);
     if args.start.is_some() || args.end.is_some() {
         export = export.range(args.start.unwrap_or_default()..args.end.unwrap_or(Duration::from_secs(1 << 40)));
@@ -1122,7 +1200,11 @@ pub struct JoinArgs {
 }
 
 /// The encoder `encoder` and `preset` name, and the codec it encodes.
-fn encoder_for(encoder: EncoderArg, preset: PresetArg, codec: CodecArg) -> Result<(telecine::Encoder, VideoCodec)> {
+pub(crate) fn encoder_for(
+    encoder: EncoderArg,
+    preset: PresetArg,
+    codec: CodecArg,
+) -> Result<(telecine::Encoder, VideoCodec)> {
     use telecine::Encoder;
     let _ = preset;
     let chosen = match encoder {
