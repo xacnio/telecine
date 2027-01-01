@@ -68,9 +68,11 @@ codec. Without one, or without VA-API, they need the `x264`, `x265` or
 - Linux saves HEIC and AVIF only on a GPU whose VA-API driver encodes HEVC
   or AV1, or with the `x265` or `svt-av1` feature, and needs LibRaw
   installed for camera raw.
-- AVI, ASF (WMV) and FLV files, and video codecs the crate doesn't decode
-  (MPEG-4 Part 2, VC-1, WMV), aren't read; Windows' export and media tools
-  hand them to Media Foundation.
+- ASF files (WMV, WMA) aren't read: the format's specification may not be
+  used for open-source code. Neither are video codecs the crate doesn't
+  decode (MJPEG, MPEG-4 Part 2, VC-1, WMV, H.263 and VP6 in FLV) nor Speex and
+  Nellymoser sound in FLV. Windows' export and media tools hand these to
+  Media Foundation.
 - Under Wayland, where the compositor draws no title bar (xdg-decoration;
   GNOME doesn't), the player draws a plain one of its own: the title, minimize,
   maximize and close, not themed, with no window menu or shadow
@@ -104,8 +106,8 @@ codec. Without one, or without VA-API, they need the `x264`, `x265` or
   HEIC and AVIF go to the CPU when the GPU turns them down (small pictures,
   under 144 pixels a side on NVDEC).
 - Export and the media tools read files with the crate's demuxer and
-  decoders; Media Foundation only reads what the demuxer doesn't (AVI, ASF,
-  FLV) or decodes what the crate has no decoder for. D3D11 decoding doesn't
+  decoders; Media Foundation only reads what the demuxer doesn't (ASF) or
+  decodes what the crate has no decoder for. D3D11 decoding doesn't
   take MPEG-1, MPEG-2 and VP8 yet, so they decode on the CPU, slower than
   Media Foundation's decoders did: 1080i MPEG-2 and 1080p VP8 export at
   about four times real time on 16 threads, half as fast as before.
@@ -133,8 +135,7 @@ codec. Without one, or without VA-API, they need the `x264`, `x265` or
   are cut to 10. It is not encoded; `PacketRecorder` copies it, alpha
   included, into MOV and Matroska only (not MP4, MPEG-TS, WebM or RTMP).
   Samples can be one level apart from other decoders', as
-  RDD 36 leaves the exact IDCT open. On Windows, editing, export and
-  thumbnails take ProRes from MOV but not from Matroska.
+  RDD 36 leaves the exact IDCT open.
 - The VP9 encoder writes profile 0 only (8-bit 4:2:0): no 10-bit or 4:4:4
   (no recording or export pipeline hands it 10-bit pictures). Blocks go from
   64x64 down to 8x8 (no 4x4 or other sub-8x8 blocks), without compound
@@ -286,9 +287,9 @@ Export and the media tools decode video with `VideoDecoder` (below). On
 Windows the pictures stay on the GPU: the video processor crops, turns and
 scales them, HDR is tone mapped on shaders, the watermark drawn on shaders
 and the GPU's encoder takes them without a copy; Media Foundation reads only
-files the demuxer doesn't (AVI, ASF, FLV) or video the crate has no decoder
-for, and NVDEC decodes when asked for. On macOS and Linux crop, turn, scale
-and watermark run on the CPU, and the video is encoded with VideoToolbox on
+files the demuxer doesn't (ASF) or video the crate has no decoder for, and
+NVDEC decodes when asked for. On macOS and Linux crop, turn, scale and
+watermark run on the CPU, and the video is encoded with VideoToolbox on
 macOS and with VA-API (H.264, HEVC, AV1) or the x264, x265 and SVT-AV1
 features on Linux; VP8 and VP9 on the CPU on both.
 
@@ -383,6 +384,8 @@ into scaled BGRA, HDR tone mapped to SDR, the CPU's straight from memory.
 | AC-3, E-AC-3 | Yes | No |
 | DTS (16 or 14-bit words, DTS-HD files, in WAV) | Yes | No |
 | Ogg | Yes: Opus, Vorbis, FLAC | No |
+| AVI (OpenDML included) | Yes: H.264, HEVC, MPEG-1, MPEG-2, VP8, VP9, AV1, ProRes; PCM, MP3, MP2, AAC, AC-3, E-AC-3, DTS | No |
+| FLV | Yes: H.264, AAC, MP3, PCM, and Enhanced RTMP's HEVC, AV1, VP9, VP8, Opus, FLAC, AC-3, E-AC-3 and multitrack | Over RTMP only, not as a file |
 
 Text subtitle tracks are read from Matroska (SubRip, ASS, WebVTT) and from MP4
 (timed text, WebVTT). Picture subtitles are read from Matroska (PGS, VobSub,

@@ -10,8 +10,8 @@ use crate::{clock, describe, Result, HNS};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// The file to read: MP4, MOV, MPEG-TS, MPEG-PS, Matroska, WebM, MP3 or
-    /// AAC, or an HLS playlist's http(s) address.
+    /// The file to read: MP4, MOV, MPEG-TS, MPEG-PS, Matroska, WebM, AVI, FLV,
+    /// MP3 or AAC, or an HLS playlist's http(s) address.
     input: PathBuf,
     /// Reads this much of the media at most; a live stream stops after 10 s
     /// unless this says.

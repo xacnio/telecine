@@ -33,8 +33,8 @@ use self::macos as system;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// The file to play: MP4, MOV, MPEG-TS, MPEG-PS, Matroska, WebM, MP3 or
-    /// AAC, or an HLS playlist's http(s) address.
+    /// The file to play: MP4, MOV, MPEG-TS, MPEG-PS, Matroska, WebM, AVI, FLV,
+    /// MP3 or AAC, or an HLS playlist's http(s) address.
     input: PathBuf,
     /// Starts here: seconds, or [hh:]mm:ss[.ms]. Not for streams.
     #[arg(long, short = 's', value_parser = crate::parse_time)]
