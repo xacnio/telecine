@@ -267,3 +267,33 @@ fn speed() {
     }
     println!("P010 pictures: {:.0} fps", packets.len() as f64 / start.elapsed().as_secs_f64());
 }
+
+/// Frames copied into MOV and Matroska come back as they were, whichever
+/// of the two they came from; MP4 turns ProRes down.
+#[test]
+fn copies_into_mov_and_matroska() {
+    use crate::Container;
+    let dir = std::env::temp_dir().join(format!("telecine-prores-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, data) in [("hq", HQ), ("interlaced", INTERLACED)] {
+        let (track, source) = packets(data);
+        let expected = planes_of(&source, 1).1;
+        for (container, extension) in [(Container::Mov, "mov"), (Container::Mkv, "mkv")] {
+            let path = dir.join(format!("{name}.{extension}"));
+            let mut demuxer = crate::Demuxer::open(std::io::Cursor::new(data.to_vec())).unwrap();
+            let builder = crate::PacketRecorder::builder(&track, []).file(&path).container(container);
+            let mut recorder = builder.start().unwrap();
+            while let Some(packet) = demuxer.read().unwrap() {
+                recorder.write(&packet).unwrap();
+            }
+            recorder.finish().unwrap();
+            let (copied, frames) = packets(&std::fs::read(&path).unwrap());
+            assert_eq!((&copied.kind, &copied.config), (&track.kind, &track.config), "{name}.{extension}");
+            assert_eq!(planes_of(&frames, 1).1, expected, "{name}.{extension}");
+        }
+        let path = dir.join(format!("{name}.mp4"));
+        let builder = crate::PacketRecorder::builder(&track, []).file(&path).container(Container::Mp4);
+        assert!(builder.start().is_err());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

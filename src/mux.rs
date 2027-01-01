@@ -302,7 +302,8 @@ impl Writer<'_> {
             }),
             // The sequence header and its extensions.
             VideoCodec::Mpeg2 => crate::mpeg2::sequence_headers(key).or(given),
-            VideoCodec::ProRes => return Err(Error::Unsupported("ProRes isn't written here".into())),
+            // The profile's code, which names the sample entry.
+            VideoCodec::ProRes => given.filter(|c| crate::prores::is_prores(c)),
         }
         .ok_or(Error::Unsupported("the first keyframe had no parameter sets".into()))?;
 
@@ -356,7 +357,7 @@ impl Writer<'_> {
             VideoCodec::Vp9 => b"vp09",
             VideoCodec::Vp8 => b"vp08",
             VideoCodec::Mpeg2 => b"mp4v",
-            VideoCodec::ProRes => b"apcn",
+            VideoCodec::ProRes => config.as_chunks().0.first().unwrap_or(b"apcn"),
         });
         b.zeros(6);
         b.u16(1);
@@ -374,7 +375,7 @@ impl Writer<'_> {
             // MPEG-1 or MPEG-2 Main video, as a visual stream.
             let object = if crate::mpeg2::is_mpeg1(&config) { 0x6a } else { 0x61 };
             esds(&mut b, object, 0x11, 0, Some(&config));
-        } else {
+        } else if cfg.codec != VideoCodec::ProRes {
             let decoder = b.open(match cfg.codec {
                 VideoCodec::H264 => b"avcC",
                 VideoCodec::Hevc => b"hvcC",

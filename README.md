@@ -116,8 +116,9 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   are not encoded; `PacketRecorder` copies them.
 - ProRes is decoded on the CPU only (not with VideoToolbox on macOS), and
   comes out as 10-bit 4:2:0: 4444's alpha channel is dropped and its 12 bits
-  are cut to 10. It is not encoded, nor copied into files by
-  `PacketRecorder`. Samples can be one level apart from other decoders', as
+  are cut to 10. It is not encoded; `PacketRecorder` copies it, alpha
+  included, into MOV and Matroska only (not MP4, MPEG-TS, WebM or RTMP).
+  Samples can be one level apart from other decoders', as
   RDD 36 leaves the exact IDCT open. On Windows, editing, export and
   thumbnails take ProRes from MOV but not from Matroska.
 - The VP9 encoder writes profile 0 only (8-bit 4:2:0): no 10-bit or 4:4:4

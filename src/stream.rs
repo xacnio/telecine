@@ -93,6 +93,9 @@ impl Stream {
     /// Connects to `url`; a refusal fails here. A connection lost later is tried
     /// again up to `attempts` times.
     pub fn connect(url: &str, codec: VideoCodec, fps: u32, tracks: Vec<usize>, attempts: u32) -> Result<Self> {
+        if codec == VideoCodec::ProRes {
+            return Err(Error::Unsupported("RTMP doesn't carry ProRes".into()));
+        }
         let multitrack = tracks.len() > 1;
         let conn = Conn::publish(url, codec, multitrack)?;
         let target = Target { url: url.to_string(), codec, multitrack, attempts };

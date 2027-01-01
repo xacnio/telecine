@@ -23,8 +23,8 @@ pub struct Args {
     /// Animated GIF, WebP and PNG (APNG) convert to each other, keeping frame
     /// times and loop count.
     output: String,
-    /// Copies the H.264 or HEVC video and AAC audio as they are, without
-    /// encoding: fast and lossless.
+    /// Copies the video and audio as they are, where the output carries
+    /// them, without encoding: fast and lossless.
     #[arg(long)]
     copy: bool,
     /// Writes fragmented MP4 or MOV, which plays up to a crash.

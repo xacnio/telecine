@@ -87,8 +87,8 @@ pub(crate) fn to_sample(codec: VideoCodec, data: &[u8], sets: &mut ParameterSets
     if codec == VideoCodec::Av1 {
         return av1_sample(data, sets, out);
     }
-    // VP8, VP9 and MPEG-2 frames are their own samples.
-    if matches!(codec, VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2) {
+    // VP8, VP9, MPEG-2 and ProRes frames are their own samples.
+    if matches!(codec, VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes) {
         return out.extend_from_slice(data);
     }
     for nal in nal_units(data) {

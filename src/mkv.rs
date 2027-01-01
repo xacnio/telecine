@@ -87,6 +87,8 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
                     // The sequence header as the private data.
                     b"mp2v" if crate::mpeg2::is_mpeg1(&track.config) => "V_MPEG1",
                     b"mp2v" => "V_MPEG2",
+                    // The profile's code as the private data.
+                    code if crate::prores::is_prores(code) => "V_PRORES",
                     _ => return Err(Error::Unsupported("a video codec Matroska output can't carry".into())),
                 };
                 text(&mut entry, 0x86, codec);
@@ -293,6 +295,11 @@ impl MkvSink {
             // Video blocks hide the B-frame delay; audio ones keep it and the
             // track's CodecDelay says to drop it.
             let shift = if matches!(track.media, Media::Audio { .. }) { 0 } else { track.delay as i128 };
+            // Matroska's ProRes frames go without their size and `icpf`.
+            let skip = match &track.media {
+                Media::Video { fourcc, .. } if crate::prores::is_prores(fourcc) => 8,
+                _ => 0,
+            };
             for sample in &run.samples {
                 let pts = time + sample.offset as i128 - shift;
                 let ms = ((pts * HNS_PER_SEC as i128 / scale) as i64 - base).div_euclid(10_000);
@@ -302,6 +309,7 @@ impl MkvSink {
                 let bytes = data
                     .get(at..at + sample.size as usize)
                     .ok_or(Error::Unsupported("a fragment shorter than its samples".into()))?;
+                let bytes = bytes.get(skip..).unwrap_or_default();
                 blocks.push((decode, ms, index as u8 + 1, sample.key, bytes));
                 at += sample.size as usize;
                 time += sample.duration as i128;
