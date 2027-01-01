@@ -65,6 +65,10 @@ mod h264dec;
 mod vp8dec;
 // VP9 encoding on the CPU.
 mod vp9enc;
+// MPEG-1 and MPEG-2 video on the CPU.
+mod mpeg2;
+mod mpeg2dec;
+mod deinterlace;
 #[cfg(feature = "hls")]
 mod hls;
 #[cfg(feature = "hls")]

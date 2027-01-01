@@ -1,6 +1,7 @@
 //! Packets from a stream as it arrives: MPEG-TS (HLS segments, broadcasts),
 //! MP4 and MOV, fragmented (HLS and DASH segments, live recordings) or not,
-//! WebM or Matroska, and bare MP3 and AAC (ADTS) files, read from any
+//! WebM or Matroska, MPEG program streams (`.mpg`, `.vob`), and bare MP3,
+//! AAC (ADTS) and MPEG video files, read from any
 //! [`Read`] without seeking; or from a file that seeks, with seeking to a
 //! time.
 
@@ -9,6 +10,7 @@ mod compare;
 mod elementary;
 mod lossless;
 mod ogg;
+mod ps;
 mod webm;
 
 pub(crate) use elementary::mpeg_length;
@@ -90,7 +92,8 @@ pub struct Packet {
     pub track: u32,
     /// MPEG-TS video: an Annex B access unit. MP4 and Matroska video:
     /// length-prefixed NAL units as `config` says. VP8: a frame. VP9: a
-    /// frame or a superframe. AAC: one raw frame without an ADTS header.
+    /// frame or a superframe. MPEG-1 and MPEG-2 video: a coded frame with
+    /// the headers before it. AAC: one raw frame without an ADTS header.
     pub data: Vec<u8>,
     /// Presentation time in 100 ns units, on the stream's own clock: MPEG-TS
     /// times wrap no more, so they only grow.
@@ -107,8 +110,8 @@ pub struct Packet {
     pub discontinuity: bool,
 }
 
-/// Reads packets from MPEG-TS, MP4, MOV, WebM, Matroska or a bare MP3 or
-/// AAC (ADTS) file, told apart by the first bytes.
+/// Reads packets from MPEG-TS, MPEG-PS, MP4, MOV, WebM, Matroska or a bare
+/// MP3, AAC (ADTS) or MPEG-1/MPEG-2 video file, told apart by the first bytes.
 ///
 /// Over a plain [`Read`], an MP4 whose `moov` comes after the media is held
 /// in memory until the `moov` arrives; [`Demuxer::open`] reads it in place.
@@ -184,6 +187,8 @@ enum Format {
     Wav(Box<lossless::Wav>),
     Flac(Box<lossless::Flac>),
     Ogg(Box<ogg::Ogg>),
+    /// MPEG program streams and bare MPEG video.
+    Ps(Box<ps::Ps>),
 }
 
 /// How far [`Demuxer::new`] reads ahead for the tracks' sizes and formats.
@@ -209,6 +214,10 @@ impl<R: Read> Demuxer<R> {
             Format::Mp4(Box::default())
         } else if mkv {
             Format::Mkv(Box::default())
+        } else if ps::is_program(&head) {
+            Format::Ps(Box::new(ps::Ps::new(false)))
+        } else if ps::is_video(&head) {
+            Format::Ps(Box::new(ps::Ps::new(true)))
         } else if lossless::is_wav(&head) {
             Format::Wav(Box::new(lossless::Wav::new()))
         } else if lossless::is_flac(&head) {
@@ -218,7 +227,9 @@ impl<R: Read> Demuxer<R> {
         } else if elementary::detect(&head) {
             Format::Audio(Box::new(elementary::Elementary::new(&head)))
         } else {
-            return Err(Error::Unsupported("the stream is none of MPEG-TS, MP4, WebM, Ogg, MP3, AAC, AC-3, WAV or FLAC".into()));
+            return Err(Error::Unsupported(
+                "the stream is none of MPEG-TS, MPEG-PS, MP4, WebM, Ogg, MPEG video, MP3, AAC, AC-3, WAV or FLAC".into(),
+            ));
         };
         // The bytes looked at are handed out again from the start.
         input.prefix = head;
@@ -249,6 +260,7 @@ impl<R: Read> Demuxer<R> {
             Format::Wav(wav) => wav.duration,
             Format::Flac(flac) => flac.duration,
             Format::Ogg(ogg) => ogg.duration,
+            Format::Ps(ps) => ps.duration,
         }
     }
 
@@ -291,6 +303,7 @@ impl<R: Read> Demuxer<R> {
             Format::Mkv(mkv) => mkv.seen_tracks && self.tracks.iter().all(complete),
             Format::Audio(_) | Format::Wav(_) | Format::Flac(_) => !self.tracks.is_empty(),
             Format::Ogg(ogg) => ogg.ready,
+            Format::Ps(ps) => ps.settled() && self.tracks.iter().all(complete),
         }
     }
 
@@ -308,6 +321,7 @@ impl<R: Read> Demuxer<R> {
                 (flac.step(&mut self.input, &mut self.tracks, &mut self.queue)?, std::mem::take(&mut flac.changed))
             }
             Format::Ogg(ogg) => (ogg.step(&mut self.input, &mut self.tracks, &mut self.queue)?, std::mem::take(&mut ogg.changed)),
+            Format::Ps(ps) => (ps.step(&mut self.input, &mut self.tracks, &mut self.queue)?, std::mem::take(&mut ps.changed)),
         };
         if changed {
             self.version += 1;
@@ -343,7 +357,7 @@ impl<R: Read + Seek> Demuxer<R> {
         let mut demuxer = Self::new(reader)?;
         demuxer.input.seek = Some(seek);
         demuxer.input.length = Some(length);
-        if matches!(demuxer.format, Format::Ts(_)) {
+        if matches!(&demuxer.format, Format::Ts(_)) || matches!(&demuxer.format, Format::Ps(ps) if !ps.bare) {
             demuxer.measure()?;
         }
         if let Format::Ogg(ogg) = &mut demuxer.format {
@@ -368,8 +382,11 @@ impl<R: Read + Seek> Demuxer<R> {
             self.step()?;
         }
         (self.tracks, self.version) = (tracks, version);
-        if let Format::Ts(ts) = &mut self.format {
-            ts.duration = last.map(|l| l - first).filter(|&d| d > 0);
+        let duration = last.map(|l| l - first).filter(|&d| d > 0);
+        match &mut self.format {
+            Format::Ts(ts) => ts.duration = duration,
+            Format::Ps(ps) => ps.duration = duration,
+            _ => {}
         }
         Ok(())
     }
@@ -391,6 +408,10 @@ impl<R: Read + Seek> Demuxer<R> {
                     self.ended = true;
                 }
             }
+            Format::Ps(ps) => {
+                ps.reset();
+                self.input.go_to(at)?;
+            }
             _ => self.input.go_to(at).map(|_| ())?,
         }
         Ok(())
@@ -401,6 +422,7 @@ impl<R: Read + Seek> Demuxer<R> {
         let keys = match &mut self.format {
             Format::Ts(ts) => &mut ts.keys,
             Format::Mkv(mkv) => &mut mkv.keys,
+            Format::Ps(ps) => &mut ps.keys,
             _ => return None,
         };
         keys.track = track;
@@ -473,13 +495,13 @@ impl<R: Read + Seek> Demuxer<R> {
     /// Goes to the last keyframe of the first video track at or before
     /// `time` (100 ns units), or the first keyframe, and returns its time.
     /// Other tracks start there too, audio one frame early so its decoder
-    /// gets the first frame right. For MP4, MOV, MPEG-TS, Matroska, WAV,
-    /// FLAC and Ogg opened with [`open`](Self::open): MP4 and MOV by their
+    /// gets the first frame right. For MP4, MOV, MPEG-TS, MPEG-PS, Matroska,
+    /// WAV, FLAC and Ogg opened with [`open`](Self::open): MP4 and MOV by their
     /// index, WAV exactly, the others by reading parts of the file. Reset the
     /// decoders after it.
     pub fn seek(&mut self, time: i64) -> Result<i64> {
         let unsupported =
-            || Error::Unsupported("seeking takes MP4, MOV, MPEG-TS, Matroska, WAV, FLAC or Ogg opened with Demuxer::open".into());
+            || Error::Unsupported("seeking takes MP4, MOV, MPEG-TS, MPEG-PS, Matroska, WAV, FLAC or Ogg opened with Demuxer::open".into());
         let lossless = match &mut self.format {
             Format::Wav(wav) => Some(wav.seek(&mut self.input, time)?),
             Format::Flac(flac) => Some(flac.seek(&mut self.input, time)?),
@@ -491,7 +513,7 @@ impl<R: Read + Seek> Demuxer<R> {
             self.ended = false;
             return at.ok_or_else(unsupported);
         }
-        if matches!(self.format, Format::Ts(_) | Format::Mkv(_)) {
+        if matches!(&self.format, Format::Ts(_) | Format::Mkv(_)) || matches!(&self.format, Format::Ps(ps) if !ps.bare) {
             return self.seek_by_reading(time)?.ok_or_else(unsupported);
         }
         let Format::Mp4(mp4) = &mut self.format else { return Err(unsupported()) };
@@ -691,6 +713,8 @@ const WRAP: i64 = 1 << 33;
 enum Content {
     H264,
     Hevc,
+    /// MPEG-1 or MPEG-2 video, cut into frames again whatever the PES hold.
+    Mpeg2Video,
     /// AAC in ADTS frames.
     Adts,
     /// MPEG-1/2 audio, layer 3 or below.
@@ -751,6 +775,8 @@ struct Stream {
     next: Option<NextPes>,
     /// Where the PES being collected starts in the file.
     pes_at: u64,
+    /// MPEG-1 and MPEG-2 video: frames cut from the PES.
+    pictures: Option<Box<crate::mpeg2::Packetizer>>,
 }
 
 impl Stream {
@@ -770,6 +796,7 @@ impl Stream {
             discontinuity: false,
             next: None,
             pes_at: 0,
+            pictures: (content == Content::Mpeg2Video).then(|| Box::new(crate::mpeg2::Packetizer::new())),
         }
     }
 
@@ -997,6 +1024,31 @@ impl Ts {
             self.settle(pid, true, tracks, queue);
             let stream = self.streams.get_mut(&pid).unwrap();
             Self::finish(pid, stream, (&mut self.clock, &mut self.changed, &mut self.keys), tracks, queue);
+            Self::last_pictures(pid, stream, queue);
+        }
+    }
+
+    /// The frames of MPEG video still held, at the end of the stream.
+    fn last_pictures(pid: u16, stream: &mut Stream, queue: &mut VecDeque<Packet>) {
+        if let Some(pictures) = &mut stream.pictures {
+            pictures.finish();
+            Self::pictures_out(pid, pictures, false, queue);
+        }
+    }
+
+    /// Queues the MPEG video frames cut so far.
+    fn pictures_out(pid: u16, pictures: &mut crate::mpeg2::Packetizer, discontinuity: bool, queue: &mut VecDeque<Packet>) {
+        let mut first = discontinuity;
+        while let Some(f) = pictures.next() {
+            queue.push_back(Packet {
+                track: pid as u32,
+                data: f.data,
+                pts: f.pts,
+                dts: f.dts,
+                duration: f.duration,
+                keyframe: f.key,
+                discontinuity: std::mem::take(&mut first),
+            });
         }
     }
 
@@ -1065,6 +1117,27 @@ impl Ts {
                     keys.note(pid as u32, hns(pts), stream.pes_at);
                 }
                 queue.push_back(Packet { track: pid as u32, data, pts: hns(pts), dts: hns(dts), duration: 0, keyframe: key, discontinuity });
+            }
+            Content::Mpeg2Video => {
+                let Some(pictures) = &mut stream.pictures else { return };
+                if discontinuity {
+                    // The frames before the jump keep the times before it.
+                    pictures.finish();
+                    Self::pictures_out(pid, pictures, false, queue);
+                }
+                if let Some(pts) = pts
+                    && crate::mpeg2::starts_intra(&data)
+                {
+                    keys.note(pid as u32, hns(pts), stream.pes_at);
+                }
+                pictures.push(&data, pts.map(hns), dts.map(hns));
+                if let (Some(s), TrackKind::Video { width, height, .. }) = (pictures.sequence(), &mut track.kind)
+                    && (s.width, s.height) != (*width, *height)
+                {
+                    (*width, *height) = (s.width, s.height);
+                    *changed = true;
+                }
+                Self::pictures_out(pid, pictures, discontinuity, queue);
             }
             Content::Mpeg => {
                 if let (Some(h), TrackKind::Audio { sample_rate, channels, .. }) = (data.get(..4), &mut track.kind)
@@ -1303,6 +1376,8 @@ impl Ts {
                 d += 2 + len;
             }
             let content = match stream_type {
+                // 0x80 is MPEG-2 video in DigiCipher II (US cable) streams.
+                0x01 | 0x02 | 0x80 => Content::Mpeg2Video,
                 0x1b => Content::H264,
                 0x24 => Content::Hevc,
                 0x06 if &registration == b"HEVC" => Content::Hevc,
@@ -1326,6 +1401,7 @@ impl Ts {
             let kind = match content {
                 Content::H264 => TrackKind::Video { codec: VideoCodec::H264, width: 0, height: 0 },
                 Content::Hevc => TrackKind::Video { codec: VideoCodec::Hevc, width: 0, height: 0 },
+                Content::Mpeg2Video => TrackKind::Video { codec: VideoCodec::Mpeg2, width: 0, height: 0 },
                 Content::Adts => TrackKind::Audio { codec: AudioCodec::Aac, sample_rate: 0, channels: 0 },
                 Content::Mpeg => TrackKind::Audio { codec: AudioCodec::Mp3, sample_rate: 0, channels: 0 },
                 Content::Ac3 => TrackKind::Audio { codec: ac3, sample_rate: 0, channels: 0 },
@@ -1585,6 +1661,7 @@ impl Mp4 {
                         b"hvc1" | b"hev1" => VideoCodec::Hevc,
                         b"av01" => VideoCodec::Av1,
                         b"vp09" => VideoCodec::Vp9,
+                        b"mp2v" => VideoCodec::Mpeg2,
                         _ => continue,
                     };
                     let (mut width, mut height) = (width as u32, height as u32);
@@ -1898,7 +1975,7 @@ pub(crate) fn config_units(codec: VideoCodec, record: &[u8]) -> Vec<Vec<u8>> {
                 }
             }
         }
-        VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8 => {}
+        VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 => {}
     }
     out
 }
@@ -2074,6 +2151,57 @@ mod tests {
         let first = sizes.iter().zip(&expected).position(|(a, b)| a != b);
         eprintln!("{} packets, ffprobe {}; first difference {first:?}", sizes.len(), expected.len());
         assert_eq!(sizes, expected);
+    }
+
+    /// An MPEG-2 program stream, an MPEG-1 system stream, both with a time
+    /// on the first piece alone, and the bare video give the same frames.
+    #[test]
+    fn reads_mpeg_program_streams() {
+        let clip = crate::mpeg2dec::tests::CLIP;
+        let pts = |v: u64| {
+            let mut b = [0x21 | (v >> 29 & 0xe) as u8, (v >> 22) as u8, (v >> 14 | 1) as u8, (v >> 7) as u8, 0];
+            b[4] = (v << 1 | 1) as u8;
+            b
+        };
+        let mut program = [Vec::new(), Vec::new()];
+        for (mpeg1, out) in [false, true].into_iter().zip(&mut program) {
+            for (i, piece) in clip.chunks(700).enumerate() {
+                if mpeg1 {
+                    out.extend_from_slice(&[0, 0, 1, 0xba, 0x21, 0, 1, 0, 1, 0x80, 0, 1]);
+                } else {
+                    out.extend_from_slice(&[0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xc3, 0xf8]);
+                }
+                let header: Vec<u8> = match (mpeg1, i) {
+                    (true, 0) => pts(9000).to_vec(),
+                    (true, _) => vec![0x0f],
+                    (false, 0) => [&[0x80, 0x80, 5][..], &pts(9000)].concat(),
+                    (false, _) => vec![0x80, 0, 0],
+                };
+                out.extend_from_slice(&[0, 0, 1, 0xe0]);
+                out.extend_from_slice(&((header.len() + piece.len()) as u16).to_be_bytes());
+                out.extend_from_slice(&header);
+                out.extend_from_slice(piece);
+            }
+            out.extend_from_slice(&[0, 0, 1, 0xb9]);
+        }
+        let [mpeg2, mpeg1] = program;
+        for data in [mpeg2, mpeg1, clip.to_vec()] {
+            let mut demuxer = Demuxer::new(std::io::Cursor::new(data)).unwrap();
+            let [track] = demuxer.tracks() else { panic!("{:?}", demuxer.tracks()) };
+            assert!(matches!(track.kind, TrackKind::Video { codec: VideoCodec::Mpeg2, width: 64, height: 48, .. }));
+            let mut packets = Vec::new();
+            while let Some(p) = demuxer.read().unwrap() {
+                packets.push(p);
+            }
+            assert_eq!(packets.len(), 16);
+            assert!(packets.iter().flat_map(|p| &p.data).eq(clip));
+            assert!(packets[0].keyframe && packets[8].keyframe);
+            // Every frame 40 ms after the one before it in display order.
+            let mut times: Vec<_> = packets.iter().map(|p| p.pts).collect();
+            times.sort();
+            assert!(times.windows(2).all(|w| w[1] - w[0] == 400_000), "{times:?}");
+            assert!(packets.iter().all(|p| p.dts <= p.pts && p.duration == 400_000));
+        }
     }
 
     /// Reads every file in TC_BARE_AUDIO_DIR, bare MP3, MP2 and ADTS of

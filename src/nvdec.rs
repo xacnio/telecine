@@ -8,7 +8,8 @@ use std::path::Path;
 
 use windows::core::{Interface, GUID};
 use windows::Win32::Media::MediaFoundation::{
-    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_VP80, MFVideoFormat_VP90,
+    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_MPEG2, MFVideoFormat_MPG1,
+    MFVideoFormat_VP80, MFVideoFormat_VP90,
 };
 
 use crate::d3d11va::D3d11va;
@@ -110,6 +111,7 @@ impl Nvdec {
             VideoCodec::Av1 => 2,
             VideoCodec::Vp9 => return Err(Error::Unsupported("NVDEC isn't used for VP9 here".into())),
             VideoCodec::Vp8 => return Err(Error::Unsupported("NVDEC isn't used for VP8 here".into())),
+            VideoCodec::Mpeg2 => return Err(Error::Unsupported("NVDEC isn't used for MPEG-2 here".into())),
         };
         let device = device.map_or(std::ptr::null_mut(), |d| d.as_raw());
         let (mut session, mut err) = (std::ptr::null_mut(), [0 as c_char; 256]);
@@ -176,15 +178,29 @@ pub(crate) struct Cpu {
     /// A frame taken to see whether one is ready.
     held: Option<crate::video_decode::DecodedFrame>,
     shown: Vec<u8>,
+    /// For MPEG-2, whose samples may split pictures: gathers whole ones.
+    pictures: Option<Box<crate::mpeg2::Packetizer>>,
 }
 
 impl Cpu {
     fn new(codec: VideoCodec, size: (u32, u32)) -> Result<Self> {
-        Ok(Self { decoder: crate::video_decode::cpu(codec)?, size, held: None, shown: Vec::new() })
+        let pictures = (codec == VideoCodec::Mpeg2).then(|| Box::new(crate::mpeg2::Packetizer::new()));
+        Ok(Self { decoder: crate::video_decode::cpu(codec)?, size, held: None, shown: Vec::new(), pictures })
     }
 
     fn send(&mut self, data: &[u8], time: i64, end: bool) -> Result<()> {
-        if end { self.decoder.flush() } else { self.decoder.decode(data, time) }
+        let Some(pictures) = &mut self.pictures else {
+            return if end { self.decoder.flush() } else { self.decoder.decode(data, time) };
+        };
+        if end {
+            pictures.finish();
+        } else {
+            pictures.push(data, Some(time), None);
+        }
+        while let Some(p) = pictures.next() {
+            self.decoder.decode(&p.data, p.pts)?;
+        }
+        if end { self.decoder.flush() } else { Ok(()) }
     }
 
     fn ready(&mut self) -> bool {
@@ -197,6 +213,9 @@ impl Cpu {
     fn reset(&mut self) {
         self.decoder.reset();
         self.held = None;
+        if let Some(pictures) = &mut self.pictures {
+            pictures.reset();
+        }
     }
 
     fn receive(&mut self) -> Option<Nv12<'_>> {
@@ -456,6 +475,7 @@ fn codec_of(subtype: &GUID) -> Option<VideoCodec> {
         s if s == MFVideoFormat_AV1 => Some(VideoCodec::Av1),
         s if s == MFVideoFormat_VP80 => Some(VideoCodec::Vp8),
         s if s == MFVideoFormat_VP90 => Some(VideoCodec::Vp9),
+        s if s == MFVideoFormat_MPEG2 || s == MFVideoFormat_MPG1 => Some(VideoCodec::Mpeg2),
         _ => None,
     }
 }

@@ -72,7 +72,7 @@ pub(crate) fn record_units(codec: VideoCodec, record: &[u8]) -> Result<(usize, V
             }
             length_size
         }
-        VideoCodec::Vp9 | VideoCodec::Av1 | VideoCodec::Vp8 => return Err(bad()),
+        VideoCodec::Vp9 | VideoCodec::Av1 | VideoCodec::Vp8 | VideoCodec::Mpeg2 => return Err(bad()),
     };
     if length_size == 3 {
         return Err(bad());

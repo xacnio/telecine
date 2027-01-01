@@ -115,6 +115,12 @@ pub(crate) fn mpeg_length(h: &[u8]) -> Option<usize> {
     mpeg(h).map(|frame| frame.length)
 }
 
+/// The length of the MPEG audio frame `h` starts, and how long it plays
+/// in 90 kHz ticks.
+pub(super) fn mpeg_span(h: &[u8]) -> Option<(usize, i64)> {
+    mpeg(h).map(|frame| (frame.length, frame.samples * 90_000 / frame.rate.max(1) as i64))
+}
+
 /// What a Xing, Info or VBRI frame gives, if this is one: such a frame holds
 /// no sound.
 struct VbrInfo {

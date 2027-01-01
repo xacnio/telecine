@@ -1,6 +1,6 @@
 //! Video decoding on Linux and macOS with the shape Windows has: the
-//! system's GPU decoder first, then the CPU: this crate's own H.264 and
-//! VP8 decoders and decoders from system libraries loaded at run time.
+//! system's GPU decoder first, then the CPU: this crate's own H.264, VP8
+//! and MPEG-2 decoders and decoders from system libraries loaded at run time.
 //! Pictures come back in memory, NV12 or P010. Windows uses the CPU side
 //! only, behind its own `VideoDecoder`.
 
@@ -38,7 +38,7 @@ pub enum Decoder {
     /// VA-API on the GPU only.
     #[cfg(target_os = "linux")]
     VaApi,
-    /// The CPU only: this crate's own decoders for H.264 and VP8, and the
+    /// The CPU only: this crate's own decoders for H.264, VP8 and MPEG-2, and the
     /// system's libraries, libde265 for HEVC, libvpx for VP9 and libdav1d
     /// for AV1, loaded when first needed. On macOS they are looked for by
     /// name and in the package managers' folders (`/opt/homebrew/lib`,
@@ -95,6 +95,9 @@ pub(crate) trait Backend: Send {
     fn flush(&mut self) -> Result<()>;
     fn reset(&mut self);
     fn receive(&mut self) -> Option<DecodedFrame>;
+    /// Whether interlaced pictures come out deinterlaced; only the CPU's
+    /// MPEG-2 decoder does it.
+    fn set_deinterlace(&mut self, _on: bool) {}
 }
 
 #[cfg(target_os = "linux")]
@@ -182,6 +185,7 @@ pub(crate) fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
         VideoCodec::Vp9 => library(codec, || Ok(Box::new(vpx::Vpx::new()?)))?,
         VideoCodec::Av1 => library(codec, || Ok(Box::new(dav1d::Dav1d::new()?)))?,
         VideoCodec::Vp8 => Box::new(crate::vp8dec::Vp8Decoder::new()?),
+        VideoCodec::Mpeg2 => Box::new(crate::mpeg2dec::Mpeg2Decoder::new()?),
     })
 }
 
@@ -233,6 +237,27 @@ impl Backend for crate::vp8dec::Vp8Decoder {
     }
 }
 
+impl Backend for crate::mpeg2dec::Mpeg2Decoder {
+    fn configure(&mut self, record: &[u8]) -> Result<()> {
+        crate::mpeg2dec::Mpeg2Decoder::configure(self, record)
+    }
+    fn decode(&mut self, data: &[u8], time: i64) -> Result<()> {
+        crate::mpeg2dec::Mpeg2Decoder::decode(self, data, time)
+    }
+    fn flush(&mut self) -> Result<()> {
+        crate::mpeg2dec::Mpeg2Decoder::flush(self)
+    }
+    fn reset(&mut self) {
+        crate::mpeg2dec::Mpeg2Decoder::reset(self)
+    }
+    fn receive(&mut self) -> Option<DecodedFrame> {
+        crate::mpeg2dec::Mpeg2Decoder::receive(self).map(packed)
+    }
+    fn set_deinterlace(&mut self, on: bool) {
+        crate::mpeg2dec::Mpeg2Decoder::set_deinterlace(self, on)
+    }
+}
+
 /// A picture of the CPU decoders, whose planes hold the visible picture only, packed.
 fn packed(f: crate::h264dec::Frame) -> DecodedFrame {
     let mut frame = DecodedFrame::from_planes(f.data, f.stride, f.rows, f.width, f.height, 8, f.time);
@@ -241,6 +266,8 @@ fn packed(f: crate::h264dec::Frame) -> DecodedFrame {
     frame.matrix = f.signal.matrix;
     frame.primaries = f.signal.primaries;
     frame.transfer = f.signal.transfer;
+    frame.interlaced = f.interlaced;
+    frame.top_field_first = f.top_field_first;
     frame
 }
 
@@ -266,7 +293,9 @@ struct Trial {
 
 /// Video decoding with the system's GPU decoder, NVDEC or VA-API on Linux
 /// and VideoToolbox on macOS, or on the CPU: H.264, HEVC (Main and Main 10),
-/// VP9 and AV1, 4:2:0, and VP8 on the CPU.
+/// VP9 and AV1, 4:2:0, and VP8 and MPEG-1/MPEG-2 on the CPU. Interlaced
+/// MPEG-2 comes out deinterlaced unless
+/// [`set_deinterlace`](Self::set_deinterlace) says otherwise.
 ///
 /// Feed it access units, or VP8, VP9 and AV1 frames as their containers hold
 /// them, with [`decode`](Self::decode), then take the pictures that are
@@ -297,6 +326,7 @@ pub struct VideoDecoder {
     trial: Option<Trial>,
     /// What takes over, in turn, if it fails then.
     next: &'static [Decoder],
+    deinterlace: bool,
 }
 
 /// A decoded picture in memory: NV12, or P010 when `bit_depth` is above 8.
@@ -325,6 +355,11 @@ pub struct DecodedFrame {
     pub transfer: u8,
     /// Bits per sample: 8, or 10.
     pub bit_depth: u8,
+    /// The picture is two fields from different times woven together, as
+    /// coded: deinterlacing was turned off.
+    pub interlaced: bool,
+    /// Of an interlaced picture: the top field is the earlier one.
+    pub top_field_first: bool,
     data: Vec<u8>,
     stride: usize,
     /// Rows of the luma plane.
@@ -348,6 +383,8 @@ impl DecodedFrame {
             primaries: signal.primaries,
             transfer: signal.transfer,
             bit_depth,
+            interlaced: false,
+            top_field_first: false,
             data,
             stride,
             rows,
@@ -388,7 +425,7 @@ impl VideoDecoder {
     pub fn with_decoder(codec: VideoCodec, decoder: Decoder) -> Result<Self> {
         let new = |backend, active, next: &'static [Decoder]| {
             let trial = (!next.is_empty()).then(Trial::default);
-            Self { codec, backend, active, record: Vec::new(), trial, next }
+            Self { codec, backend, active, record: Vec::new(), trial, next, deinterlace: true }
         };
         if decoder != Decoder::Auto {
             return Ok(new(decoder.open(codec)?, decoder, &[]));
@@ -410,10 +447,19 @@ impl VideoDecoder {
         self.active
     }
 
+    /// Whether interlaced MPEG-2 pictures come out deinterlaced, one
+    /// picture a frame (the default), or as their two fields woven
+    /// together, marked [`interlaced`](DecodedFrame::interlaced).
+    pub fn set_deinterlace(&mut self, on: bool) {
+        self.deinterlace = on;
+        self.backend.set_deinterlace(on);
+    }
+
     /// Takes the decoder configuration record from the container (`avcC`,
     /// `hvcC` or `av1C`): its parameter sets, and for H.264 and HEVC from
     /// then on access units come with length prefixes instead of start
-    /// codes. VP8 and VP9 need none; their records are ignored.
+    /// codes. For MPEG-2 the record is the sequence header the container
+    /// keeps apart. VP8 and VP9 need none; their records are ignored.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
         self.record = record.to_vec();
         match self.backend.configure(record) {
@@ -482,6 +528,7 @@ impl VideoDecoder {
                     continue;
                 }
             };
+            backend.set_deinterlace(self.deinterlace);
             let replayed = (|| {
                 if !self.record.is_empty() {
                     backend.configure(&self.record)?;

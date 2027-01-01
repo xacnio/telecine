@@ -78,6 +78,7 @@ impl Layout {
             VideoCodec::Vp9 => return Err(Error::Unsupported("D3D11 decoding takes only VP9 profile 0 (8-bit 4:2:0)".into())),
             VideoCodec::Av1 => (D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, 1, 128),
             VideoCodec::Vp8 => return Err(Error::Unsupported("D3D11 decoding isn't used for VP8 here".into())),
+            VideoCodec::Mpeg2 => return Err(Error::Unsupported("D3D11 decoding isn't used for MPEG-2 here".into())),
         };
         let format = if ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
         Ok(Self { profile, raw, width: layout.width, height: layout.height, align, count: layout.count, format })
@@ -512,6 +513,11 @@ pub struct DecodedFrame {
     pub transfer: u8,
     /// Bits per sample: 8, or 10.
     pub bit_depth: u8,
+    /// The picture is two fields from different times woven together, as
+    /// coded: deinterlacing was turned off.
+    pub interlaced: bool,
+    /// Of an interlaced picture: the top field is the earlier one.
+    pub top_field_first: bool,
 }
 
 impl DecodedFrame {
@@ -524,10 +530,12 @@ impl DecodedFrame {
 impl VideoDecoder {
     /// A decoder for `codec` on `device`, which needs
     /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`: the GPU's, or the CPU's where the
-    /// GPU has none, and for VP8 the CPU's. Share the device between threads
-    /// only with its multithread protection on.
+    /// GPU has none, and for VP8 and MPEG-2 the CPU's. Share the device
+    /// between threads only with its multithread protection on. Interlaced
+    /// MPEG-2 comes out deinterlaced unless
+    /// [`set_deinterlace`](Self::set_deinterlace) says otherwise.
     pub fn new(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
-        if codec == VideoCodec::Vp8 {
+        if matches!(codec, VideoCodec::Vp8 | VideoCodec::Mpeg2) {
             return Self::cpu(device, codec);
         }
         match Self::gpu(device, codec) {
@@ -548,18 +556,20 @@ impl VideoDecoder {
             VideoCodec::Vp9 => Engine::new(device, &D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, "VP9")?,
             VideoCodec::Av1 => Engine::new(device, &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, "AV1")?,
             VideoCodec::Vp8 => return Err(Error::Unsupported("D3D11 decoding isn't used for VP8 here".into())),
+            VideoCodec::Mpeg2 => return Err(Error::Unsupported("D3D11 decoding isn't used for MPEG-2 here".into())),
         };
         let inner = Inner::Gpu { accel: Dxva { engine, output: Output::default() }, codec: hwdec::Decoder::new(codec)? };
         Ok(Self { inner, codec, device: device.clone(), record: Vec::new(), trial: None })
     }
 
     /// A decoder for `codec` on the CPU: this crate's own for H.264 (up to
-    /// High, 8-bit 4:2:0, progressive) and VP8; for HEVC (Main and Main 10),
-    /// VP9 (profiles 0 and 2) and AV1 (Main), libde265, libvpx or libdav1d
-    /// where the program's folder or `PATH` has them (`libde265.dll`,
-    /// `vpx.dll`, `dav1d.dll`, or their MinGW names), else the decoders of
-    /// Windows and the Store's video extensions, in software. Its pictures
-    /// are copied to NV12 or P010 textures on `device`.
+    /// High, 8-bit 4:2:0, progressive), VP8 and MPEG-1/MPEG-2 (4:2:0 and
+    /// 4:2:2, shown as 4:2:0); for HEVC (Main and Main 10), VP9 (profiles 0
+    /// and 2) and AV1 (Main), libde265, libvpx or libdav1d where the
+    /// program's folder or `PATH` has them (`libde265.dll`, `vpx.dll`,
+    /// `dav1d.dll`, or their MinGW names), else the decoders of Windows and
+    /// the Store's video extensions, in software. Its pictures are copied to
+    /// NV12 or P010 textures on `device`.
     pub fn cpu(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
         let cpu = Box::new(Cpu::new(codec)?);
         Ok(Self { inner: Inner::Cpu(cpu), codec, device: device.clone(), record: Vec::new(), trial: None })
@@ -570,11 +580,21 @@ impl VideoDecoder {
         matches!(self.inner, Inner::Cpu(_))
     }
 
+    /// Whether interlaced MPEG-2 pictures come out deinterlaced, one
+    /// picture a frame (the default), or as their two fields woven
+    /// together, marked [`interlaced`](DecodedFrame::interlaced).
+    pub fn set_deinterlace(&mut self, on: bool) {
+        if let Inner::Cpu(cpu) = &mut self.inner {
+            cpu.decoder.set_deinterlace(on);
+        }
+    }
+
     /// Takes the decoder configuration record from the container (`avcC`
     /// or `hvcC`): its parameter sets, and from then on access units come
     /// with length prefixes instead of start codes. From an `av1C` the
-    /// sequence header is taken. VP8 and VP9 need none; their records are
-    /// ignored.
+    /// sequence header is taken, and for MPEG-2 the record is the sequence
+    /// header the container keeps apart. VP8 and VP9 need none; their
+    /// records are ignored.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
         self.record = record.to_vec();
         let result = match &mut self.inner {
@@ -655,6 +675,8 @@ impl VideoDecoder {
                     primaries: ready.shown.signal.primaries,
                     transfer: ready.shown.signal.transfer,
                     bit_depth: ready.shown.bit_depth,
+                    interlaced: false,
+                    top_field_first: false,
                 }
             }
             Inner::Cpu(cpu) => {
@@ -679,6 +701,8 @@ impl VideoDecoder {
                     primaries: f.primaries,
                     transfer: f.transfer,
                     bit_depth: f.bit_depth,
+                    interlaced: f.interlaced,
+                    top_field_first: f.top_field_first,
                 }
             }
         };
@@ -1497,6 +1521,22 @@ pub(crate) mod tests {
             direct.extend(std::iter::from_fn(|| cpu.receive()));
         }
         assert_eq!(got.len(), packets.len() - 1);
+        assert!(got.iter().zip(&direct).all(|(got, f)| *got == f.data));
+    }
+
+    #[test]
+    fn decodes_mpeg2_on_the_cpu() {
+        let packets = vec![crate::mpeg2dec::tests::CLIP.to_vec()];
+        let device = warp_device();
+        let mut decoder = VideoDecoder::new(&device, VideoCodec::Mpeg2).unwrap();
+        assert!(decoder.is_cpu());
+        assert!(VideoDecoder::gpu(&device, VideoCodec::Mpeg2).is_err());
+        let got = pictures(&mut decoder, &packets);
+        let mut cpu = crate::mpeg2dec::Mpeg2Decoder::new().unwrap();
+        cpu.decode(&packets[0], 0).unwrap();
+        cpu.flush().unwrap();
+        let direct: Vec<_> = std::iter::from_fn(|| cpu.receive()).collect();
+        assert_eq!(got.len(), 16);
         assert!(got.iter().zip(&direct).all(|(got, f)| *got == f.data));
     }
 

@@ -19,7 +19,7 @@ lists every gap.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
 - **Editing and export**: cut, crop, scale, watermark, join, repair, thumbnails, GIFs.
 - **Video decoding**: H.264, HEVC, VP9 and AV1 on the GPU (D3D11, NVDEC, VA-API, VideoToolbox),
-  and on the CPU: H.264 and VP8 with decoders of its own, HEVC, VP9 and AV1 with the system's.
+  and on the CPU: H.264, VP8, MPEG-1 and MPEG-2 with decoders of its own, HEVC, VP9 and AV1 with the system's.
 - **Pictures**: open and save JPEG, PNG, WebP, JPEG XL, HEIC, AVIF, TIFF and more, with codecs of its own
   for most; animated GIF, WebP, APNG and JPEG XL, and converting between them.
 - **Playback**: read, decode and play files and live streams (HLS, DASH).
@@ -101,9 +101,12 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 - The crate's own H.264 decoder takes progressive 8-bit 4:2:0 only: no
   interlaced video, High 10, 4:2:2 or 4:4:4. GPU decoders may take them.
-- Video codecs other than H.264, HEVC, VP8, VP9 and AV1 (MPEG-2, VC-1, ProRes
-  and others) are not decoded; VP8 is not encoded, and is decoded on the CPU
-  only.
+- Video codecs other than H.264, HEVC, VP8, VP9, AV1, MPEG-1 and MPEG-2
+  (MPEG-4 Part 2, VC-1, ProRes and others) are not decoded; VP8 is not
+  encoded, and is decoded on the CPU only. MPEG-1 and MPEG-2 are decoded on
+  the CPU only, 8-bit 4:2:0 and 4:2:2 (no scalable streams, no 4:4:4), and
+  are not encoded, nor copied into files by `PacketRecorder`: they are
+  re-encoded.
 - The VP9 encoder writes profile 0 only (8-bit 4:2:0): no 10-bit, 4:4:4 or
   true lossless (`Lossless` is its finest quantizer). It predicts from the
   previous frame alone (no golden or alternate reference frames, no
@@ -112,7 +115,8 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   to libvpx's realtime mode, well behind libvpx's slower modes on busy
   content. FLV and RTMP don't carry VP9; MPEG-TS doesn't either.
 - Audio codecs other than AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3,
-  E-AC-3 and PCM (DTS, TrueHD and others) are not decoded. E-AC-3 frames with
+  E-AC-3 and PCM (DTS, TrueHD and others) are not decoded, and DVD LPCM and
+  DTS in MPEG program streams are not read. E-AC-3 frames with
   enhanced coupling come out silent.
 
 ## Features in detail
@@ -213,7 +217,7 @@ display order with their colour information (BT.601, BT.709, BT.2020, PQ, HLG):
 
 | System | Tried in turn | Pictures come as |
 |---|---|---|
-| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP9; then the CPU (H.264, HEVC, VP8, VP9, AV1) | NV12 or P010 textures, nothing copied from the GPU |
+| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP9; then the CPU (H.264, HEVC, VP8, VP9, AV1, MPEG-1, MPEG-2) | NV12 or P010 textures, nothing copied from the GPU |
 | Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP9), the CPU | NV12 or P010 in memory |
 | macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it), the CPU | NV12 or P010 in memory |
 
@@ -221,7 +225,12 @@ On the CPU, H.264 is decoded by a decoder of this crate (progressive 8-bit
 4:2:0, Baseline to High, bit-exact on the conformance streams it takes, about
 twice real time for 1080p60 on one core and faster with more), and so is VP8
 (bit-exact on the test vectors of RFC 6386, about 200 frames a second for
-1080p on one core). HEVC, VP9 and AV1 use the system's libde265, libvpx and
+1080p on one core), and so are MPEG-1 and MPEG-2 video (Main and 4:2:2
+profiles, frame and field pictures, every motion type; over 60 dB PSNR
+against a reference decoder, 200 to 400 frames a second for 1080i on one
+core). Interlaced MPEG-2 frames come deinterlaced unless
+`set_deinterlace(false)` asks for the woven fields, which `DecodedFrame` then
+marks. HEVC, VP9 and AV1 use the system's libde265, libvpx and
 libdav1d, loaded when first needed; macOS also looks in `/opt/homebrew/lib`,
 `/usr/local/lib` and `/opt/local/lib`, Windows in the program's folder and on
 `PATH` (`libde265.dll`, `vpx.dll`, `dav1d.dll` or their MinGW names, such as
@@ -237,7 +246,7 @@ into scaled BGRA, HDR tone mapped to SDR.
 | Type | What it does |
 |---|---|
 | `Demuxer` | Reads packets as they arrive (HLS, DASH, live), from any `Read`, or from a file or ranged reader with seeking |
-| `VideoDecoder` | Decodes H.264, HEVC (10-bit and HDR10/HLG included), VP8, VP9 and AV1; see [Video decoding](#video-decoding) |
+| `VideoDecoder` | Decodes H.264, HEVC (10-bit and HDR10/HLG included), VP8, VP9, AV1, MPEG-1 and MPEG-2; see [Video decoding](#video-decoding) |
 | `FrameReader` | Turns decoded frames into scaled BGRA for previews, tone mapping HDR to SDR |
 | `AudioDecoder` | Turns AAC (LC, HE-AAC and HE-AAC v2 with parametric stereo), MP3 and MP2, Opus, Vorbis, FLAC, ALAC (Apple Lossless, from MP4, MOV and Matroska), AC-3 and E-AC-3 (up to 7.1, with spectral extension and the adaptive hybrid transform) and PCM into f32 PCM at the rate and channel count you ask for, with decoders of its own on every system. HE-AAC and parametric stereo match the ISO conformance references to the limit of their 24-bit samples |
 | `save_audio` | Saves a track as WAV, FLAC, AAC or MP3; a track already in the target codec is copied |
@@ -256,6 +265,8 @@ into scaled BGRA, HDR tone mapped to SDR.
 | Matroska (MKV) | Yes | Yes |
 | WebM | Yes | Yes: AV1 or VP9, Opus |
 | MPEG-TS | Yes | Yes: H.264 or HEVC; AAC, MP3 or Opus |
+| MPEG-PS (`.mpg`, `.vob`) | Yes: MPEG-1 or MPEG-2 video; MPEG audio, AC-3; VobSub | No |
+| MPEG video (`.m2v`, `.m1v`) | Yes | No |
 | MP3 | Yes | Audio tracks (`save_audio`) |
 | AAC | Yes | Audio tracks (`save_audio`) |
 | WAV | Yes | Audio tracks (`save_audio`) |
@@ -265,7 +276,7 @@ into scaled BGRA, HDR tone mapped to SDR.
 
 Text subtitle tracks are read from Matroska (SubRip, ASS, WebVTT) and from MP4
 (timed text, WebVTT). Picture subtitles are read from Matroska (PGS, VobSub,
-DVB) and MPEG-TS (PGS, DVB); the player shows both kinds.
+DVB), MPEG-TS (PGS, DVB) and MPEG-PS (VobSub); the player shows both kinds.
 
 ### Pictures
 
@@ -501,7 +512,7 @@ It builds in third-party code under these licenses:
 [NOTICE](NOTICE) holds their copyright notices and license texts. This
 software is based in part on the work of the Independent JPEG Group.
 
-The codecs written here (AAC and MP3 decoders and encoders, FLAC, Vorbis, AC-3 and E-AC-3, H.264, VP8 video and WebP, VP8L WebP, JPEG XL, JPEG,
+The codecs written here (AAC and MP3 decoders and encoders, FLAC, Vorbis, AC-3 and E-AC-3, H.264, VP8 video and WebP, MPEG-1 and MPEG-2 video, VP8L WebP, JPEG XL, JPEG,
 PNG and deflate, GIF, TIFF, BMP, HEIF, PGS, VobSub and DVB subtitles) name the specifications and code they
 follow in their source files.
 

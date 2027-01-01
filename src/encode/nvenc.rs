@@ -111,6 +111,7 @@ impl NvencEncoder {
             VideoCodec::Av1 => (2, "NVENC AV1"),
             VideoCodec::Vp9 => return Err(Error::Unsupported("nothing here encodes VP9".into())),
             VideoCodec::Vp8 => return Err(Error::Unsupported("nothing here encodes VP8".into())),
+            VideoCodec::Mpeg2 => return Err(Error::Unsupported("nothing here encodes MPEG-2".into())),
         };
         let (mode, kbps, max_kbps, quality) = match cfg.rate {
             RateControl::Cbr { kbps } => (0, kbps, kbps, 0),

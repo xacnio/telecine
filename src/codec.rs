@@ -15,6 +15,9 @@ pub enum VideoCodec {
     Vp9,
     /// For decoding WebM and Matroska only, on the CPU: nothing here encodes it.
     Vp8,
+    /// MPEG-1 and MPEG-2 video: for decoding only, on the CPU (DVDs, broadcast
+    /// transport streams, `.mpg` files). Nothing here encodes it.
+    Mpeg2,
 }
 
 /// Audio codecs: of recorded tracks, and of tracks read.

@@ -422,9 +422,26 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
     } else {
         let width = u16::from_be_bytes(entry.get(32..34)?.try_into().ok()?);
         let height = u16::from_be_bytes(entry.get(34..36)?.try_into().ok()?);
-        let config = children(entry.get(86..)?)
-            .find(|(kind, ..)| matches!(kind, b"avcC" | b"hvcC" | b"av1C" | b"vpcC"))
-            .map(|(_, _, b)| b[8..].to_vec())?;
+        let mut fourcc = fourcc;
+        let config = if matches!(&fourcc, b"mp4v" | b"m1v " | b"m2v1") {
+            // MPEG-1 and MPEG-2 video: the `esds` object types 0x60 to 0x65
+            // and 0x6a, its decoder information the sequence header. It
+            // shows as `mp2v` from here on.
+            let esds = children(entry.get(86..)?).find(|(kind, ..)| kind == b"esds");
+            let (object, config) = match esds {
+                Some((_, _, b)) => audio_config(b.get(12..)?)?,
+                None => (0x61, Vec::new()),
+            };
+            if !matches!(object, 0x60..=0x65 | 0x6a) {
+                return None;
+            }
+            fourcc = *b"mp2v";
+            config
+        } else {
+            children(entry.get(86..)?)
+                .find(|(kind, ..)| matches!(kind, b"avcC" | b"hvcC" | b"av1C" | b"vpcC"))
+                .map(|(_, _, b)| b[8..].to_vec())?
+        };
         (Media::Video { fourcc, width, height }, config)
     };
     let name = find(body, b"udta")

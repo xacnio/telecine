@@ -263,11 +263,12 @@ fn video_tag(codec: VideoCodec, key: bool, kind: PacketKind, data: &[u8]) -> Vec
                 }
             }
         }
-        VideoCodec::Hevc | VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8 => {
+        VideoCodec::Hevc | VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 => {
             let fourcc = match codec {
                 VideoCodec::Hevc => b"hvc1",
                 VideoCodec::Vp9 => b"vp09",
                 VideoCodec::Vp8 => b"vp08",
+                VideoCodec::Mpeg2 => b"mp2v",
                 _ => b"av01",
             };
             let packet: u8 = match kind {
@@ -303,6 +304,7 @@ fn metadata(info: &StreamInfo, audio: &[&AudioTrack]) -> Vec<u8> {
         VideoCodec::Av1 => u32::from_be_bytes(*b"av01") as f64,
         VideoCodec::Vp9 => u32::from_be_bytes(*b"vp09") as f64,
         VideoCodec::Vp8 => u32::from_be_bytes(*b"vp08") as f64,
+        VideoCodec::Mpeg2 => u32::from_be_bytes(*b"mp2v") as f64,
     };
     let mut props = vec![
         ("duration".to_string(), Amf::Number(0.)),

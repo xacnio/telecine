@@ -270,6 +270,7 @@ impl Writer<'_> {
             VideoCodec::Av1 => bitstream::av1c(sets),
             VideoCodec::Vp9 => Some(bitstream::vpcc(cfg.width, cfg.height, cfg.fps)),
             VideoCodec::Vp8 => return Err(Error::Unsupported("VP8 isn't written here".into())),
+            VideoCodec::Mpeg2 => return Err(Error::Unsupported("MPEG-2 isn't written here".into())),
         }
         .ok_or(Error::Unsupported("the encoder's first keyframe had no parameter sets".into()))?;
 
@@ -322,6 +323,7 @@ impl Writer<'_> {
             VideoCodec::Av1 => b"av01",
             VideoCodec::Vp9 => b"vp09",
             VideoCodec::Vp8 => b"vp08",
+            VideoCodec::Mpeg2 => b"mp4v",
         });
         b.zeros(6);
         b.u16(1);
@@ -340,6 +342,7 @@ impl Writer<'_> {
             VideoCodec::Hevc => b"hvcC",
             VideoCodec::Av1 => b"av1C",
             VideoCodec::Vp9 | VideoCodec::Vp8 => b"vpcC",
+            VideoCodec::Mpeg2 => b"esds",
         });
         b.raw(&config);
         b.close(decoder);

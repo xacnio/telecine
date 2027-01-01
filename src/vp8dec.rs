@@ -77,7 +77,8 @@ fn nv12(p: &Picture, width: usize, height: usize, time: i64) -> Frame {
     }
     // BT.601, limited range.
     let signal = Signal { matrix: 6, primaries: 6, transfer: 6, ..Signal::default() };
-    Frame { data, stride: w, rows: h, width: w as u32, height: h as u32, time, signal }
+    let (width, height) = (w as u32, h as u32);
+    Frame { data, stride: w, rows: h, width, height, time, signal, interlaced: false, top_field_first: false }
 }
 
 #[cfg(test)]

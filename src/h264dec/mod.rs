@@ -46,6 +46,9 @@ pub(crate) struct Frame {
     pub height: u32,
     pub time: i64,
     pub signal: Signal,
+    /// Two fields from different times woven together.
+    pub interlaced: bool,
+    pub top_field_first: bool,
 }
 
 /// An H.264 decoder: access units in, pictures out in display order.
@@ -126,7 +129,17 @@ fn nv12(pic: &Picture, time: i64, shown: Shown) -> Frame {
             }
         }
     }
-    Frame { data, stride: w, rows: h, width, height, time, signal: shown.signal }
+    Frame {
+        data,
+        stride: w,
+        rows: h,
+        width,
+        height,
+        time,
+        signal: shown.signal,
+        interlaced: false,
+        top_field_first: false,
+    }
 }
 
 /// Worker threads taking whole pictures in decoding order.

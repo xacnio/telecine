@@ -295,6 +295,9 @@ fn container_of(path: &Path) -> String {
     if head.first() == Some(&0x47) {
         return "mpegts".into();
     }
+    if head.starts_with(&[0, 0, 1, 0xba]) {
+        return "mpeg".into();
+    }
     path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 

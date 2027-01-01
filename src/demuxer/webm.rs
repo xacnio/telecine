@@ -281,6 +281,7 @@ impl Mkv {
                 "V_MPEG4/ISO/AVC" => Some(VideoCodec::H264),
                 "V_MPEGH/ISO/HEVC" => Some(VideoCodec::Hevc),
                 "V_AV1" => Some(VideoCodec::Av1),
+                "V_MPEG2" | "V_MPEG1" => Some(VideoCodec::Mpeg2),
                 _ => None,
             };
             let audio = match codec {

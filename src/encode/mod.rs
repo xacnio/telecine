@@ -62,6 +62,9 @@ impl ActiveEncoder {
         if cfg.codec == crate::VideoCodec::Vp8 {
             return Err(crate::Error::Unsupported("nothing here encodes VP8".into()));
         }
+        if cfg.codec == crate::VideoCodec::Mpeg2 {
+            return Err(crate::Error::Unsupported("nothing here encodes MPEG-2".into()));
+        }
         match kind {
             // No GPU here encodes VP9: the CPU does.
             Encoder::Hardware if cfg.codec == crate::VideoCodec::Vp9 => {
