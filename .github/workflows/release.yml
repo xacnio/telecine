@@ -1,0 +1,124 @@
+name: Release
+
+# A `v*` tag builds the `telecine` program for every system and publishes it
+# as a GitHub release. Run by hand, it only builds and keeps the archives as
+# workflow artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}${{ matrix.gpl && ' (GPL)' || '' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, gpl: false }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, gpl: true }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, gpl: false }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, gpl: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, gpl: false }
+          - { target: x86_64-apple-darwin, os: macos-15-intel, gpl: false }
+          - { target: x86_64-apple-darwin, os: macos-15-intel, gpl: true }
+          - { target: aarch64-apple-darwin, os: macos-15, gpl: false }
+    env:
+      # x264 and x265 build for x86_64 only.
+      FEATURES: ${{ matrix.gpl && 'svt-av1 x264 x265' || 'svt-av1' }}
+      MACOSX_DEPLOYMENT_TARGET: "12.3"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sources
+        shell: bash
+        run: |
+          git submodule update --init --depth 1 vendor/opus vendor/svt-av1
+          if ${{ matrix.gpl }}; then
+            git submodule update --init --depth 1 crates/telecine-x264-sys/vendor/x264 crates/telecine-x265-sys/vendor/x265
+            # x265 reads its version from the tag on its commit, which a shallow clone leaves out.
+            cd crates/telecine-x265-sys/vendor/x265
+            head=$(git rev-parse HEAD)
+            tag=$(git ls-remote --tags origin | awk -v h="$head" '$1 == h { sub("refs/tags/", "", $2); sub(/\^\{\}$/, "", $2); print $2; exit }')
+            git tag -f "${tag:-0.0}" HEAD
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Tools (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+      - name: Tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y nasm cmake pkg-config libssl-dev
+      - name: Tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install nasm
+      - name: Build
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            # No Visual C++ runtime to install next to the program.
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          cargo build --release -p telecine-cli --target ${{ matrix.target }} --features "$FEATURES"
+      - name: Package
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/telecine-cli/Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME doesn't match version $version" >&2
+            exit 1
+          fi
+          dir=telecine-$version-${{ matrix.target }}
+          name=$dir${{ matrix.gpl && '-gpl' || '' }}
+          mkdir "$dir"
+          ext=; [ "$RUNNER_OS" = Windows ] && ext=.exe
+          cp "target/${{ matrix.target }}/release/telecine$ext" "$dir/"
+          cp README.md LICENSE-MIT LICENSE-APACHE NOTICE "$dir/"
+          if ${{ matrix.gpl }}; then
+            # Built with x264 and x265, the program comes under the GPL.
+            cp crates/telecine-x264-sys/COPYING "$dir/COPYING"
+          fi
+          case "$RUNNER_OS" in
+            Windows) 7z a -tzip "$name.zip" "$dir" >/dev/null; echo "ASSET=$name.zip" >> "$GITHUB_ENV" ;;
+            Linux) ldd "$dir/telecine"; tar czf "$name.tar.gz" "$dir"; echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV" ;;
+            macOS) otool -L "$dir/telecine"; tar czf "$name.tar.gz" "$dir"; echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV" ;;
+          esac
+          "$dir/telecine$ext" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat > notes.md <<'EOF'
+          The `telecine` program for Windows, Linux and macOS. The library is on [crates.io](https://crates.io/crates/telecine).
+
+          - `telecine-<version>-<target>`: MIT or Apache-2.0, with SVT-AV1 for AV1 on the CPU.
+          - `telecine-<version>-<target>-gpl`: the same with x264 and x265 for H.264 and HEVC on the CPU (x86_64 only). x264 and x265 are GPL-2.0-or-later, so these builds come under the GPL (`COPYING`); their source is this release's tag and its submodules.
+
+          The programs aren't signed. On macOS remove the quarantine flag before running: `xattr -d com.apple.quarantine telecine`. The Linux builds need glibc 2.35 and OpenSSL 3.
+          EOF
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "telecine ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag \
+            $(ls | grep -v '^notes.md$')

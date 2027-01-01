@@ -551,7 +551,11 @@ cargo run --release --example record -- 10 hevc 60 20000 out.mp4 --window game -
 ## Command line
 
 [`telecine-cli`](crates/telecine-cli) builds a `telecine` program on the
-library, to probe, convert, join, repair, record and play files:
+library, to probe, convert, join, repair, record and play files.
+[Releases](https://github.com/xacnio/telecine/releases) have it built for
+Windows, Linux and macOS (x86_64 and Arm), also with x264 and x265 (`-gpl`,
+x86_64 only, under the GPL); `cargo binstall telecine-cli` fetches those, and
+`cargo install telecine-cli` builds it:
 
 ```text
 cargo install telecine-cli

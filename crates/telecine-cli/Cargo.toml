@@ -10,6 +10,15 @@ repository = "https://github.com/xacnio/telecine"
 keywords = ["video", "probe", "player", "screen-recording", "cli"]
 categories = ["multimedia::video", "command-line-utilities"]
 
+# For `cargo binstall`: the archives of the GitHub releases.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/telecine-{ version }-{ target }{ archive-suffix }"
+bin-dir = "telecine-{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [[bin]]
 name = "telecine"
 path = "src/main.rs"
