@@ -224,6 +224,15 @@ impl Reader {
         }
     }
 
+    /// The width and height of the stream's pixels, when they aren't square.
+    pub fn pixel_aspect(&self, stream: u32) -> Option<(u32, u32)> {
+        unsafe {
+            let kind = self.inner.GetNativeMediaType(stream, 0).ok()?;
+            let (num, den) = split(kind.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok()?);
+            (num > 0 && den > 0 && num != den).then_some((num, den))
+        }
+    }
+
     /// The stream's title, when the file has one.
     pub fn stream_name(&self, stream: u32) -> Option<String> {
         unsafe {

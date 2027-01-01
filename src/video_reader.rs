@@ -10,9 +10,6 @@ use crate::error::{Error, Result};
 use crate::video_decode::{DecodedFrame, Decoder, VideoDecoder};
 use crate::{Demuxer, TrackKind, VideoCodec};
 
-/// Video packets looked at for the time of the first frame shown.
-const FIRST_PACKETS: usize = 32;
-
 pub(crate) struct VideoReader {
     path: PathBuf,
     demuxer: Demuxer<BufReader<File>>,
@@ -27,27 +24,7 @@ pub(crate) struct VideoReader {
     ended: bool,
 }
 
-/// The file opened for reading, MP4 and MOV by their index.
-pub(crate) fn open_demuxer(path: &Path) -> Result<Demuxer<BufReader<File>>> {
-    let file = File::open(path).map_err(Error::Io)?;
-    Demuxer::open(BufReader::with_capacity(1 << 20, file))
-}
-
-/// The time the first frame shows at on the packets' clock: the earliest of
-/// the first video packets, which come in decoding order.
-pub(crate) fn first_shown(path: &Path, track: u32) -> Result<i64> {
-    let mut demuxer = open_demuxer(path)?;
-    let mut first: Option<i64> = None;
-    let mut seen = 0;
-    while seen < FIRST_PACKETS {
-        let Some(packet) = demuxer.read()? else { break };
-        if packet.track == track {
-            first = Some(first.map_or(packet.pts, |f| f.min(packet.pts)));
-            seen += 1;
-        }
-    }
-    Ok(first.unwrap_or(0))
-}
+pub(crate) use crate::demuxer::{first_shown, open_demuxer};
 
 impl VideoReader {
     /// Opens the first video track of `path` with `kind`'s decoder.

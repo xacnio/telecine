@@ -21,7 +21,7 @@ pub fn probe(path: impl AsRef<Path>) -> Result<MediaInfo> {
     let path = path.as_ref();
     mf::com_any();
     let reader = Reader::open(path)?;
-    let mut duration = reader.duration().unwrap_or(0).max(0);
+    let mut duration = length(path, &reader).unwrap_or(0).max(0);
     // Media Foundation misreads fragmented MP4 without an `mehd`.
     if let Some(fragmented) = fragmented_duration(path) {
         duration = duration.max(fragmented);
@@ -81,17 +81,17 @@ pub(crate) fn thumbnail_with(path: &Path, at: Duration, width: u32, decoder: Dec
     let reader = Reader::open(path)?;
     let stream = video_stream(&reader)?;
     let (source_width, source_height) = match stream.kind {
-        StreamKind::Video { width, height, .. } => reader.display_size(stream.index).unwrap_or((width, height)),
+        StreamKind::Video { width, height, .. } => shown_size(path, &reader, stream.index, (width, height)),
         _ => unreachable!(),
     };
     let width = width.max(2);
     let height = ((width as u64 * source_height as u64 + source_width as u64 / 2) / source_width.max(1) as u64).max(2) as u32;
-    let duration = reader.duration().unwrap_or(i64::MAX);
+    let duration = length(path, &reader).unwrap_or(i64::MAX);
     let target = (at.as_nanos() / 100) as i64;
     let target = if target >= duration { 0 } else { target };
-    let late = video_late(path);
+    let late = first_shown(path);
     let media = || media_thumbnail(reader, stream.index, (width, height), target, late);
-    let gpu_decoder = |kind| gpu_thumbnail(path, (width, height), target, kind);
+    let gpu_decoder = |kind| gpu_thumbnail(path, (width, height), target, late, kind);
     match decoder {
         Decoder::MediaFoundation => media(),
         Decoder::Nvdec | Decoder::D3d11va | Decoder::Cpu => gpu_decoder(decoder),
@@ -102,20 +102,81 @@ pub(crate) fn thumbnail_with(path: &Path, at: Duration, width: u32, decoder: Dec
     }
 }
 
-/// How much later than true Media Foundation times a file's video, 100 ns:
-/// it applies no MP4 edit list or Matroska codec delay.
-fn video_late(path: &Path) -> i64 {
-    match crate::export::reported_late(path, "mp4").0 {
-        0 => crate::export::reported_late(path, "matroska").0,
-        late => late,
+/// The size a video stream shows at: its picture without the encoder's
+/// padding, wider or narrower for pixels that aren't square.
+fn shown_size(path: &Path, reader: &Reader, stream: u32, stored: (u32, u32)) -> (u32, u32) {
+    let (width, height) = reader.display_size(stream).unwrap_or(stored);
+    match reader.pixel_aspect(stream).or_else(|| sps_aspect(path)) {
+        Some((num, den)) => (((width as u64 * num as u64 + den as u64 / 2) / den as u64).max(2) as u32, height),
+        None => (width, height),
     }
+}
+
+/// The width and height of the pixels of `path`'s video, when they aren't square.
+pub(crate) fn pixel_aspect(path: &Path) -> Option<(u32, u32)> {
+    let reader = Reader::open(path).ok()?;
+    reader.pixel_aspect(video_stream(&reader).ok()?.index).or_else(|| sps_aspect(path))
+}
+
+/// H.264's pixel shape from its SPS, where Media Foundation reads none, as
+/// from Matroska.
+fn sps_aspect(path: &Path) -> Option<(u32, u32)> {
+    use crate::{TrackKind, VideoCodec};
+    let mut demuxer = crate::demuxer::open_demuxer(path).ok()?;
+    let h264 = |t: &&crate::Track| matches!(t.kind, TrackKind::Video { codec: VideoCodec::H264, .. });
+    let track = demuxer.tracks().iter().find(h264)?.clone();
+    let mut units = crate::demuxer::config_units(VideoCodec::H264, &track.config);
+    if units.is_empty() {
+        // MPEG-TS keeps it in the stream.
+        let first = std::iter::from_fn(|| demuxer.read().ok().flatten()).take(64).find(|p| p.track == track.id)?;
+        units = crate::bitstream::nal_units(&first.data).map(<[u8]>::to_vec).collect();
+    }
+    let sps = units.iter().filter(|n| crate::h264::nal_type(n) == crate::h264::SPS).find_map(|n| crate::h264::sps(n))?;
+    let (num, den) = sps.1.sample_aspect;
+    (num > 0 && den > 0 && num != den).then_some((num, den))
+}
+
+/// The time Media Foundation gives the first frame shown, 100 ns: the
+/// earliest of the first video samples, which come in decoding order. Frame
+/// times count from it, as on macOS and Linux; Media Foundation applies no
+/// MP4 edit list or Matroska codec delay, and starts MPEG-TS times at its
+/// first clock reference.
+pub(crate) fn first_shown(path: &Path) -> i64 {
+    let first = || -> Result<i64> {
+        let reader = Reader::open(path)?;
+        let stream = video_stream(&reader)?.index;
+        reader.select(&[stream])?;
+        let mut first: Option<i64> = None;
+        for _ in 0..32 {
+            let Some(sample) = reader.read(stream)? else { break };
+            // Some splitters give samples without a time, such as MPEG-2 video's.
+            if unsafe { sample.sample.GetSampleTime() }.is_ok() {
+                first = Some(first.map_or(sample.time, |f| f.min(sample.time)));
+            }
+        }
+        Ok(first.unwrap_or(0))
+    };
+    first().unwrap_or(0)
+}
+
+/// How long `path` plays, 100 ns. Media Foundation's length of an MPEG
+/// transport or program stream runs between clock references, so the
+/// crate's demuxer measures those.
+fn length(path: &Path, reader: &Reader) -> Option<i64> {
+    if matches!(container_of(path).as_str(), "mpegts" | "mpeg") {
+        let file = std::fs::File::open(path).ok()?;
+        if let Some(duration) = crate::Demuxer::open(std::io::BufReader::new(file)).ok().and_then(|d| d.duration()) {
+            return Some(duration);
+        }
+    }
+    reader.duration()
 }
 
 fn media_thumbnail(reader: Reader, stream: u32, (width, height): (u32, u32), target: i64, late: i64) -> Result<Picture> {
     reader.select(&[stream])?;
     reader.video_as_bgra(stream, width, height)?;
     if target > 0 {
-        reader.seek(target + late)?;
+        seek_before(&reader, stream, target + late)?;
     }
     // Decode from the keyframe up to the frame on screen at `target`.
     let mut shown = None;
@@ -142,16 +203,42 @@ fn media_thumbnail(reader: Reader, stream: u32, (width, height): (u32, u32), tar
     Ok(Picture { width, height, pixels })
 }
 
+/// Seeks so that reading `stream` on comes to the frame shown at `target`.
+/// Media Foundation lands loosely in MPEG program and transport streams,
+/// sometimes past the point asked for, and refuses points past the length
+/// it reckons, which can be short: it steps back until it lands before.
+fn seek_before(reader: &Reader, stream: u32, target: i64) -> Result<()> {
+    let limit = reader.duration().unwrap_or(i64::MAX);
+    let mut at = target.min(limit - HNS_PER_SEC / 10).max(0);
+    loop {
+        reader.seek(at)?;
+        if at == 0 {
+            return Ok(());
+        }
+        let first = loop {
+            match reader.read(stream)? {
+                Some(frame) if unsafe { frame.sample.GetSampleTime() }.is_ok() => break Some(frame.time),
+                Some(_) => {}
+                None => break None,
+            }
+        };
+        if first.is_some_and(|first| first <= target) {
+            return reader.seek(at);
+        }
+        at = (at - HNS_PER_SEC).max(0);
+    }
+}
+
 /// The frame on screen at `target`, decoded and scaled by the GPU or CPU
 /// decoders.
-fn gpu_thumbnail(path: &Path, size: (u32, u32), target: i64, kind: Decoder) -> Result<Picture> {
+fn gpu_thumbnail(path: &Path, size: (u32, u32), target: i64, origin: i64, kind: Decoder) -> Result<Picture> {
     let mut reader = NvdecReader::open(path, None, size, kind)?;
     if target > 0 {
-        reader.seek(target)?;
+        reader.seek(target + origin)?;
     }
     let mut shown = None;
     while let Some(frame) = reader.read()? {
-        let late = frame.time > target + HNS_PER_SEC / 1000;
+        let late = frame.time - origin > target + HNS_PER_SEC / 1000;
         if late && shown.is_some() {
             break;
         }
@@ -170,7 +257,7 @@ fn gpu_thumbnail(path: &Path, size: (u32, u32), target: i64, kind: Decoder) -> R
 pub fn thumbnail_sheet(path: impl AsRef<Path>, columns: u32, rows: u32, width: u32, out: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
     mf::com_any();
-    let duration = Reader::open(path)?.duration().unwrap_or(0).max(0);
+    let duration = length(path, &Reader::open(path)?).unwrap_or(0).max(0);
     super::sheet(duration, (columns, rows), width, out.as_ref(), |at, tile| thumbnail_with(path, at, tile, Decoder::Auto))
 }
 
@@ -188,14 +275,14 @@ pub fn animation(path: impl AsRef<Path>, range: Option<Range<Duration>>, width: 
     let reader = Reader::open(path)?;
     let stream = video_stream(&reader)?;
     let (source_width, source_height) = match stream.kind {
-        StreamKind::Video { width, height, .. } => reader.display_size(stream.index).unwrap_or((width, height)),
+        StreamKind::Video { width, height, .. } => shown_size(path, &reader, stream.index, (width, height)),
         _ => unreachable!(),
     };
     let width = width.clamp(2, u16::MAX as u32) & !1;
     let height = (((width as u64 * source_height as u64 + source_width as u64 / 2) / source_width.max(1) as u64).max(2) as u32)
         .min(u16::MAX as u32)
         & !1;
-    let duration = reader.duration().unwrap_or(i64::MAX);
+    let duration = length(path, &reader).unwrap_or(i64::MAX);
     let (start, end) = match &range {
         Some(range) => ((range.start.as_nanos() / 100) as i64, ((range.end.as_nanos() / 100) as i64).min(duration)),
         None => (0, duration),
@@ -206,12 +293,12 @@ pub fn animation(path: impl AsRef<Path>, range: Option<Range<Duration>>, width: 
     // The frame on screen at each tick of the output's clock.
     let mut ticks = Ticks::new((start, end), fps, width as usize * height as usize * 4);
     let mut each = |time: i64, bgra: Vec<u8>| ticks.push(time, bgra);
+    let late = first_shown(path);
     let media = |each: &mut dyn FnMut(i64, Vec<u8>) -> Result<bool>| -> Result<()> {
-        let late = video_late(path);
         reader.select(&[stream.index])?;
         reader.video_as_bgra(stream.index, width, height)?;
         if start > 0 {
-            reader.seek(start + late)?;
+            seek_before(&reader, stream.index, start + late)?;
         }
         while let Some(frame) = reader.read(stream.index)? {
             let mut pixels = reader::bytes(&frame.sample)?;
@@ -228,10 +315,10 @@ pub fn animation(path: impl AsRef<Path>, range: Option<Range<Duration>>, width: 
     let gpu = |each: &mut dyn FnMut(i64, Vec<u8>) -> Result<bool>| -> Result<()> {
         let mut reader = NvdecReader::open(path, None, (width, height), Decoder::Auto)?;
         if start > 0 {
-            reader.seek(start)?;
+            reader.seek(start + late)?;
         }
         while let Some(frame) = reader.read()? {
-            if !each(frame.time, frame.bgra())? {
+            if !each(frame.time - late, frame.bgra())? {
                 break;
             }
         }
@@ -271,7 +358,7 @@ pub fn waveform(
             .into_iter()
             .find(|s| matches!(s.kind, StreamKind::Audio { .. }))
             .ok_or(Error::Unsupported("the file has no audio".into()))?;
-        (stream.index, reader.duration().unwrap_or(0))
+        (stream.index, length(path, &reader).unwrap_or(0))
     };
     let (start, end) = match &range {
         Some(range) => ((range.start.as_nanos() / 100) as i64, (range.end.as_nanos() / 100) as i64),
@@ -361,6 +448,8 @@ fn codec_name(subtype: &GUID) -> String {
         (MFAudioFormat_AAC, "aac"),
         (MFAudioFormat_Opus, "opus"),
         (MFAudioFormat_MP3, "mp3"),
+        // Layers 1 and 2.
+        (MFAudioFormat_MPEG, "mp2"),
         (MFAudioFormat_FLAC, "flac"),
         // FLAC from MP4.
         (GUID::from_u128(0x664c6143_767a_494d_b478_f29d25dc9037), "flac"),
@@ -378,3 +467,4 @@ fn codec_name(subtype: &GUID) -> String {
         format!("{:#x}", subtype.data1)
     }
 }
+

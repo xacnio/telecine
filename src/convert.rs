@@ -33,6 +33,8 @@ pub(crate) struct Converter {
     crop: Option<(u32, u32, u32, u32)>,
     /// Quarter turns clockwise.
     turns: u32,
+    /// Width and height of an input pixel.
+    pixel_aspect: (u32, u32),
 }
 
 /// Everything tied to one input size and kind.
@@ -61,6 +63,7 @@ impl Converter {
             state: None,
             crop: None,
             turns: 0,
+            pixel_aspect: (1, 1),
         })
     }
 
@@ -70,6 +73,11 @@ impl Converter {
         self.crop = crop;
         self.turns = turns % 4;
         self.state = None;
+    }
+
+    /// Takes input pixels as `(width, height)` wide and high, not square.
+    pub fn set_pixel_aspect(&mut self, (num, den): (u32, u32)) {
+        self.pixel_aspect = if num > 0 && den > 0 { (num, den) } else { (1, 1) };
     }
 
     /// Scales the latest frame into target `slot`, keeping its aspect ratio.
@@ -135,6 +143,8 @@ impl Converter {
         let state = self.state.as_ref().unwrap();
         let source = crop_rect(self.crop, size);
         let (mut in_w, mut in_h) = ((source.right - source.left) as u32, (source.bottom - source.top) as u32);
+        let (num, den) = self.pixel_aspect;
+        in_w = (in_w as u64 * num as u64 / den as u64).max(1) as u32;
         if self.turns % 2 == 1 {
             (in_w, in_h) = (in_h, in_w);
         }

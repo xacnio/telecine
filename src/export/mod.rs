@@ -11,15 +11,12 @@ use crate::output::Container;
 use crate::tuning::{Encoder, Tuning};
 use crate::Decoder;
 
+mod audio;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod portable;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod sound;
 #[cfg(windows)]
 mod windows;
-
-#[cfg(windows)]
-pub(crate) use self::windows::reported_late;
 
 /// Cuts a part of a file and encodes it again. Every audio track is kept,
 /// with its title.

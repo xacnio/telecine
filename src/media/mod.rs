@@ -19,6 +19,8 @@ pub use portable::{animation, probe, thumbnail, thumbnail_sheet, waveform};
 pub use self::windows::{animation, probe, thumbnail, thumbnail_sheet, waveform};
 #[cfg(all(windows, test))]
 pub(crate) use self::windows::thumbnail_with;
+#[cfg(windows)]
+pub(crate) use self::windows::{first_shown, pixel_aspect};
 
 /// What [`probe`] found in a file.
 #[derive(Clone, Debug, Default)]

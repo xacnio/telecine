@@ -12,8 +12,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
+use super::audio::{self, CHANNELS, SAMPLE_RATE};
 use super::{container_for, output_size, Export, ExportStats, Rotation};
-use crate::audio::{CHANNELS, SAMPLE_RATE};
+use crate::codec::AudioCodec;
 use crate::clock::HNS_PER_SEC;
 use crate::convert::Converter;
 use crate::encode::sound::SoundEncoder;
@@ -52,6 +53,11 @@ impl Export {
             }
             None => (source_video.width, source_video.height),
         };
+        // Pixels that aren't square become square ones.
+        let aspect = media::pixel_aspect(&self.source);
+        if let Some((num, den)) = aspect {
+            shown_w = ((shown_w as u64 * num as u64 + den as u64 / 2) / den as u64).max(2) as u32;
+        }
         let turns = self.rotation.map_or(0, Rotation::turns);
         if turns % 2 == 1 {
             (shown_w, shown_h) = (shown_h, shown_w);
@@ -61,51 +67,31 @@ impl Export {
             Some(container) => container,
             None => container_for(&self.target)?,
         };
-        let has_audio = !info.audio.is_empty();
-        container.check(self.codec, has_audio.then_some(self.audio_codec))?;
-
         let gpu = Gpu::new()?;
         let mut video = Video::open(&self.source, &gpu, self.decoder)?;
-        let streams = Reader::open(&self.source)?.streams();
+        // Frame times count from the first frame shown, as on macOS and Linux.
+        let origin = media::first_shown(&self.source);
         let picture = (source_video.width, source_video.height);
-        let late = reported_late(&self.source, &info.container);
 
-        // Audio tracks each decode and encode on a thread of their own; the
-        // encoders are made first, as the file header describes them.
-        let audio_streams: Vec<u32> =
-            streams.iter().filter(|s| matches!(s.kind, StreamKind::Audio { .. })).map(|s| s.index).collect();
-        let mut audio_threads = Vec::new();
-        let mut audio_tracks = Vec::new();
-        let (go_tx, go_rx): (Vec<_>, Vec<_>) = audio_streams.iter().map(|_| mpsc::channel::<SyncSender<MuxMsg>>()).unzip();
-        for (track, (&stream, go)) in audio_streams.iter().zip(go_rx).enumerate() {
-            let name = info.audio.get(track).and_then(|a| a.name.clone()).unwrap_or_else(|| format!("Track {}", track + 1));
-            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<AudioTrack>>(1);
-            let (source, codec, kbps, loudness) = (self.source.clone(), self.audio_codec, self.audio_kbps, self.loudness);
-            let track_late = late.1.get(track).copied().unwrap_or(0);
-            audio_threads.push(std::thread::spawn(move || -> Result<()> {
-                mf::com_thread()?;
-                let setup = (|| {
-                    let encoder = SoundEncoder::new(codec, SAMPLE_RATE, CHANNELS, kbps)?;
-                    let reader = Reader::open(&source)?;
-                    reader.select(&[stream])?;
-                    reader.audio_as_float_at(stream, SAMPLE_RATE, CHANNELS)?;
-                    Ok((encoder, reader))
-                })();
-                let (encoder, reader) = match setup {
-                    Ok(parts) => parts,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err));
-                        return Ok(());
-                    }
-                };
-                let _ = ready_tx.send(Ok(describe(&name, &encoder)));
-                let Ok(mux) = go.recv() else { return Ok(()) };
-                let result = audio_track(&reader, stream, encoder, track, (start, end), track_late, loudness, &mux);
-                let _ = mux.send(MuxMsg::AudioEnd(track));
-                result
-            }));
-            audio_tracks.push(ready_rx.recv().map_err(|_| Error::Stopped("an audio track"))??);
-        }
+        // The crate's demuxer and decoders read the audio, as on macOS and
+        // Linux; Media Foundation only what the demuxer can't read.
+        let names = info.audio.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        let demuxed = audio::audio_tracks(&self.source).and_then(|tracks| Ok((tracks, audio::video_origin(&self.source)?)));
+        let mut audio = match demuxed {
+            Ok((tracks, demuxer_origin)) => {
+                let copies = tracks.iter().any(|t| self.loudness.is_none() && audio::copies_as(t, self.audio_codec));
+                container.check(self.codec, (!tracks.is_empty()).then_some(self.audio_codec))?;
+                if copies {
+                    container.check(self.codec, Some(AudioCodec::Aac))?;
+                }
+                let settings = audio::Settings { codec: self.audio_codec, kbps: self.audio_kbps, loudness: self.loudness };
+                Audio::Own(audio::Tracks::open(&self.source, tracks, &names, &settings, demuxer_origin, (start, end))?)
+            }
+            Err(_) => {
+                container.check(self.codec, (!info.audio.is_empty()).then_some(self.audio_codec))?;
+                Audio::Media(MediaAudio::open(&self, &names, origin, (start, end))?)
+            }
+        };
 
         let outputs = Arc::new(Mutex::new(Outputs::new(Some(self.target.clone()), container, None, None)?));
         let stats = Arc::new(MuxStats {
@@ -118,6 +104,7 @@ impl Export {
         let encoder = ActiveEncoder::new(&gpu, self.encoder, &config, mux_tx.clone())?;
         let mut converter = Converter::new(&gpu, (width, height), fps, encoder.textures().to_vec())?;
         converter.set_view(self.crop, turns);
+        converter.set_pixel_aspect(aspect.unwrap_or((1, 1)));
         let overlay = match &self.watermark {
             Some(watermark) => {
                 let (picture, place) = watermark.placed((width, height));
@@ -127,15 +114,14 @@ impl Export {
         };
         let writer = {
             let (outputs, stats) = (outputs.clone(), stats.clone());
-            let cfg = MuxConfig { codec: self.codec, kbps: self.rate.nominal_kbps(), width, height, fps, audio: audio_tracks, trim: 0 };
+            let audio = audio.described();
+            let cfg = MuxConfig { codec: self.codec, kbps: self.rate.nominal_kbps(), width, height, fps, audio, trim: 0 };
             std::thread::Builder::new()
                 .name("telecine export writer".into())
                 .spawn(move || mux::run(cfg, mux_rx, &outputs, &stats))
                 .map_err(Error::Io)?
         };
-        for go in go_tx {
-            let _ = go.send(mux_tx.clone());
-        }
+        audio.start(&mux_tx);
         drop(mux_tx);
 
         let frame_hns = HNS_PER_SEC / fps as i64;
@@ -148,7 +134,7 @@ impl Export {
                 video.seek(start)?;
             }
             while let Some(decoded) = video.read()? {
-                let time = decoded.time() - late.0;
+                let time = decoded.time() - origin;
                 if time >= end {
                     break;
                 }
@@ -185,8 +171,7 @@ impl Export {
             Ok(())
         })();
         let finished = encoder.finish();
-        let audio_result: Result<Vec<()>> =
-            audio_threads.into_iter().map(|t| t.join().map_err(|_| Error::Stopped("an audio track"))?).collect();
+        let audio_result = audio.join();
         let written = writer.join().map_err(|_| Error::Stopped("the file writer"))?;
         video_result?;
         finished?;
@@ -208,32 +193,86 @@ impl Export {
     }
 }
 
-/// How much later than true the source reader times the video and each audio
-/// track, 100 ns: it applies no MP4 edit list and no Matroska codec delay, so
-/// encoder delay and B-frame delay come out as late audio and video.
-pub(crate) fn reported_late(path: &Path, container: &str) -> (i64, Vec<i64>) {
-    match container {
-        "mp4" | "mov" => {
-            let Some(tracks) = media::read_moov(path).ok().and_then(|moov| crate::demux::tracks(&moov)) else {
-                return (0, Vec::new());
-            };
-            let to_hns = |t: &crate::demux::TrackInfo| t.delay as i64 * HNS_PER_SEC / t.timescale.max(1) as i64;
-            let video = tracks.iter().find(|t| matches!(t.media, crate::demux::Media::Video { .. })).map_or(0, to_hns);
-            let delays = tracks
-                .iter()
-                .filter(|t| matches!(t.media, crate::demux::Media::Audio { .. }))
-                .map(to_hns)
-                .collect();
-            (video, delays)
+/// The audio of an export.
+enum Audio {
+    Own(audio::Tracks),
+    Media(MediaAudio),
+}
+
+impl Audio {
+    fn described(&self) -> Vec<AudioTrack> {
+        match self {
+            Self::Own(tracks) => tracks.described.clone(),
+            Self::Media(tracks) => tracks.described.clone(),
         }
-        "matroska" | "webm" => {
-            let Some(tracks) = crate::mkv::read_tracks(path) else { return (0, Vec::new()) };
-            let ns = |t: &crate::mkv::ReadTrack| t.delay_ns as i64 / 100;
-            let video = tracks.iter().find(|t| t.kind == 1).map_or(0, ns);
-            let delays = tracks.iter().filter(|t| t.kind == 2).map(ns).collect();
-            (video, delays)
+    }
+
+    fn start(&mut self, mux: &SyncSender<MuxMsg>) {
+        let go = match self {
+            Self::Own(tracks) => return tracks.start(mux),
+            Self::Media(tracks) => &mut tracks.go,
+        };
+        for go in go.drain(..) {
+            let _ = go.send(mux.clone());
         }
-        _ => (0, Vec::new()),
+    }
+
+    fn join(self) -> Result<()> {
+        match self {
+            Self::Own(tracks) => tracks.join(),
+            Self::Media(tracks) => {
+                tracks.threads.into_iter().try_for_each(|t| t.join().map_err(|_| Error::Stopped("an audio track"))?)
+            }
+        }
+    }
+}
+
+/// Audio tracks Media Foundation decodes, of files the crate's demuxer
+/// doesn't read, each on a thread of its own.
+struct MediaAudio {
+    described: Vec<AudioTrack>,
+    threads: Vec<std::thread::JoinHandle<Result<()>>>,
+    go: Vec<mpsc::Sender<SyncSender<MuxMsg>>>,
+}
+
+impl MediaAudio {
+    /// `origin`: Media Foundation's time of the first frame shown.
+    fn open(export: &Export, names: &[Option<String>], origin: i64, (start, end): (i64, i64)) -> Result<Self> {
+        let streams = Reader::open(&export.source)?.streams();
+        let audio_streams: Vec<u32> =
+            streams.iter().filter(|s| matches!(s.kind, StreamKind::Audio { .. })).map(|s| s.index).collect();
+        let mut out = Self { described: Vec::new(), threads: Vec::new(), go: Vec::new() };
+        for (track, &stream) in audio_streams.iter().enumerate() {
+            let name = names.get(track).cloned().flatten().unwrap_or_else(|| format!("Track {}", track + 1));
+            let (go, go_rx) = mpsc::channel::<SyncSender<MuxMsg>>();
+            out.go.push(go);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<AudioTrack>>(1);
+            let (source, codec, kbps, loudness) = (export.source.clone(), export.audio_codec, export.audio_kbps, export.loudness);
+            out.threads.push(std::thread::spawn(move || -> Result<()> {
+                mf::com_thread()?;
+                let setup = (|| {
+                    let encoder = SoundEncoder::new(codec, SAMPLE_RATE, CHANNELS, kbps)?;
+                    let reader = Reader::open(&source)?;
+                    reader.select(&[stream])?;
+                    reader.audio_as_float_at(stream, SAMPLE_RATE, CHANNELS)?;
+                    Ok((encoder, reader))
+                })();
+                let (encoder, reader) = match setup {
+                    Ok(parts) => parts,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return Ok(());
+                    }
+                };
+                let _ = ready_tx.send(Ok(describe(&name, &encoder)));
+                let Ok(mux) = go_rx.recv() else { return Ok(()) };
+                let result = audio_track(&reader, stream, encoder, track, (start, end), origin, loudness, &mux);
+                let _ = mux.send(MuxMsg::AudioEnd(track));
+                result
+            }));
+            out.described.push(ready_rx.recv().map_err(|_| Error::Stopped("an audio track"))??);
+        }
+        Ok(out)
     }
 }
 
@@ -242,8 +281,8 @@ fn acquire(encoder: &ActiveEncoder) -> Result<(crate::encode::Ticket, usize)> {
     encoder.wait_acquire(Duration::from_secs(20)).ok_or(Error::Stopped("the video encoder (stalled)"))
 }
 
-/// Decodes, cuts and encodes one audio track, first measuring it if it is to
-/// be brought to a loudness.
+/// Decodes, cuts and encodes one audio track with Media Foundation, first
+/// measuring it if it is to be brought to a loudness.
 #[allow(clippy::too_many_arguments)]
 fn audio_track(
     reader: &Reader,
@@ -520,3 +559,4 @@ mod run_tests {
         eprintln!("cancelled: {cancelled:?}, file left: {}", dir.join("cancelled.mp4").exists());
     }
 }
+
