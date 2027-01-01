@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
 
 use crate::error::{Context, Error, Result};
-use crate::frame::{nv12_to_bgra, scale_nv12, tone_map};
+use crate::frame::{nv12_to_bgra, scale_nv12, scale_nv12_into, tone_map};
 use crate::hwdec::{self, Accel, Shown};
 use crate::VideoCodec;
 
@@ -485,6 +485,7 @@ impl VideoDecoder {
 pub struct FrameReader {
     staging: Option<(ID3D11Texture2D, (u32, u32, bool))>,
     bgra: Vec<u8>,
+    scaled: Vec<u8>,
 }
 
 // SAFETY: As for `VideoDecoder`.
@@ -504,11 +505,15 @@ impl FrameReader {
         let nv12 = self.nv12(frame)?;
         // Scaled to even sizes, then cut to the odd ones.
         let (even_w, even_h) = (w.next_multiple_of(2), h.next_multiple_of(2));
-        let scaled =
-            if (even_w, even_h) == (frame.width, frame.height) { nv12 } else { scale_nv12(&nv12, frame.width, frame.height, even_w, even_h) };
+        let scaled = if (even_w, even_h) == (frame.width, frame.height) {
+            &nv12
+        } else {
+            scale_nv12_into(&nv12, (frame.width, frame.height), (even_w, even_h), &mut self.scaled);
+            &self.scaled
+        };
         // Tone mapping leaves BT.709 behind it.
         let (matrix, full_range) = if frame.is_hdr() { (1, false) } else { (frame.matrix, frame.full_range) };
-        nv12_to_bgra(&scaled, even_w as usize, (w as usize, h as usize), matrix, full_range, &mut self.bgra);
+        nv12_to_bgra(scaled, even_w as usize, (w as usize, h as usize), matrix, full_range, &mut self.bgra);
         Ok(&self.bgra)
     }
 

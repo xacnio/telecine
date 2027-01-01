@@ -81,6 +81,7 @@ mod output;
 mod packet_recorder;
 mod psy;
 mod png;
+mod pool;
 mod remux;
 mod repair;
 mod resample;

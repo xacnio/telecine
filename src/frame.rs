@@ -7,7 +7,7 @@ fn threads_for(bytes: usize) -> usize {
     if bytes < 1 << 18 {
         return 1;
     }
-    std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+    crate::pool::width()
 }
 
 /// Fills `out`, rows of `row` samples, a band of whole rows per thread:
@@ -23,12 +23,13 @@ fn in_bands<T: Send>(out: &mut [T], row: usize, each: impl Fn(usize, &mut [T]) +
         return;
     }
     let band = rows.div_ceil(threads).max(1);
-    std::thread::scope(|scope| {
-        for (index, chunk) in out.chunks_mut(band * row).enumerate() {
-            let each = &each;
-            scope.spawn(move || each(index * band, chunk));
-        }
-    });
+    let each = &each;
+    let tasks = out
+        .chunks_mut(band * row)
+        .enumerate()
+        .map(|(index, chunk)| Box::new(move || each(index * band, chunk)) as Box<dyn FnOnce() + Send + '_>)
+        .collect();
+    crate::pool::run_all(tasks);
 }
 
 /// BT.2020 HDR, PQ or HLG, as tight P010 samples, to SDR BT.709 limited
@@ -105,59 +106,97 @@ pub(crate) fn tone_map(p010: &[u16], width: usize, height: usize, hlg: bool, ful
 }
 
 /// Tight NV12 of `stride` x even height to BGRA, the top-left `size` of it,
-/// in bands of rows on a few threads.
+/// in bands of rows on a few threads, in 16-bit fixed point.
 pub(crate) fn nv12_to_bgra(nv12: &[u8], stride: usize, size: (usize, usize), matrix: u8, full_range: bool, out: &mut Vec<u8>) {
-    let (kr, kb) = match matrix {
+    let (kr, kb): (f64, f64) = match matrix {
         1 => (0.2126, 0.0722),
         9 | 10 => (0.2627, 0.0593),
         _ => (0.299, 0.114),
     };
     let kg = 1. - kr - kb;
-    let (y_scale, y_offset, c_scale) = if full_range { (1., 0., 1.) } else { (255. / 219., 16., 255. / 224.) };
-    let (r_v, g_u, g_v, b_u) = (2. * (1. - kr), 2. * kb * (1. - kb) / kg, 2. * kr * (1. - kr) / kg, 2. * (1. - kb));
+    let (y_scale, y_offset, c_scale) = if full_range { (1., 0, 1.) } else { (255. / 219., 16, 255. / 224.) };
+    let fixed = |v: f64| (v * 65536.).round() as i32;
+    let ys = fixed(y_scale);
+    let (r_v, g_u, g_v, b_u) = (
+        fixed(2. * (1. - kr) * c_scale),
+        fixed(2. * kb * (1. - kb) / kg * c_scale),
+        fixed(2. * kr * (1. - kr) / kg * c_scale),
+        fixed(2. * (1. - kb) * c_scale),
+    );
     let (luma, chroma) = nv12.split_at(stride * size.1.next_multiple_of(2));
-    out.clear();
+    // Every byte is written: only new room is zeroed.
+    out.truncate(size.0 * size.1 * 4);
     out.resize(size.0 * size.1 * 4, 0);
     in_bands(out, size.0 * 4, |first, rows| {
         for (r, row) in rows.chunks_exact_mut(size.0 * 4).enumerate() {
             let y = first + r;
             let y_row = &luma[y * stride..][..size.0];
             let c_row = &chroma[y / 2 * stride..][..size.0.next_multiple_of(2)];
-            // Each pair of pixels shares its chroma sample.
-            for ((pixels, lumas), uv) in row.chunks_mut(8).zip(y_row.chunks(2)).zip(c_row.as_chunks::<2>().0) {
-                let u = (uv[0] as f32 - 128.) * c_scale;
-                let v = (uv[1] as f32 - 128.) * c_scale;
-                for (pixel, &luma) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(lumas) {
-                    let l = (luma as f32 - y_offset) * y_scale;
-                    *pixel = [channel(l + b_u * u), channel(l - g_u * u - g_v * v), channel(l + r_v * v), 255];
-                }
+            // Each pair of pixels shares its chroma sample; half is added
+            // for rounding.
+            let pair = |uv: &[u8; 2]| {
+                let (u, v) = (uv[0] as i32 - 128, uv[1] as i32 - 128);
+                (b_u * u + 32768, 32768 - g_u * u - g_v * v, r_v * v + 32768)
+            };
+            let pixel = |l: u8, (b, g, r): (i32, i32, i32)| {
+                let l = (l as i32 - y_offset) * ys;
+                [byte(l + b), byte(l + g), byte(l + r), 255]
+            };
+            let (pairs, last) = row.as_chunks_mut::<8>();
+            let (lumas, odd) = y_row.as_chunks::<2>();
+            let uvs = c_row.as_chunks::<2>().0;
+            for ((out, l), uv) in pairs.iter_mut().zip(lumas).zip(uvs) {
+                let c = pair(uv);
+                let (a, b) = (pixel(l[0], c), pixel(l[1], c));
+                *out = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
+            }
+            if let (Some(&l), Some(uv)) = (odd.first(), uvs.get(lumas.len())) {
+                last[..4].copy_from_slice(&pixel(l, pair(uv)));
             }
         }
     });
 }
 
-/// `value.round().clamp(0., 255.) as u8`, rounding halves away from zero,
-/// without a call to the C library where the CPU has no rounding
-/// instruction.
-fn channel(value: f32) -> u8 {
-    let whole = value as i32;
-    let fraction = value - whole as f32;
-    let rounded = if fraction >= 0.5 {
-        whole + 1
-    } else if fraction <= -0.5 {
-        whole - 1
-    } else {
-        whole
-    };
-    rounded.clamp(0, 255) as u8
+/// A 16-bit fixed point value as a byte, clamped.
+#[inline]
+fn byte(value: i32) -> u8 {
+    (value >> 16).clamp(0, 255) as u8
+}
+
+/// Divides sums of up to `n` bytes by `n` with a multiply, exactly: the
+/// error of the rounded-up reciprocal stays under one while
+/// 255 * n * n < 2^32; larger counts divide.
+#[derive(Clone, Copy)]
+struct Divide {
+    n: u32,
+    reciprocal: u64,
+}
+
+impl Divide {
+    fn new(n: u32) -> Self {
+        Self { n, reciprocal: (1u64 << 32).div_ceil(n.max(1) as u64) }
+    }
+
+    #[inline]
+    fn of(self, sum: u32) -> u32 {
+        if self.n < 4096 { ((sum as u64 * self.reciprocal) >> 32) as u32 } else { sum / self.n }
+    }
 }
 
 /// Scales tight NV12 by averaging the source area under each output pixel,
 /// in bands of rows on a few threads.
 pub(crate) fn scale_nv12(data: &[u8], width: u32, height: u32, to_width: u32, to_height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    scale_nv12_into(data, (width, height), (to_width, to_height), &mut out);
+    out
+}
+
+/// [`scale_nv12`] into a kept buffer.
+pub(crate) fn scale_nv12_into(data: &[u8], (width, height): (u32, u32), (to_width, to_height): (u32, u32), out: &mut Vec<u8>) {
     let (sw, sh, dw, dh) = (width as usize, height as usize, to_width as usize, to_height as usize);
     let (cw, ch, dcw, dch) = (sw / 2, sh / 2, dw / 2, dh / 2);
-    let mut out = vec![0u8; dw * dh + dcw * 2 * dch];
+    out.clear();
+    out.resize(dw * dh + dcw * 2 * dch, 0);
     // The source span under each output column and row.
     let span = |i: usize, from: usize, to: usize| (i * from / to, ((i + 1) * from / to).max(i * from / to + 1).min(from));
     let spans = |from: usize, to: usize| (0..to).map(|i| span(i, from, to)).collect::<Vec<_>>();
@@ -166,20 +205,29 @@ pub(crate) fn scale_nv12(data: &[u8], width: u32, height: u32, to_width: u32, to
     let (out_luma, out_chroma) = out.split_at_mut(dw * dh);
     in_bands(out_luma, dw, |first, rows| {
         let mut sums = vec![0u32; sw];
+        let mut divides = Vec::with_capacity(dw);
+        let mut tall = 0;
         for (r, row) in rows.chunks_exact_mut(dw).enumerate() {
             let (y0, y1) = span(first + r, sh, dh);
             sums.fill(0);
             for line in luma[y0 * sw..y1 * sw].chunks_exact(sw) {
                 sums.iter_mut().zip(line).for_each(|(sum, &v)| *sum += v as u32);
             }
-            for (value, &(x0, x1)) in row.iter_mut().zip(&columns) {
+            if tall != y1 - y0 {
+                tall = y1 - y0;
+                divides.clear();
+                divides.extend(columns.iter().map(|&(x0, x1)| Divide::new((tall * (x1 - x0)) as u32)));
+            }
+            for ((value, &(x0, x1)), divide) in row.iter_mut().zip(&columns).zip(&divides) {
                 let sum: u32 = sums[x0..x1].iter().sum();
-                *value = (sum / ((y1 - y0) * (x1 - x0)) as u32) as u8;
+                *value = divide.of(sum) as u8;
             }
         }
     });
     in_bands(out_chroma, dcw * 2, |first, rows| {
         let mut sums = vec![[0u32; 2]; cw];
+        let mut divides = Vec::with_capacity(dcw);
+        let mut tall = 0;
         for (r, row) in rows.chunks_exact_mut(dcw * 2).enumerate() {
             let (y0, y1) = span(first + r, ch, dch);
             sums.fill([0; 2]);
@@ -189,46 +237,23 @@ pub(crate) fn scale_nv12(data: &[u8], width: u32, height: u32, to_width: u32, to
                     sum[1] += uv[1] as u32;
                 }
             }
-            for (pair, &(x0, x1)) in row.as_chunks_mut::<2>().0.iter_mut().zip(&chroma_columns) {
+            if tall != y1 - y0 {
+                tall = y1 - y0;
+                divides.clear();
+                divides.extend(chroma_columns.iter().map(|&(x0, x1)| Divide::new((tall * (x1 - x0)) as u32)));
+            }
+            for ((pair, &(x0, x1)), divide) in row.as_chunks_mut::<2>().0.iter_mut().zip(&chroma_columns).zip(&divides) {
                 let (u, v) = sums[x0..x1].iter().fold((0u32, 0u32), |(u, v), s| (u + s[0], v + s[1]));
-                let n = ((y1 - y0) * (x1 - x0)) as u32;
-                *pair = [(u / n) as u8, (v / n) as u8];
+                *pair = [divide.of(u) as u8, divide.of(v) as u8];
             }
         }
     });
-    out
 }
 
-/// Limited range BT.709 NV12 to BGRA, in bands of rows on a few threads.
-/// `width` and `height` are even.
+/// Limited range BT.709 NV12 to BGRA. `width` and `height` are even.
 pub(crate) fn bgra_of_nv12(data: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let (w, h) = (width as usize, height as usize);
-    let (luma, chroma) = data.split_at(w * h);
-    let mut out = vec![0u8; w * h * 4];
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
-    // Whole row pairs per band, as each pair shares a chroma row.
-    let band = h.div_ceil(2).div_ceil(threads).max(1) * 2;
-    std::thread::scope(|scope| {
-        for (index, rows) in out.chunks_mut(band * w * 4).enumerate() {
-            scope.spawn(move || {
-                for (r, row) in rows.chunks_exact_mut(w * 4).enumerate() {
-                    let line = index * band + r;
-                    let y_row = &luma[line * w..][..w];
-                    let c_row = &chroma[line / 2 * w..][..w];
-                    for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        // 8 bit fixed point: 298 = 1.164 * 256 and so on.
-                        let y = (y_row[x] as i32 - 16) * 298 + 128;
-                        let (u, v) = (c_row[x & !1] as i32 - 128, c_row[x | 1] as i32 - 128);
-                        let channel = |c: i32| (c >> 8).clamp(0, 255) as u8;
-                        pixel[0] = channel(y + 541 * u);
-                        pixel[1] = channel(y - 55 * u - 136 * v);
-                        pixel[2] = channel(y + 459 * v);
-                        pixel[3] = 255;
-                    }
-                }
-            });
-        }
-    });
+    let mut out = Vec::new();
+    nv12_to_bgra(data, width as usize, (width as usize, height as usize), 1, false, &mut out);
     out
 }
 
@@ -558,19 +583,8 @@ mod tests {
         }
     }
 
-    /// Rounding without the C library gives what `round` gives, halves and
-    /// values out of range included.
-    #[test]
-    fn channels_round_like_round() {
-        let mut values: Vec<f32> = (-4000..8000).map(|i| i as f32 / 16.).collect();
-        values.extend([f32::NAN, -1e9, 1e9, 0.49999997, -0.49999997, 254.5, 255.49998, -0.5, 0.5]);
-        for value in values {
-            assert_eq!(channel(value), value.round().clamp(0., 255.) as u8, "{value}");
-        }
-    }
-
-    /// The scaler and converter give what the single pass they replace
-    /// gives, sizes that don't split evenly included.
+    /// The scaler gives what the single pass it replaces gives, and the
+    /// converter all but the same, sizes that don't split evenly included.
     #[test]
     fn match_one_pass() {
         fn scale_once(data: &[u8], width: u32, height: u32, to_width: u32, to_height: u32) -> Vec<u8> {
@@ -640,7 +654,12 @@ mod tests {
                 for size in [(dw, dh), (dw - 1, dh - 1)] {
                     let mut bgra = Vec::new();
                     nv12_to_bgra(&scaled, dw, size, matrix, full_range, &mut bgra);
-                    assert_eq!(bgra, convert_once(&scaled, dw, size, matrix, full_range), "{size:?}");
+                    // Fixed point rounds a value within 2^-16 of a half the other way.
+                    let expected = convert_once(&scaled, dw, size, matrix, full_range);
+                    assert_eq!(bgra.len(), expected.len());
+                    let differ = bgra.iter().zip(&expected).filter(|(a, b)| a.abs_diff(**b) > 0).count();
+                    assert!(bgra.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1), "{size:?}");
+                    assert!(differ * 1000 <= expected.len().max(1000), "{size:?}: {differ} bytes differ");
                 }
             }
         }
