@@ -333,7 +333,9 @@ pub(crate) enum Media {
     /// and `hev1` from other muxers.
     Video { fourcc: [u8; 4], width: u16, height: u16 },
     Audio { codec: AudioCodec, sample_rate: u32, channels: u16 },
-    Subtitle { codec: SubtitleCodec },
+    /// `default`, `forced` and `language` from this crate's own `tsub`
+    /// entry, which Matroska output reads.
+    Subtitle { codec: SubtitleCodec, default: bool, forced: bool, language: Option<String> },
 }
 
 /// One track of an init segment.
@@ -517,7 +519,15 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
         (Media::Audio { codec, sample_rate, channels }, config)
     } else if matches!(&fourcc, b"tx3g" | b"wvtt") {
         let codec = if &fourcc == b"tx3g" { SubtitleCodec::MovText } else { SubtitleCodec::WebVtt };
-        (Media::Subtitle { codec }, Vec::new())
+        (Media::Subtitle { codec, default: false, forced: false, language: None }, Vec::new())
+    } else if &fourcc == b"tsub" {
+        // The format, the flags, then the language and the configuration.
+        let (code, flags) = (*entry.get(16)?, *entry.get(17)?);
+        let boxes = entry.get(18..)?;
+        let language = find(boxes, b"tlng").map(|b| String::from_utf8_lossy(&b[8..]).into_owned());
+        let config = find(boxes, b"tcpr").map_or_else(Vec::new, |b| b[8..].to_vec());
+        let codec = crate::side::codec_of(code);
+        (Media::Subtitle { codec, default: flags & 1 != 0, forced: flags & 2 != 0, language }, config)
     } else {
         let width = u16::from_be_bytes(entry.get(32..34)?.try_into().ok()?);
         let height = u16::from_be_bytes(entry.get(34..36)?.try_into().ok()?);

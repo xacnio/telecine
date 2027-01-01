@@ -33,6 +33,7 @@ mod av1dec;
 mod av1enc;
 mod bit_writer;
 mod bitstream;
+mod chapters;
 #[cfg_attr(windows, allow(dead_code))]
 mod bmp;
 mod clock;
@@ -48,6 +49,7 @@ mod flac;
 mod frame;
 mod gif;
 mod heif;
+mod hls_out;
 mod h264;
 // Headers for VA-API, tested everywhere; the HEVC ones serve the own encoder too.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -121,6 +123,7 @@ mod repair;
 mod resample;
 mod rtmp;
 mod segments;
+mod side;
 mod split;
 // Audio encoders of macOS and Linux, built and tested everywhere.
 #[cfg_attr(windows, allow(dead_code))]
@@ -128,6 +131,7 @@ mod sound_encode;
 mod stream;
 mod subpicture;
 mod subtitle;
+mod subtitle_track;
 #[cfg(test)]
 mod test_signals;
 #[cfg(windows)]
@@ -207,6 +211,7 @@ mod video_decode;
 mod video_reader;
 
 pub use animation::{Animation, AnimationFrame};
+pub use chapters::{chapters, parse_chapters, Chapter};
 pub use codec::{AudioCodec, RateControl, VideoCodec};
 pub use demuxer::{Demuxer, Packet, Track, TrackKind};
 pub use error::{Error, Result};
@@ -223,6 +228,7 @@ pub use split::{Split, SplitPart};
 pub use stream::StreamStats;
 pub use subpicture::{SubtitleDecoder, SubtitleImage, SubtitlePiece};
 pub use subtitle::{parse_subtitles, subtitle_text, Cue, SubtitleCodec};
+pub use subtitle_track::SubtitleTrack;
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use audio_input::{AudioDevice, AudioInput, AudioSource};

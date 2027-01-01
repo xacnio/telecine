@@ -834,7 +834,7 @@ fn matrix(b: &mut Boxes) {
 }
 
 /// `flags`: 1 enabled, 2 in the movie.
-fn tkhd(b: &mut Boxes, track: u32, flags: u32, group: u16, audio: bool, width: u32, height: u32) {
+pub(crate) fn tkhd(b: &mut Boxes, track: u32, flags: u32, group: u16, audio: bool, width: u32, height: u32) {
     let tkhd = b.full(b"tkhd", 0, flags);
     b.u32(0);
     b.u32(0);
@@ -864,7 +864,7 @@ fn mdhd(b: &mut Boxes, timescale: u32) {
     b.close(mdhd);
 }
 
-fn hdlr(b: &mut Boxes, kind: &[u8; 4], name: &str) {
+pub(crate) fn hdlr(b: &mut Boxes, kind: &[u8; 4], name: &str) {
     let hdlr = b.full(b"hdlr", 0, 0);
     b.u32(0);
     b.raw(kind);
@@ -874,7 +874,7 @@ fn hdlr(b: &mut Boxes, kind: &[u8; 4], name: &str) {
     b.close(hdlr);
 }
 
-fn dinf(b: &mut Boxes) {
+pub(crate) fn dinf(b: &mut Boxes) {
     let dinf = b.open(b"dinf");
     let dref = b.full(b"dref", 0, 0);
     b.u32(1);
@@ -885,7 +885,7 @@ fn dinf(b: &mut Boxes) {
     b.close(dinf);
 }
 
-fn empty_tables(b: &mut Boxes) {
+pub(crate) fn empty_tables(b: &mut Boxes) {
     for kind in [b"stts", b"stsc", b"stco"] {
         let table = b.full(kind, 0, 0);
         b.u32(0);
@@ -899,7 +899,7 @@ fn empty_tables(b: &mut Boxes) {
 
 /// An edit list that starts presentation `media_time` into the media; 0
 /// duration means all fragments.
-fn edit(b: &mut Boxes, media_time: u32) {
+pub(crate) fn edit(b: &mut Boxes, media_time: u32) {
     let edts = b.open(b"edts");
     let elst = b.full(b"elst", 0, 0);
     b.u32(1);

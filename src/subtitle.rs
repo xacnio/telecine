@@ -91,7 +91,7 @@ pub fn subtitle_text(codec: SubtitleCodec, data: &[u8]) -> String {
 }
 
 /// Whether `data` reads as MP4 boxes that fill it exactly.
-fn is_boxes(data: &[u8]) -> bool {
+pub(crate) fn is_boxes(data: &[u8]) -> bool {
     let mut at = 0;
     while at + 8 <= data.len() {
         let size = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize;
@@ -103,7 +103,7 @@ fn is_boxes(data: &[u8]) -> bool {
     at == data.len() && !data.is_empty()
 }
 
-fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+pub(crate) fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut at = 0;
     std::iter::from_fn(move || {
         let head = data.get(at..at + 8)?;
@@ -197,7 +197,7 @@ pub fn parse_subtitles(text: &str) -> Vec<Cue> {
 }
 
 /// `hh:mm:ss,mmm`, `hh:mm:ss.mmm` or `mm:ss.mmm`.
-fn cue_time(text: &str) -> Option<i64> {
+pub(crate) fn cue_time(text: &str) -> Option<i64> {
     let (clock, fraction) = text.rsplit_once([',', '.'])?;
     let mut seconds = 0i64;
     for part in clock.split(':') {

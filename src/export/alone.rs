@@ -48,7 +48,8 @@ impl Export {
         let mut tracks = audio::Tracks::open(planned, &settings, length)?;
 
         let outputs = Outputs::new(Some(self.target.clone()), container, None, None)?;
-        let outputs = Arc::new(Mutex::new(outputs.with_metadata(self.file_metadata())));
+        let outputs = outputs.with_metadata(self.file_metadata()).with_side(&self.side(start, end));
+        let outputs = Arc::new(Mutex::new(outputs));
         let stats = Arc::new(MuxStats::default());
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(256);
         let writer = {

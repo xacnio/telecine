@@ -64,6 +64,9 @@ fn keyframe_size(codec: VideoCodec, frame: &[u8]) -> Option<(u32, u32)> {
 struct MkvTrack {
     /// In nanoseconds, 0 when the file doesn't say.
     default_duration: u64,
+    /// WebM's WebVTT: each block's cue identifier and settings lines go
+    /// before its text, and are left out.
+    vtt_lines: bool,
     /// VP8 or VP9 waiting for a keyframe to learn the size.
     size_later: Option<VideoCodec>,
     sample_rate: u32,
@@ -458,6 +461,7 @@ impl Mkv {
             };
             let track = MkvTrack {
                 default_duration,
+                vtt_lines: codec.starts_with("D_WEBVTT"),
                 size_later,
                 sample_rate,
                 audio,
@@ -568,9 +572,13 @@ impl Mkv {
             if key {
                 self.keys.note(number, pts, self.cluster_at);
             }
+            let data = match track.vtt_lines {
+                true => frame.splitn(3, |&b| b == b'\n').nth(2).unwrap_or_default().to_vec(),
+                false => frame.to_vec(),
+            };
             queue.push_back(Packet {
                 track: number,
-                data: frame.to_vec(),
+                data,
                 pts,
                 dts: pts,
                 duration: length,
@@ -710,6 +718,7 @@ mod tests {
         let mut mkv = Mkv { scale: 1_000_000, ..Default::default() };
         let delay = 65_000;
         let track = MkvTrack {
+            vtt_lines: false,
             default_duration: 20_000_000,
             size_later: None,
             sample_rate: 48_000,

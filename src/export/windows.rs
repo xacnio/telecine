@@ -102,7 +102,8 @@ impl Export {
         };
 
         let outputs = Outputs::new(Some(self.target.clone()), container, None, None)?;
-        let outputs = Arc::new(Mutex::new(outputs.with_metadata(self.file_metadata())));
+        let outputs = outputs.with_metadata(self.file_metadata()).with_side(&self.side(start, end));
+        let outputs = Arc::new(Mutex::new(outputs));
         let stats = Arc::new(MuxStats {
             bytes: AtomicU64::new(0),
             video_samples: AtomicU64::new(0),

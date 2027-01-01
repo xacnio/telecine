@@ -9,6 +9,7 @@ use std::path::Path;
 use crate::clock::HNS_PER_SEC;
 use crate::demux::{self, Media, TrackInfo};
 use crate::codec::AudioCodec;
+use crate::subtitle::SubtitleCodec;
 use crate::error::{Error, Result};
 use crate::mux::VIDEO_TRACK;
 use crate::output::Fragment;
@@ -47,13 +48,13 @@ fn size_width(value: u64) -> usize {
     (1..8).find(|&w| value < (1 << (7 * w)) - 1).unwrap_or(8)
 }
 
-fn element(out: &mut Vec<u8>, kind: u32, body: &[u8]) {
+pub(crate) fn element(out: &mut Vec<u8>, kind: u32, body: &[u8]) {
     id(out, kind);
     size(out, body.len() as u64, size_width(body.len() as u64));
     out.extend_from_slice(body);
 }
 
-fn uint(out: &mut Vec<u8>, kind: u32, value: u64) {
+pub(crate) fn uint(out: &mut Vec<u8>, kind: u32, value: u64) {
     let bytes = value.to_be_bytes();
     let skip = bytes.iter().position(|&b| b != 0).unwrap_or(7);
     element(out, kind, &bytes[skip..]);
@@ -63,11 +64,11 @@ fn float(out: &mut Vec<u8>, kind: u32, value: f64) {
     element(out, kind, &value.to_be_bytes());
 }
 
-fn text(out: &mut Vec<u8>, kind: u32, value: &str) {
+pub(crate) fn text(out: &mut Vec<u8>, kind: u32, value: &str) {
     element(out, kind, value.as_bytes());
 }
 
-fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
+fn tracks_element(tracks: &[TrackInfo], webm: bool) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     let mut default_audio = true;
     for (i, track) in tracks.iter().enumerate() {
@@ -118,7 +119,36 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
                 element(&mut video, 0x55B0, &colour);
                 element(&mut entry, 0xE0, &video);
             }
-            Media::Subtitle { .. } => return Err(Error::Unsupported("subtitles in Matroska output".into())),
+            Media::Subtitle { codec, default, forced, language } => {
+                uint(&mut entry, 0x83, 0x11);
+                // WebVTT as WebM has it, which Matroska readers take too.
+                let id = match codec {
+                    SubtitleCodec::WebVtt => "D_WEBVTT/SUBTITLES",
+                    SubtitleCodec::Ass => "S_TEXT/ASS",
+                    SubtitleCodec::Pgs => "S_HDMV/PGS",
+                    SubtitleCodec::VobSub => "S_VOBSUB",
+                    SubtitleCodec::Dvb => "S_DVBSUB",
+                    _ => "S_TEXT/UTF8",
+                };
+                text(&mut entry, 0x86, id);
+                if !track.config.is_empty() && *codec != SubtitleCodec::WebVtt {
+                    element(&mut entry, 0x63A2, &track.config);
+                }
+                uint(&mut entry, 0x88, *default as u64);
+                if *forced {
+                    uint(&mut entry, 0x55AA, 1);
+                }
+                match language.as_deref() {
+                    Some(code) if code.len() == 3 && code.bytes().all(|c| c.is_ascii_lowercase()) => {
+                        text(&mut entry, 0x22B59C, code)
+                    }
+                    Some(code) if !webm => {
+                        text(&mut entry, 0x22B59C, "und");
+                        text(&mut entry, 0x22B59D, code);
+                    }
+                    _ => text(&mut entry, 0x22B59C, "und"),
+                }
+            }
             Media::Audio { codec, sample_rate, channels } => {
                 uint(&mut entry, 0x83, 2);
                 match codec {
@@ -262,10 +292,12 @@ impl MkvSink {
         let fits_webm = |t: &TrackInfo| match &t.media {
             Media::Video { fourcc, .. } => matches!(fourcc, b"av01" | b"vp08" | b"vp09"),
             Media::Audio { codec, .. } => matches!(codec, AudioCodec::Opus | AudioCodec::Vorbis),
-            Media::Subtitle { .. } => false,
+            Media::Subtitle { codec, .. } => *codec == SubtitleCodec::WebVtt,
         };
         if webm && !tracks.iter().all(fits_webm) {
-            return Err(Error::Unsupported("WebM carries AV1, VP8 or VP9 video and Opus or Vorbis sound only".into()));
+            return Err(Error::Unsupported(
+                "WebM carries AV1, VP8 or VP9 video, Opus or Vorbis sound and WebVTT subtitles only".into(),
+            ));
         }
         let mut head = Vec::new();
         let mut ebml = Vec::new();
@@ -303,12 +335,14 @@ impl MkvSink {
         head.extend_from_slice(&info);
 
         let tracks_at = head.len() as u64;
-        head.extend_from_slice(&tracks_element(&tracks)?);
+        head.extend_from_slice(&tracks_element(&tracks, webm)?);
         head.extend_from_slice(&tags_element(&metadata));
         // WebM has no attachments.
         if !webm {
             head.extend_from_slice(&attachments_element(crate::metadata::cover_from_init(init).as_deref()));
         }
+        let chapters = demux::find(init, b"moov").map_or_else(Vec::new, |moov| crate::chapters::from_moov(&moov[8..]));
+        head.extend_from_slice(&crate::chapters::matroska_element(&chapters));
 
         let mut out = BufWriter::with_capacity(4 << 20, File::create(path)?);
         out.write_all(&head)?;
@@ -342,9 +376,13 @@ impl MkvSink {
         let runs = demux::runs(&data[..fragment.moof_len])
             .ok_or(Error::Unsupported("a fragment this crate can't read".into()))?;
 
-        // (decode time, presentation ms, track number, key, bytes) per sample. Blocks
-        // carry presentation times but must stay in decode order.
+        // (decode time, presentation ms, track number, key, bytes, duration ms,
+        // WebVTT) per sample. Blocks carry presentation times but must stay in
+        // decode order.
         let mut blocks = Vec::new();
+        let vtt: Vec<usize> = (0..self.tracks.len())
+            .filter(|&i| matches!(self.tracks[i].media, Media::Subtitle { codec: SubtitleCodec::WebVtt, .. }))
+            .collect();
         for run in &runs {
             let Some(index) = self.tracks.iter().position(|t| t.id == run.track) else { continue };
             let track = &self.tracks[index];
@@ -359,19 +397,32 @@ impl MkvSink {
                 Media::Video { fourcc, .. } if crate::prores::is_prores(fourcc) => 8,
                 _ => 0,
             };
+            // Subtitles: each sample its length in milliseconds and the packet;
+            // the gaps between them are empty.
+            let subtitle = matches!(track.media, Media::Subtitle { .. });
             for sample in &run.samples {
                 let pts = time + sample.offset as i128 - shift;
                 let ms = ((pts * HNS_PER_SEC as i128 / scale) as i64 - base).div_euclid(10_000);
                 let decode = (time * HNS_PER_SEC as i128 / scale) as i64;
                 let end = ((time + sample.duration as i128 - track.delay as i128) * HNS_PER_SEC as i128 / scale) as i64;
-                self.end_ms = self.end_ms.max((end - base) / 10_000);
+                if !subtitle {
+                    self.end_ms = self.end_ms.max((end - base) / 10_000);
+                }
                 let bytes = data
                     .get(at..at + sample.size as usize)
                     .ok_or(Error::Unsupported("a fragment shorter than its samples".into()))?;
-                let bytes = bytes.get(skip..).unwrap_or_default();
-                blocks.push((decode, ms, index as u8 + 1, sample.key, bytes));
                 at += sample.size as usize;
                 time += sample.duration as i128;
+                let bytes = bytes.get(skip..).unwrap_or_default();
+                if subtitle {
+                    if bytes.len() > 4 {
+                        let length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as u64;
+                        let is_vtt = vtt.contains(&index);
+                        blocks.push((decode, ms, index as u8 + 1, true, &bytes[4..], Some(length), is_vtt));
+                    }
+                    continue;
+                }
+                blocks.push((decode, ms, index as u8 + 1, sample.key, bytes, None, false));
             }
         }
         if blocks.is_empty() {
@@ -383,8 +434,24 @@ impl MkvSink {
         let mut body = std::mem::take(&mut self.block);
         body.clear();
         uint(&mut body, 0xE7, cluster_time as u64);
-        for (_, ms, track, key, bytes) in blocks {
+        for (_, ms, track, key, bytes, length, vtt) in blocks {
             let relative = (ms - cluster_time).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+            if let Some(length) = length.filter(|&l| l > 0) {
+                // A block group, for its duration. WebVTT's cue identifier
+                // and settings lines, empty, go before the text.
+                let lines: &[u8] = if vtt { b"\n\n" } else { b"" };
+                let mut group = Vec::with_capacity(bytes.len() + 16);
+                id(&mut group, 0xA1);
+                size(&mut group, (lines.len() + bytes.len()) as u64 + 4, 8);
+                group.push(0x80 | track);
+                group.extend_from_slice(&relative.to_be_bytes());
+                group.push(0);
+                group.extend_from_slice(lines);
+                group.extend_from_slice(bytes);
+                uint(&mut group, 0x9B, length);
+                element(&mut body, 0xA0, &group);
+                continue;
+            }
             id(&mut body, 0xA3);
             size(&mut body, bytes.len() as u64 + 4, 8);
             body.push(0x80 | track);

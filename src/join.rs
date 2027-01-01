@@ -26,7 +26,7 @@ fn shape(init: &[u8]) -> Option<Vec<(u32, String)>> {
                 let format = match &t.media {
                     Media::Video { fourcc, .. } => String::from_utf8_lossy(fourcc).into_owned(),
                     Media::Audio { codec, .. } => format!("{codec:?}"),
-                    Media::Subtitle { codec } => format!("{codec:?}"),
+                    Media::Subtitle { codec, .. } => format!("{codec:?}"),
                 };
                 (t.id, format)
             })

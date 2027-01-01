@@ -13,6 +13,7 @@ use crate::output::Fragment;
 
 const PACKET: usize = 188;
 const PMT_PID: u16 = 0x1000;
+const SDT_PID: u16 = 0x0011;
 const FIRST_PID: u16 = 0x100;
 /// Where times start, 90 kHz: room for B-frames and audio priming before 0.
 const START: i64 = 126_000;
@@ -68,6 +69,10 @@ pub(crate) struct TsSink {
     pat: Vec<u8>,
     pmt: Vec<u8>,
     tables_counter: (u8, u8),
+    /// The service description, naming the program after the title; empty
+    /// without one.
+    sdt: Vec<u8>,
+    sdt_counter: u8,
     /// Subtracted from every time, 100 ns.
     base: Option<i64>,
     buffer: Vec<u8>,
@@ -87,6 +92,12 @@ impl TsSink {
             .map_or(FIRST_PID, |(_, s)| s.pid);
         let pat = section(0, 1, &[0, 1, 0xE0 | (PMT_PID >> 8) as u8, PMT_PID as u8]);
         let pmt = pmt(&streams, pcr_pid);
+        let tags = crate::metadata::from_init(init);
+        let tag = |key: &str| tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        let sdt = match (tag("title").or(tag("service_name")), tag("service_provider")) {
+            (None, None) => Vec::new(),
+            (name, provider) => sdt(provider.unwrap_or("telecine"), name.unwrap_or("")),
+        };
         Ok(Self {
             out: BufWriter::with_capacity(4 << 20, File::create(path)?),
             offset: 0,
@@ -95,6 +106,8 @@ impl TsSink {
             pat,
             pmt,
             tables_counter: (0, 0),
+            sdt,
+            sdt_counter: 0,
             base: None,
             buffer: Vec::new(),
         })
@@ -156,6 +169,10 @@ impl TsSink {
         let mut out = std::mem::take(&mut self.buffer);
         out.clear();
         let (pat, pmt) = (self.pat.clone(), self.pmt.clone());
+        // The service description first, so a reader has the name by the program map.
+        if !self.sdt.is_empty() {
+            packets(&mut out, SDT_PID, &mut self.sdt_counter, &self.sdt, None, false);
+        }
         let counter = &mut self.tables_counter;
         packets(&mut out, 0, &mut counter.0, &pat, None, false);
         packets(&mut out, PMT_PID, &mut counter.1, &pmt, None, false);
@@ -190,6 +207,20 @@ impl TsSink {
     pub fn finish(mut self) -> Result<u64> {
         self.out.flush()?;
         Ok(self.offset)
+    }
+
+    /// Writes what is buffered to the disk.
+    pub fn flush(&mut self) -> Result<()> {
+        self.out.flush()?;
+        self.out.get_ref().sync_all()?;
+        Ok(())
+    }
+
+    /// Goes on in a new file, on the same timeline, as HLS segments do.
+    pub fn next_file(&mut self, path: &Path) -> Result<()> {
+        self.flush()?;
+        self.out = BufWriter::with_capacity(4 << 20, File::create(path)?);
+        Ok(())
     }
 }
 
@@ -502,6 +533,63 @@ fn section(table: u8, id: u16, body: &[u8]) -> Vec<u8> {
     s
 }
 
+/// A service description section (DVB) naming the one program: a digital
+/// television service of `provider` called `name`.
+fn sdt(provider: &str, name: &str) -> Vec<u8> {
+    // DVB text: UTF-8 says so with a first byte of 0x15.
+    let dvb = |text: &str| -> Vec<u8> {
+        let mut out = if text.is_ascii() { Vec::new() } else { vec![0x15] };
+        out.extend_from_slice(text.as_bytes());
+        out.truncate(200);
+        out
+    };
+    let (provider, name) = (dvb(provider), dvb(name));
+    let mut descriptor = vec![0x48, (3 + provider.len() + name.len()) as u8, 0x01, provider.len() as u8];
+    descriptor.extend_from_slice(&provider);
+    descriptor.push(name.len() as u8);
+    descriptor.extend_from_slice(&name);
+    // The original network, then the service: its number, no EIT, running.
+    let mut body = vec![0xff, 0x01, 0xff, 0, 1, 0xfc];
+    body.push(0x80 | (descriptor.len() >> 8) as u8);
+    body.push(descriptor.len() as u8);
+    body.extend_from_slice(&descriptor);
+    section(0x42, 1, &body)
+}
+
+/// The provider and the service name of a service description section.
+pub(crate) fn read_sdt(section: &[u8]) -> Option<(String, String)> {
+    let end = section.len().checked_sub(4)?;
+    let mut at = 11;
+    while at + 5 <= end {
+        let length = (u16::from_be_bytes([section[at + 3], section[at + 4]]) & 0xfff) as usize;
+        let descriptors = section.get(at + 5..(at + 5 + length).min(end))?;
+        let mut d = 0;
+        while d + 2 <= descriptors.len() {
+            let (tag, len) = (descriptors[d], descriptors[d + 1] as usize);
+            let body = descriptors.get(d + 2..d + 2 + len)?;
+            if tag == 0x48 && body.len() >= 2 {
+                let provider_len = body[1] as usize;
+                let provider = body.get(2..2 + provider_len)?;
+                let name_len = *body.get(2 + provider_len)? as usize;
+                let name = body.get(3 + provider_len..3 + provider_len + name_len)?;
+                return Some((dvb_text(provider), dvb_text(name)));
+            }
+            d += 2 + len;
+        }
+        at += 5 + length;
+    }
+    None
+}
+
+/// DVB text: UTF-8 after 0x15, else taken as Latin-1.
+fn dvb_text(bytes: &[u8]) -> String {
+    match bytes {
+        [0x15, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [first, rest @ ..] if *first < 0x20 => rest.iter().map(|&b| b as char).collect(),
+        _ => bytes.iter().map(|&b| b as char).collect(),
+    }
+}
+
 /// The MPEG-2 CRC-32.
 pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -606,6 +694,9 @@ mod tests {
         // The PAT ffmpeg writes for one program on PID 0x1000.
         let pat = section(0, 1, &[0, 1, 0xF0, 0]);
         assert_eq!(pat.len(), 17);
+        let sdt = sdt("telecine", "Tür");
+        assert_eq!(crc32(&sdt[1..]), 0);
+        assert_eq!(read_sdt(&sdt[1..]), Some(("telecine".into(), "Tür".into())));
         assert_eq!(crc32(&pat[1..]), 0);
     }
 

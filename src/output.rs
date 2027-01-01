@@ -17,6 +17,8 @@ use crate::error::{Error, Result};
 use crate::mux::{mfra, AudioTrack, VIDEO_TRACK};
 use crate::mkv::MkvSink;
 use crate::ts::TsSink;
+use crate::hls_out::HlsSink;
+use crate::side::{Side, SideWriter};
 use crate::remux;
 use crate::segments::{self, DiskRing};
 use crate::stream::{Stream, StreamInfo, StreamStats};
@@ -146,10 +148,21 @@ pub(crate) enum FileSink {
     Mp4(Mp4File),
     Mkv(MkvSink),
     Ts(TsSink),
+    /// An HLS playlist and its segments.
+    Hls(HlsSink),
 }
 
 impl FileSink {
     pub fn create(path: &Path, init: &[u8], container: Container) -> Result<Self> {
+        Self::create_segmented(path, init, container, None)
+    }
+
+    /// Like [`FileSink::create`]; a playlist (`.m3u8`) gets segments of
+    /// `segment` (100 ns), 6 s by default.
+    pub fn create_segmented(path: &Path, init: &[u8], container: Container, segment: Option<i64>) -> Result<Self> {
+        if crate::hls_out::is_playlist(path) {
+            return Ok(Self::Hls(HlsSink::create(path, init, container, segment)?));
+        }
         Ok(match container {
             Container::Mkv => Self::Mkv(MkvSink::create(path, init, false)?),
             Container::WebM => Self::Mkv(MkvSink::create(path, init, true)?),
@@ -163,6 +176,7 @@ impl FileSink {
             Self::Mp4(file) => file.bytes(),
             Self::Mkv(file) => file.bytes(),
             Self::Ts(file) => file.bytes(),
+            Self::Hls(file) => file.bytes(),
         }
     }
 
@@ -171,6 +185,7 @@ impl FileSink {
             Self::Mp4(file) => file.fragment(fragment),
             Self::Mkv(file) => file.fragment(fragment, &fragment.data),
             Self::Ts(file) => file.fragment(fragment, &fragment.data),
+            Self::Hls(file) => file.fragment(fragment, &fragment.data),
         }
     }
 
@@ -188,6 +203,11 @@ impl FileSink {
                 mdat.read_to_end(&mut data)?;
                 file.fragment(fragment, &data)
             }
+            Self::Hls(file) => {
+                let mut data = fragment.data[..fragment.moof_len].to_vec();
+                mdat.read_to_end(&mut data)?;
+                file.fragment(fragment, &data)
+            }
         }
     }
 
@@ -196,6 +216,7 @@ impl FileSink {
             Self::Mp4(file) => file.finish(),
             Self::Mkv(file) => file.finish(),
             Self::Ts(file) => file.finish(),
+            Self::Hls(file) => file.finish(),
         }
     }
 }
@@ -441,6 +462,10 @@ pub(crate) struct Outputs {
     metadata: Vec<(String, String)>,
     /// A cover picture written into files.
     cover: Option<Vec<u8>>,
+    /// Subtitle tracks and chapters written into files.
+    side: SideWriter,
+    /// HLS segment length, 100 ns.
+    segment: Option<i64>,
 }
 
 impl Outputs {
@@ -466,7 +491,22 @@ impl Outputs {
             ended_stream: None,
             metadata: Vec::new(),
             cover: None,
+            side: SideWriter::default(),
+            segment: None,
         })
+    }
+
+    /// Subtitle tracks and chapters for the files, where the container
+    /// carries them; none go into an HLS playlist's segments.
+    pub fn with_side(mut self, side: &Side) -> Self {
+        let playlist = self.pending.as_deref().is_some_and(crate::hls_out::is_playlist);
+        let mut side = side.clone();
+        if playlist {
+            (side.subtitles, side.chapters) = (Vec::new(), Vec::new());
+        }
+        self.side = SideWriter::new(&side, self.container);
+        self.segment = side.hls_segment.map(|d| (d.as_nanos() / 100).min(i64::MAX as u128) as i64);
+        self
     }
 
     /// Tags for the files, and a cover picture, in the init segment's `moov`.
@@ -481,6 +521,7 @@ impl Outputs {
             (true, None) => data,
             (_, cover) => crate::metadata::with_tags_and_cover(&data, &self.metadata, cover.as_deref()),
         };
+        let data = if self.side.is_empty() { data } else { self.side.init(&data) };
         self.init = Some(Arc::new(data));
         if let Some(path) = self.pending.take() {
             self.open(&path)?;
@@ -490,11 +531,12 @@ impl Outputs {
 
     fn open(&mut self, path: &Path) -> Result<()> {
         let init = self.init.as_ref().expect("init segment");
-        self.file = Some(FileSink::create(path, init, self.container)?);
+        self.file = Some(FileSink::create_segmented(path, init, self.container, self.segment)?);
         Ok(())
     }
 
-    pub fn fragment(&mut self, fragment: Fragment) -> Result<()> {
+    pub fn fragment(&mut self, mut fragment: Fragment) -> Result<()> {
+        self.side.fragment(&mut fragment);
         if let Some(file) = &mut self.file {
             file.fragment(&fragment)?;
         }

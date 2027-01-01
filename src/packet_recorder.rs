@@ -37,6 +37,7 @@ pub struct PacketRecorderBuilder {
     trim: i64,
     metadata: Vec<(String, String)>,
     cover: Option<Vec<u8>>,
+    side: crate::side::Side,
 }
 
 impl PacketRecorderBuilder {
@@ -99,7 +100,9 @@ impl PacketRecorderBuilder {
 
     /// Tags the file with `key` set to `value`, such as `title` or
     /// `comment`, in an MP4's or MOV's `udta` and a Matroska file's tags;
-    /// an empty value takes the key out again. Keys are lowercase; see
+    /// MPEG-TS keeps the title as its service's name, with `service_provider`
+    /// as the provider. An empty value takes the key out again. Keys are
+    /// lowercase; see
     /// [`Demuxer::metadata`](crate::Demuxer::metadata).
     pub fn metadata(mut self, key: &str, value: &str) -> Self {
         crate::metadata::set(&mut self.metadata, key, value);
@@ -111,6 +114,34 @@ impl PacketRecorderBuilder {
     /// Matroska. WebM and MPEG-TS have no place for one.
     pub fn cover(mut self, picture: &[u8]) -> Self {
         self.cover = (!picture.is_empty()).then(|| picture.to_vec());
+        self
+    }
+
+    /// Adds a subtitle track to the file, its times from where the file
+    /// plays (the first keyframe, or the [`trim`](Self::trim) point).
+    /// Matroska takes every format, WebM WebVTT (text turned into it), MP4
+    /// and MOV text as 3GPP timed text; a track the container can't carry,
+    /// or any in MPEG-TS or an HLS playlist, is left out. Subtitles that
+    /// start after the video ends are left out.
+    pub fn subtitle(mut self, track: crate::SubtitleTrack) -> Self {
+        self.side.subtitles.push(track);
+        self
+    }
+
+    /// Chapters for an MP4, MOV, Matroska or WebM file, their times from
+    /// where the file plays.
+    pub fn chapters(mut self, chapters: impl IntoIterator<Item = crate::Chapter>) -> Self {
+        self.side.chapters = chapters.into_iter().collect();
+        self
+    }
+
+    /// For a file ending in `.m3u8`, an HLS playlist: how long its segments
+    /// are at least, cut at the keyframe that reaches it; 6 s by default.
+    /// Segments are MPEG-TS for [`Container::Ts`] and fragmented MP4 for
+    /// [`Container::Mp4Fragmented`], named after the playlist: `stream0.ts`,
+    /// `stream1.ts`, or `stream_init.mp4` and `stream0.m4s`.
+    pub fn hls_segment(mut self, length: Duration) -> Self {
+        self.side.hls_segment = Some(length);
         self
     }
 
@@ -154,8 +185,10 @@ impl PacketRecorderBuilder {
         if let Some(&track) = self.stream_tracks.iter().find(|&&t| t >= audio.len().max(1)) {
             return Err(Error::Unsupported(format!("no audio track {track} to stream")));
         }
+        let side = crate::side::Side { trim: self.trim, ..self.side.clone() };
         let mut outputs = Outputs::new(self.path.clone(), self.container, self.replay_secs, self.replay_dir.as_deref())?
-            .with_metadata(FileTags { tags: self.metadata.clone(), cover: self.cover.clone() });
+            .with_metadata(FileTags { tags: self.metadata.clone(), cover: self.cover.clone() })
+            .with_side(&side);
         if let Some(url) = &self.stream {
             outputs.start_stream(Stream::connect(url, codec, self.fps, self.stream_tracks.clone(), self.stream_attempts)?)?;
         }
@@ -311,6 +344,7 @@ impl PacketRecorder {
             trim: 0,
             metadata: Vec::new(),
             cover: None,
+            side: crate::side::Side::default(),
         }
     }
 

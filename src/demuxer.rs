@@ -331,11 +331,13 @@ impl<R: Read> Demuxer<R> {
     /// keys (`title`, `artist`, `comment`, `date`, `encoder`, ...): from the
     /// `udta` of MP4 and MOV (iTunes-style items, QuickTime keys and user
     /// data), from the segment title and the tags of Matroska and WebM for
-    /// the whole file. Empty for other formats.
+    /// the whole file; an MPEG-TS service's name (as `title`) and provider
+    /// (`service_provider`). Empty for other formats.
     pub fn metadata(&self) -> &[(String, String)] {
         match &self.format {
             Format::Mp4(mp4) => &mp4.metadata,
             Format::Mkv(mkv) => &mkv.metadata,
+            Format::Ts(ts) => &ts.metadata,
             _ => &[],
         }
     }
@@ -1140,6 +1142,8 @@ struct Ts {
     /// opened whole.
     duration: Option<i64>,
     keys: Keys,
+    /// The service's name and provider, from the SDT.
+    metadata: Vec<(String, String)>,
 }
 
 impl Ts {
@@ -1203,7 +1207,7 @@ impl Ts {
             return;
         }
         let payload = &p[at..];
-        if pid == 0 || Some(pid) == self.pmt_pid {
+        if pid == 0 || pid == 0x11 || Some(pid) == self.pmt_pid {
             self.section(pid, start, payload, tracks);
             return;
         }
@@ -1713,6 +1717,13 @@ impl Ts {
             let section: Vec<u8> = data.drain(..len).collect();
             match (pid, section[0]) {
                 (0, 0) => self.pat(&section),
+                // The service's name as the title.
+                (0x11, 0x42) => {
+                    if let Some((provider, name)) = crate::ts::read_sdt(&section) {
+                        crate::metadata::set(&mut self.metadata, "title", &name);
+                        crate::metadata::set(&mut self.metadata, "service_provider", &provider);
+                    }
+                }
                 (_, 2) => self.pmt(&section, tracks),
                 _ => {}
             }
@@ -1871,11 +1882,11 @@ struct Mp4Track {
 /// One sample, placed from the start of its `moof`, or of the file for
 /// a `moov`'s table.
 #[derive(Clone)]
-struct Placed {
+pub(crate) struct Placed {
     track: u32,
-    offset: u64,
-    size: u32,
-    dts: u64,
+    pub offset: u64,
+    pub size: u32,
+    pub dts: u64,
     duration: u32,
     composition: i32,
     key: bool,
@@ -2103,7 +2114,7 @@ impl Mp4 {
                     (TrackKind::Video { codec, width, height }, Some(codec))
                 }
                 Media::Audio { codec, sample_rate, channels } => (TrackKind::Audio { codec, sample_rate, channels }, None),
-                Media::Subtitle { codec } => (TrackKind::Subtitle { codec }, None),
+                Media::Subtitle { codec, .. } => (TrackKind::Subtitle { codec }, None),
             };
             let audio = matches!(kind, TrackKind::Audio { .. });
             // PCM that QuickTime lists frame by frame is read a chunk at a time.
@@ -2298,7 +2309,7 @@ fn movie_duration(moov: &[u8]) -> Option<i64> {
 /// The samples a `moov` lists for a track. `frame`: bytes of a PCM
 /// frame, for PCM tracks; their samples of single frames are joined up
 /// within each chunk.
-fn sample_table(trak: &[u8], track: u32, frame: u32) -> Vec<Placed> {
+pub(crate) fn sample_table(trak: &[u8], track: u32, frame: u32) -> Vec<Placed> {
     let stbl = find(trak, b"mdia")
         .and_then(|mdia| find(&mdia[8..], b"minf"))
         .and_then(|minf| find(&minf[8..], b"stbl"))

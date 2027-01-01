@@ -103,6 +103,11 @@ pub struct Export {
     loops: u32,
     /// Bytes of output frames held at once when playing backwards.
     reverse_budget: usize,
+    subtitles: Vec<crate::SubtitleTrack>,
+    keep_subtitles: bool,
+    chapters: Option<Vec<crate::Chapter>>,
+    keep_chapters: bool,
+    hls_segment: Option<Duration>,
 }
 
 /// Bytes of frames an export playing backwards holds at once.
@@ -299,6 +304,11 @@ impl Export {
             reverse: false,
             loops: 1,
             reverse_budget: REVERSE_BUDGET,
+            subtitles: Vec::new(),
+            keep_subtitles: true,
+            chapters: None,
+            keep_chapters: true,
+            hls_segment: None,
         }
     }
 
@@ -622,7 +632,8 @@ impl Export {
     /// Tags the file with `key` set to `value`, such as `title` or `comment`,
     /// over the source's tags, which are kept; an empty value takes the key
     /// out. MP4 and MOV keep tags in their `udta`, Matroska and WebM in their
-    /// title and tags; MPEG-TS keeps none. Keys are lowercase; see
+    /// title and tags; MPEG-TS keeps the title alone, as its service's name
+    /// (and `service_provider` as the provider). Keys are lowercase; see
     /// [`Demuxer::metadata`](crate::Demuxer::metadata).
     pub fn metadata(mut self, key: &str, value: &str) -> Self {
         let key = crate::metadata::key(key);
@@ -649,6 +660,77 @@ impl Export {
     pub fn cover(mut self, picture: Vec<u8>) -> Self {
         self.cover = (!picture.is_empty()).then_some(picture);
         self
+    }
+
+    /// Adds a subtitle track, its times on the source's timeline, so a
+    /// [`range`](Self::range) cuts it like the source's own. The source's
+    /// subtitle tracks are kept too, unless [`no_subtitles`](Self::no_subtitles);
+    /// see [`PacketRecorderBuilder::subtitle`](crate::PacketRecorderBuilder::subtitle)
+    /// for the formats each container takes.
+    pub fn subtitle(mut self, track: crate::SubtitleTrack) -> Self {
+        self.subtitles.push(track);
+        self
+    }
+
+    /// Leaves out the source's subtitle tracks, which are kept by default
+    /// where the container carries them.
+    pub fn no_subtitles(mut self) -> Self {
+        self.keep_subtitles = false;
+        self
+    }
+
+    /// Sets the chapters, their times on the source's timeline, in place of
+    /// the source's; the [`range`](Self::range) cuts them. MP4, MOV,
+    /// Matroska and WebM keep chapters.
+    pub fn chapters(mut self, chapters: impl IntoIterator<Item = crate::Chapter>) -> Self {
+        self.chapters = Some(chapters.into_iter().collect());
+        self
+    }
+
+    /// Leaves out the source's chapters, which are kept by default.
+    pub fn no_chapters(mut self) -> Self {
+        self.keep_chapters = false;
+        self
+    }
+
+    /// For a target ending in `.m3u8`, an HLS playlist with MPEG-TS
+    /// segments (fragmented MP4 ones with
+    /// [`container`](Self::container)`(Container::Mp4Fragmented)`): how long
+    /// the segments are at least, cut at keyframes; 6 s by default. See
+    /// [`PacketRecorderBuilder::hls_segment`](crate::PacketRecorderBuilder::hls_segment).
+    pub fn hls_segment(mut self, length: Duration) -> Self {
+        self.hls_segment = Some(length);
+        self
+    }
+
+    /// The subtitles and chapters of an output of the source from `start`
+    /// to `end` (100 ns from its first frame).
+    fn side(&self, start: i64, end: i64) -> crate::side::Side {
+        let mut subtitles = Vec::new();
+        if self.keep_subtitles {
+            subtitles = crate::SubtitleTrack::from_file(&self.source).unwrap_or_default();
+        }
+        subtitles.extend(self.subtitles.iter().cloned());
+        for track in &mut subtitles {
+            track.clip(start, end);
+            if self.reverse {
+                track.reverse(end - start);
+            }
+            track.repeat(end - start, self.loops);
+            track.speed(self.speed);
+        }
+        let mut chapters = match (&self.chapters, self.keep_chapters) {
+            (Some(given), _) => given.clone(),
+            (None, true) => crate::chapters(&self.source).unwrap_or_default(),
+            (None, false) => Vec::new(),
+        };
+        chapters = crate::chapters::cut(&chapters, start, end);
+        if self.reverse {
+            chapters = crate::chapters::reverse(&chapters, end - start);
+        }
+        chapters = crate::chapters::repeat(&chapters, end - start, self.loops);
+        crate::chapters::speed(&mut chapters, self.speed);
+        crate::side::Side { subtitles, chapters, trim: 0, hls_segment: self.hls_segment }
     }
 
     /// The tags and cover the file gets: the source's unless stripped, then
@@ -828,6 +910,8 @@ fn container_for(path: &Path) -> Result<Container> {
         Some("webm") => Ok(Container::WebM),
         Some("ts" | "m2ts" | "mts") => Ok(Container::Ts),
         Some("mov") => Ok(Container::Mov),
+        // An HLS playlist of MPEG-TS segments.
+        Some("m3u8") => Ok(Container::Ts),
         _ => Err(Error::Unsupported(format!("no container for {}; give one with Export::container", path.display()))),
     }
 }
