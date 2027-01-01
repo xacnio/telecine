@@ -60,6 +60,10 @@ struct MkvTrack {
     /// delay, Layer III's 529 samples. Vorbis's codec delay is the first
     /// block's, which gives no sound: its packets are moved back by it.
     decoder_delay: i64,
+    /// 100 ns every packet is moved back by: Vorbis's codec delay, and that
+    /// of codecs whose decoders know of no priming (AAC, AC-3), whose sound
+    /// then starts at 0.
+    shift: i64,
     /// Where the next audio frame starts, counted from the frames before,
     /// which block times round.
     flow: Option<i64>,
@@ -325,6 +329,11 @@ impl Mkv {
                 Some(AudioCodec::Mp3) if rate > 0.0 => (529.0 * 1e7 / rate).round() as i64,
                 _ => 0,
             };
+            let shift = match audio {
+                Some(AudioCodec::Vorbis) => decoder_delay,
+                Some(AudioCodec::Opus | AudioCodec::Mp3) | None => 0,
+                Some(_) => codec_delay as i64 / 100,
+            };
             let sample_rate = rate.round() as u32;
             // ALAC's cookie alone, whatever wraps it.
             let config = match audio {
@@ -332,13 +341,18 @@ impl Mkv {
                 _ => config,
             };
             let vorbis = (audio == Some(AudioCodec::Vorbis)).then(|| crate::vorbis::Setup::parse(&config)).flatten().map(|s| (Box::new(s), None));
-            self.tracks.insert(number, MkvTrack { default_duration, size_later, sample_rate, audio, decoder_delay, flow: None, vorbis });
+            self.tracks.insert(number, MkvTrack { default_duration, size_later, sample_rate, audio, decoder_delay, shift, flow: None, vorbis });
             let language = language.filter(|l| l != "und");
             // The codec delay of MP3 counts Layer III's 529 decoder samples,
             // which the decoder leaves out itself.
-            let audio_start = (audio == Some(AudioCodec::Mp3) && codec_delay > 0 && rate > 0.0)
-                .then(|| (codec_delay / 100) as i64 - (529.0 * 1e7 / rate).round() as i64)
-                .filter(|&start| start >= 0);
+            let audio_start = match audio {
+                Some(AudioCodec::Mp3) if codec_delay > 0 && rate > 0.0 => {
+                    Some((codec_delay / 100) as i64 - (529.0 * 1e7 / rate).round() as i64).filter(|&start| start >= 0)
+                }
+                Some(AudioCodec::Vorbis) => None,
+                _ if shift > 0 => Some(0),
+                _ => None,
+            };
             tracks.push(Track { id: number, kind, config, language, audio_start, audio_end: None });
         });
         self.seen_tracks = true;
@@ -405,11 +419,10 @@ impl Mkv {
             && let Some(t) = tracks.iter_mut().find(|t| t.id == number)
         {
             let whole = last_length.unwrap_or(each.max(length));
-            t.audio_end = Some(last_at + whole - discard / 100 - track.decoder_delay);
+            t.audio_end = Some(last_at + whole - discard / 100 - track.decoder_delay.max(track.shift));
             self.changed = true;
         }
-        // Each Vorbis packet then starts where its sound does.
-        let shift = if track.audio == Some(AudioCodec::Vorbis) { track.decoder_delay } else { 0 };
+        let shift = track.shift;
         for (i, frame) in frames.into_iter().enumerate() {
             if key
                 && let Some(codec) = track.size_later
@@ -571,6 +584,7 @@ mod tests {
             sample_rate: 48_000,
             audio: Some(AudioCodec::Opus),
             decoder_delay: delay,
+            shift: 0,
             flow: None,
             vorbis: None,
         };
