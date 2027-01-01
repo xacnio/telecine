@@ -59,7 +59,7 @@ pub struct Args {
     max_bitrate: Option<u32>,
     /// Constant quality from 1 (smallest) to 100 (best) instead of a bitrate;
     /// for pictures and animations, the quality of a JPEG, WebP, AVIF, HEIC or
-    /// JPEG XR (90; WebP is lossless at 100).
+    /// JPEG XR (90; WebP and JPEG XR are lossless at 100).
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
     quality: Option<u8>,
     /// Scales the video or picture down to this height at most.
@@ -334,8 +334,8 @@ fn save_animation(args: &Args, mut animation: telecine::Animation) -> Result<()>
 }
 
 /// Extensions of the pictures `convert` writes.
-const PICTURES: [&str; 15] =
-    ["jpg", "jpeg", "png", "webp", "jxl", "avif", "bmp", "tif", "tiff", "gif", "heic", "heif", "hif", "jxr", "wdp"];
+const PICTURES: [&str; 16] =
+    ["jpg", "jpeg", "png", "webp", "jxl", "avif", "bmp", "tif", "tiff", "gif", "heic", "heif", "hif", "jxr", "wdp", "hdp"];
 
 /// A picture into another format, cropped, turned and scaled on the way.
 fn picture(args: &Args) -> Result<()> {

@@ -1,5 +1,6 @@
 //! Windows: pictures loaded and saved with the Windows Imaging Component,
-//! WebP through this crate's codec and HEIF on the GPU first.
+//! WebP, JPEG XL and JPEG XR through this crate's codecs and HEIF on the GPU
+//! first.
 
 use std::path::Path;
 
@@ -41,6 +42,17 @@ impl Picture {
             let own = crate::jxl::decode(&file, 1).map(|animation| {
                 let frame = animation.frames.into_iter().next().map(|f| f.pixels).unwrap_or_default();
                 Picture { width: animation.width, height: animation.height, pixels: frame }
+            });
+            return own.or_else(|err| Self::open_wic(path).map_err(|_| err));
+        }
+        if is_jxr(path) {
+            let file = std::fs::read(path)?;
+            let own = crate::jxr::decode(&file).map(|decoded| {
+                let mut picture = Picture { width: decoded.width, height: decoded.height, pixels: decoded.pixels };
+                if let Some(icc) = &decoded.icc {
+                    let _ = picture.convert_profile(icc);
+                }
+                picture.oriented(decoded.orientation)
             });
             return own.or_else(|err| Self::open_wic(path).map_err(|_| err));
         }
@@ -104,6 +116,10 @@ impl Picture {
             Format::Gif => return self.save_gif(path),
             Format::WebP => return self.save_webp(path, quality),
             Format::Jxl => return std::fs::write(path, self.jxl(quality)?).map_err(Error::Io),
+            Format::JpegXr => {
+                let data = crate::jxr::encode(self.width, self.height, &self.pixels, quality.clamp(1, 100))?;
+                return std::fs::write(path, data).map_err(Error::Io);
+            }
             Format::Avif => return self.save_heif(path, crate::VideoCodec::Av1, quality),
             Format::Heif => return self.save_heif(path, crate::VideoCodec::Hevc, quality),
             _ => {}
@@ -121,8 +137,7 @@ impl Picture {
             Format::Png => GUID_ContainerFormatPng,
             Format::Bmp => GUID_ContainerFormatBmp,
             Format::Tiff => GUID_ContainerFormatTiff,
-            Format::JpegXr => GUID_ContainerFormatWmp,
-            Format::Gif | Format::WebP | Format::Jxl | Format::Avif | Format::Heif => unreachable!(),
+            Format::Gif | Format::WebP | Format::Jxl | Format::Avif | Format::Heif | Format::JpegXr => unreachable!(),
         };
         crate::mf::com_any();
         let result = unsafe { picture.write(path, &container, quality, opaque || !format.alpha()) };
@@ -200,6 +215,13 @@ fn is_jxl(path: &Path) -> bool {
     };
     let read = file.read(&mut head).unwrap_or(0);
     crate::jxl::is_jxl(&head[..read])
+}
+
+/// Whether the file starts like JPEG XR.
+fn is_jxr(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && crate::jxr::is_jxr(&head)
 }
 
 /// Whether the file starts like a WebP file.

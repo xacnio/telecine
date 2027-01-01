@@ -71,7 +71,7 @@ impl Format {
             "gif" => Self::Gif,
             "heic" | "heif" | "hif" => Self::Heif,
             "avif" => Self::Avif,
-            "jxr" | "wdp" => Self::JpegXr,
+            "jxr" | "wdp" | "hdp" => Self::JpegXr,
             "webp" => Self::WebP,
             "jxl" => Self::Jxl,
             _ => {
@@ -263,8 +263,14 @@ impl Picture {
     /// Loads a picture, turned the way its Exif orientation says, with its
     /// colours converted to sRGB from its ICC profile.
     ///
+    /// On every system, JPEG XR (.jxr, .wdp, .hdp) is decoded by this crate
+    /// in all its grey and RGB pixel formats. High dynamic range ones, such
+    /// as the half-float scRGB of Windows HDR screenshots, are tone mapped to
+    /// SDR the way HDR video is: their peak, or at most SDR white of 203
+    /// nits, becomes white and brighter parts roll off.
+    ///
     /// On Windows, any format Windows reads: PNG, JPEG, BMP, GIF (its
-    /// first frame), TIFF, ICO, JPEG XR, camera raw, and with the extensions
+    /// first frame), TIFF, ICO, camera raw, and with the extensions
     /// from the Microsoft Store, more. WebP and JPEG XL, lossy, lossless or
     /// animated (their first frame), are decoded by this crate and need no
     /// extension.
@@ -284,7 +290,7 @@ impl Picture {
     /// as they are. HEIC, HEIF and AVIF are decoded by [`VideoDecoder`], on
     /// the GPU or with libde265 and libdav1d: 8 and 10-bit 4:2:0, grids and
     /// transparency included, HDR tone mapped. Camera raw is developed by the
-    /// system's LibRaw, loaded at run time. JPEG XR doesn't open there.
+    /// system's LibRaw, loaded at run time.
     ///
     /// [`VideoDecoder`]: crate::VideoDecoder
     pub fn open(path: &Path) -> Result<Picture> {
@@ -301,20 +307,23 @@ impl Picture {
     /// some. JPEG and BMP lay transparency over white; GIF takes 255
     /// colours.
     ///
+    /// JPEG XR is written by this crate on every system: 8-bit, lossless at
+    /// quality 100, with 4:4:4 colour from 50 and 4:2:0 below.
+    ///
     /// On Windows, AVIF and HEIC are encoded on the GPU (AV1 also on the
     /// CPU when built with SVT-AV1), at most 8192 pixels a side. On macOS,
     /// JPEG, TIFF and HEIC are written by ImageIO, AVIF too where it can;
     /// where it can't, AVIF and HEIC go to SVT-AV1 and x265 when built with
-    /// them. JPEG XR is not written there. On Linux, this crate writes all
-    /// but JPEG XR: AVIF when built with SVT-AV1 (the `svt-av1` feature),
-    /// HEIC and HEIF with x265 (the `x265` feature).
+    /// them. On Linux, this crate writes them all: AVIF when built with
+    /// SVT-AV1 (the `svt-av1` feature), HEIC and HEIF with x265 (the `x265`
+    /// feature).
     pub fn save(&self, path: &Path) -> Result<()> {
         self.save_with_quality(path, 90)
     }
 
     /// [`save`](Self::save) at a quality from 1 (smallest) to 100 (best),
     /// for JPEG, WebP, JPEG XL, AVIF, HEIC and JPEG XR. JPEG keeps full colour
-    /// detail from 90 up; WebP and JPEG XL are lossless at 100.
+    /// detail from 90 up; WebP, JPEG XL and JPEG XR are lossless at 100.
     pub fn save_with_quality(&self, path: &Path, quality: u8) -> Result<()> {
         #[cfg(windows)]
         return self.save_windows(path, quality);

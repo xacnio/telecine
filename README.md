@@ -41,7 +41,7 @@ lists every gap.
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
 | Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, PCM) | Yes: D3D11, Media Foundation and NVDEC in export | Yes: VideoToolbox, the CPU | Yes: NVDEC, VA-API, the CPU |
 | Export | Yes | Yes: VideoToolbox, SVT-AV1 | Yes: VA-API H.264, x264, x265, SVT-AV1 |
-| Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL; no JPEG XR | Yes, codecs of its own, HEIC and AVIF through the video decoders, camera raw through LibRaw; no JPEG XR |
+| Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL, JPEG XR | Yes, codecs of its own, HEIC and AVIF through the video decoders, camera raw through LibRaw |
 | Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
 | Player (`telecine play`) | Yes: D3D11, WASAPI | Yes: AppKit, AudioUnit (not run on a Mac yet) | Yes: X11 (XWayland under Wayland), PulseAudio |
 
@@ -61,10 +61,9 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   `x265` or `svt-av1` feature.
 - HEVC, VP9 and AV1 on the CPU need the system's libde265, libvpx or
   libdav1d installed (on macOS from Homebrew or MacPorts).
-- JPEG XR is not opened or saved. Linux saves HEIC only with the `x265`
-  feature and AVIF only with `svt-av1`, and needs LibRaw installed for camera
-  raw. macOS 12 opens AVIF only with libdav1d installed: ImageIO reads it from
-  macOS 13 on.
+- Linux saves HEIC only with the `x265` feature and AVIF only with
+  `svt-av1`, and needs LibRaw installed for camera raw. macOS 12 opens AVIF
+  only with libdav1d installed: ImageIO reads it from macOS 13 on.
 - The player runs on Wayland only through XWayland.
 
 **Not tested yet**
@@ -233,9 +232,9 @@ DVB) and MPEG-TS (PGS, DVB); the player shows both kinds.
 ### Pictures
 
 `Picture`, `Animation` and `telecine convert` handle these. Windows reads
-through WIC and macOS through ImageIO; PNG, JPEG, WebP, GIF, JPEG XL, BMP, TIFF and
-ICO also have codecs of their own here, which Linux uses. The table is for Windows;
-off Windows, JPEG XR is not supported.
+through WIC and macOS through ImageIO; PNG, JPEG, WebP, GIF, JPEG XL, JPEG XR, BMP,
+TIFF and ICO also have codecs of their own here, which Linux uses. The table is for
+Windows.
 
 Linux opens HEIC and AVIF through `VideoDecoder` (NVDEC, VA-API, or libde265
 and libdav1d on the CPU): 8 and 10-bit 4:2:0, grids, transparency, turns,
@@ -256,7 +255,7 @@ and saves AVIF or HEIC with SVT-AV1 or x265 where ImageIO has no encoder.
 | GIF | Yes, with a decoder of its own, animation included | Yes, one frame or an animation in up to 255 colours, exact when it has no more (videos become animated GIFs or WebPs through `telecine gif`) |
 | BMP | Yes | Yes; transparency laid over white |
 | TIFF | Yes | Yes, with transparency |
-| JPEG XR | Yes | Yes, with transparency |
+| JPEG XR | Yes, with a decoder of its own on every system: grey and RGB at every bit depth (8 and 16-bit, half and full float, fixed point, RGBE, packed), tiles, transparency; HDR tone mapped to SDR like HDR video | Yes, with an encoder of its own: 8-bit, lossy (4:4:4 from quality 50, 4:2:0 below) with transparency, lossless at quality 100 |
 | ICO, camera raw | Yes | No |
 | JPEG XL | Yes, with a decoder of its own: lossy, lossless, transparency, animation | Yes, with an encoder of its own: lossy (VarDCT), lossless (Modular) at quality 100, still or animated |
 

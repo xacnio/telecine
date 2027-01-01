@@ -71,8 +71,8 @@ pub(super) fn decode(data: &[u8]) -> Result<Picture> {
         let animation = crate::jxl::decode(data, 1)?;
         let pixels = animation.frames.into_iter().next().map(|f| f.pixels).unwrap_or_default();
         Decoded { width: animation.width, height: animation.height, pixels, icc: None, orientation: 1 }
-    } else if data.starts_with(b"II\xbc") {
-        return Err(Error::Unsupported("JPEG XR pictures open only on Windows".into()));
+    } else if crate::jxr::is_jxr(data) {
+        crate::jxr::decode(data)?
     } else {
         return Err(Error::Unsupported("a picture in a format this crate doesn't read".into()));
     };
@@ -123,7 +123,7 @@ pub(super) fn encode(picture: &Picture, format: Format, quality: u8) -> Result<V
         Format::Jxl => picture.jxl(quality),
         Format::Avif => encode_heif(p, VideoCodec::Av1, quality),
         Format::Heif => encode_heif(p, VideoCodec::Hevc, quality),
-        Format::JpegXr => Err(Error::Unsupported("JPEG XR pictures save only on Windows".into())),
+        Format::JpegXr => crate::jxr::encode(w, h, pixels, quality.clamp(1, 100)),
     }
 }
 

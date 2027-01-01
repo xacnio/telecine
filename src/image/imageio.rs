@@ -82,7 +82,8 @@ fn failed(context: &'static str) -> Error {
 
 pub(super) fn open(path: &Path) -> Result<Picture> {
     let data = std::fs::read(path)?;
-    if crate::png::is_png(&data) || crate::webp::is_webp(&data) || data.starts_with(b"GIF8") || crate::jxl::is_jxl(&data) {
+    let own = crate::png::is_png(&data) || crate::webp::is_webp(&data) || data.starts_with(b"GIF8");
+    if own || crate::jxl::is_jxl(&data) || crate::jxr::is_jxr(&data) {
         return native::decode(&data);
     }
     // What ImageIO can't read may still be a format this crate's codecs
