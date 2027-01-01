@@ -239,8 +239,37 @@ pub(crate) struct Sps {
     /// A range extension tool is on (`sps_range_extension()`).
     pub range_extension: bool,
     pub rext: SpsRange,
-    /// The screen content coding extension is present.
-    pub scc: bool,
+    pub scc: SpsScc,
+}
+
+/// What `sps_scc_extension()` codes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpsScc {
+    pub curr_pic_ref: bool,
+    /// `palette_max_size` and `PaletteMaxPredictorSize` when palette mode is on.
+    pub palette: Option<(u32, u32)>,
+    /// Palette predictor initializers, Y, Cb and Cr.
+    pub palette_initializers: Vec<[u16; 3]>,
+    pub mv_resolution: u32,
+    pub intra_boundary_filtering_disabled: bool,
+}
+
+impl SpsScc {
+    /// A screen content coding tool is on.
+    pub fn any(&self) -> bool {
+        *self != Self::default()
+    }
+}
+
+/// `count` palette entries of `comps` components, component by component.
+fn palette_entries(b: &mut Bits, count: usize, depths: [u32; 3], comps: usize) -> Option<Vec<[u16; 3]>> {
+    let mut entries = vec![[0u16; 3]; count];
+    for c in 0..comps {
+        for e in &mut entries {
+            e[c] = b.bits(depths[c])? as u16;
+        }
+    }
+    Some(entries)
 }
 
 /// The flags of `sps_range_extension()`.
@@ -445,11 +474,12 @@ pub(crate) fn sps(nal: &[u8]) -> Option<(u32, Sps)> {
     let vui = b.bit() == Some(1);
     let signal = if vui { crate::bitstream::signal(b).unwrap_or_default() } else { Signal::default() };
     // Range extension tools, behind the rest of the VUI.
-    let (mut rext, mut scc) = (SpsRange::default(), false);
+    let (mut rext, mut scc) = (SpsRange::default(), SpsScc::default());
     if (!vui || vui_rest(b, sub_layers).is_some()) && b.bit() == Some(1) {
         let range = b.bit() == Some(1);
-        b.skip(2);
-        scc = b.bit() == Some(1);
+        let multilayer = b.bit() == Some(1);
+        let three_d = b.bit() == Some(1);
+        let screen = b.bit() == Some(1);
         b.skip(4);
         if range {
             let mut flag = || b.bit() == Some(1);
@@ -464,6 +494,25 @@ pub(crate) fn sps(nal: &[u8]) -> Option<(u32, Sps)> {
                 persistent_rice: flag(),
                 cabac_bypass_alignment: flag(),
             };
+        }
+        if multilayer {
+            b.skip(1);
+        }
+        if screen && !three_d {
+            scc.curr_pic_ref = b.bit()? == 1;
+            if b.bit()? == 1 {
+                let size = b.ue_max(64)?;
+                let predictor = size + b.ue_max(128)?;
+                scc.palette = Some((size, predictor));
+                if b.bit()? == 1 {
+                    let count = b.ue_max(127)? as usize + 1;
+                    let comps = if chroma_format == 0 { 1 } else { 3 };
+                    let depths = [bit_depth_luma, bit_depth_chroma, bit_depth_chroma];
+                    scc.palette_initializers = palette_entries(b, count, depths, comps)?;
+                }
+            }
+            scc.mv_resolution = b.bits(2)? as u32;
+            scc.intra_boundary_filtering_disabled = b.bit()? == 1;
         }
     }
     let range_extension = rext != SpsRange::default();
@@ -543,8 +592,26 @@ pub(crate) struct Pps {
     /// A range extension tool is on (`pps_range_extension()`).
     pub range_extension: bool,
     pub rext: PpsRange,
-    /// The screen content coding extension is present.
-    pub scc: bool,
+    pub scc: PpsScc,
+}
+
+/// What `pps_scc_extension()` codes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PpsScc {
+    pub curr_pic_ref: bool,
+    /// `PpsActQpOffsetY`, `PpsActQpOffsetCb` and `PpsActQpOffsetCr` when the
+    /// adaptive colour transform is on.
+    pub act: Option<[i32; 3]>,
+    pub slice_act_qp_offsets: bool,
+    /// Palette predictor initializers when the PPS codes them, maybe none.
+    pub palette_initializers: Option<Vec<[u16; 3]>>,
+}
+
+impl PpsScc {
+    /// A screen content coding tool is on.
+    pub fn any(&self) -> bool {
+        *self != Self::default()
+    }
 }
 
 /// What `pps_range_extension()` codes.
@@ -621,8 +688,9 @@ pub(crate) fn pps(nal: &[u8]) -> Option<(u32, Pps)> {
     p.rext.log2_max_transform_skip_size = 2;
     if b.bit() == Some(1) {
         let range = b.bit() == Some(1);
-        b.skip(2);
-        p.scc = b.bit() == Some(1);
+        let multilayer = b.bit() == Some(1);
+        let three_d = b.bit() == Some(1);
+        let screen = b.bit() == Some(1);
         b.skip(4);
         if range {
             let r = &mut p.rext;
@@ -638,6 +706,27 @@ pub(crate) fn pps(nal: &[u8]) -> Option<(u32, Pps)> {
             }
             r.log2_sao_offset_scale_luma = b.ue_max(6)?;
             r.log2_sao_offset_scale_chroma = b.ue_max(6)?;
+        }
+        // The multilayer and 3D extensions come first; neither is read.
+        if screen && !multilayer && !three_d {
+            let c = &mut p.scc;
+            c.curr_pic_ref = b.bit()? == 1;
+            if b.bit()? == 1 {
+                c.slice_act_qp_offsets = b.bit()? == 1;
+                let mut offset = |base: i32| b.se().filter(|v| (v - base).abs() <= 12).map(|v| v - base);
+                c.act = Some([offset(5)?, offset(5)?, offset(3)?]);
+            }
+            if b.bit()? == 1 {
+                let count = b.ue_max(128)? as usize;
+                let mut entries = Vec::new();
+                if count > 0 {
+                    let mono = b.bit()? == 1;
+                    let luma = b.ue_max(8)? + 8;
+                    let chroma = if mono { 8 } else { b.ue_max(8)? + 8 };
+                    entries = palette_entries(b, count, [luma, chroma, chroma], if mono { 1 } else { 3 })?;
+                }
+                c.palette_initializers = Some(entries);
+            }
         }
     }
     p.range_extension = p.rext != PpsRange { log2_max_transform_skip_size: 2, ..Default::default() };
@@ -690,6 +779,8 @@ pub(crate) struct Slice {
     /// Long-term pictures: POC (LSB, or whole relative value when `msb`),
     /// whether the MSB part is given, and whether the picture is used.
     pub long_term: Vec<(i64, bool, bool)>,
+    /// `pps_curr_pic_ref_enabled_flag`: the picture is one of its own references.
+    pub current_ref: bool,
     pub temporal_mvp: bool,
     pub sao_luma: bool,
     pub sao_chroma: bool,
@@ -704,9 +795,12 @@ pub(crate) struct Slice {
     pub collocated_ref_idx: u32,
     pub weights: Option<Weights>,
     pub five_minus_max_num_merge_cand: u32,
+    pub use_integer_mv: bool,
     pub qp_delta: i32,
     pub cb_qp_offset: i32,
     pub cr_qp_offset: i32,
+    /// `slice_act_y_qp_offset`, `slice_act_cb_qp_offset` and `slice_act_cr_qp_offset`.
+    pub act_qp_offsets: [i32; 3],
     /// `cu_chroma_qp_offset_enabled_flag`.
     pub cu_chroma_qp_offset: bool,
     pub deblocking_disabled: bool,
@@ -719,11 +813,49 @@ pub(crate) struct Slice {
     pub header_bytes: u32,
 }
 
+/// Where an entry of a reference picture list comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListEntry {
+    /// Places in `RefPicSetStCurrBefore`, `RefPicSetStCurrAfter` and `RefPicSetLtCurr`.
+    Before(usize),
+    After(usize),
+    Long(usize),
+    /// The picture being decoded.
+    Current,
+}
+
 impl Slice {
+    /// Pictures in `RefPicSetStCurrBefore`, `RefPicSetStCurrAfter` and `RefPicSetLtCurr`.
+    pub fn curr_counts(&self) -> [usize; 3] {
+        let used = |set: &[(i32, bool)]| set.iter().filter(|r| r.1).count();
+        [used(&self.short_term.before), used(&self.short_term.after), self.long_term.iter().filter(|r| r.2).count()]
+    }
+
     /// `NumPicTotalCurr`: the references the picture uses.
     pub fn total_curr(&self) -> u32 {
-        let short = self.short_term.before.iter().chain(&self.short_term.after).filter(|r| r.1).count();
-        (short + self.long_term.iter().filter(|r| r.2).count()) as u32
+        self.curr_counts().iter().sum::<usize>() as u32 + self.current_ref as u32
+    }
+
+    /// `RefPicList0` or `RefPicList1` (8.3.4) for sets of `counts` pictures;
+    /// `None` where a modified list points past the sets.
+    pub fn ref_list(&self, x: usize, counts: [usize; 3]) -> Vec<Option<ListEntry>> {
+        let [before, after, long] = counts;
+        let (before, after) = ((0..before).map(ListEntry::Before), (0..after).map(ListEntry::After));
+        let sets: Vec<ListEntry> = if x == 0 { before.chain(after).collect() } else { after.chain(before).collect() };
+        let sets: Vec<ListEntry> =
+            sets.into_iter().chain((0..long).map(ListEntry::Long)).chain(self.current_ref.then_some(ListEntry::Current)).collect();
+        let active = self.num_ref_idx_minus1[x] as usize + 1;
+        if self.kind == I || (x == 1 && self.kind != B) || sets.is_empty() {
+            return Vec::new();
+        }
+        let temp: Vec<ListEntry> = sets.iter().copied().cycle().take(active.max(sets.len())).collect();
+        let entries = self.list_entries[x].as_ref();
+        let mut list: Vec<_> =
+            (0..active).map(|i| temp.get(entries.map_or(i, |e| e.get(i).copied().unwrap_or(0) as usize)).copied()).collect();
+        if x == 0 && self.current_ref && entries.is_none() && temp.len() > active {
+            list[active - 1] = Some(ListEntry::Current);
+        }
+        list
     }
 }
 
@@ -732,12 +864,13 @@ fn index_bits(count: u32) -> u32 {
     if count > 1 { u32::BITS - (count - 1).leading_zeros() } else { 0 }
 }
 
-fn weights(b: &mut Bits, count: u32, chroma: bool, w: &mut Weights, list: usize) -> Option<()> {
-    let luma: Vec<bool> = (0..count).map(|_| b.bit().map(|f| f == 1)).collect::<Option<_>>()?;
-    let mut with_chroma = vec![false; count as usize];
+/// One list of `pred_weight_table()`; entries for the current picture code no flags.
+fn weights(b: &mut Bits, current: &[bool], chroma: bool, w: &mut Weights, list: usize) -> Option<()> {
+    let luma: Vec<bool> = current.iter().map(|&c| if c { Some(false) } else { b.bit().map(|f| f == 1) }).collect::<Option<_>>()?;
+    let mut with_chroma = vec![false; current.len()];
     if chroma {
-        for flag in &mut with_chroma {
-            *flag = b.bit()? == 1;
+        for (flag, &c) in with_chroma.iter_mut().zip(current) {
+            *flag = !c && b.bit()? == 1;
         }
     }
     for (&l, &c) in luma.iter().zip(&with_chroma) {
@@ -770,7 +903,8 @@ pub(crate) fn slice(nal: &[u8], sps: &Sps, pps: &Pps, previous: Option<&Slice>) 
         previous?.clone()
     } else {
         let chroma = sps.chroma_format != 0 && !sps.separate_planes;
-        let mut slice = Slice { output: true, collocated_from_l0: true, ..Default::default() };
+        let mut slice =
+            Slice { output: true, collocated_from_l0: true, current_ref: pps.scc.curr_pic_ref, ..Default::default() };
         b.skip(pps.extra_slice_header_bits as usize);
         slice.kind = b.ue_max(2)?;
         if pps.output_flag_present {
@@ -831,18 +965,28 @@ pub(crate) fn slice(nal: &[u8], sps: &Sps, pps: &Pps, previous: Option<&Slice>) 
                 if chroma {
                     w.delta_chroma_log2_denom = b.se()?;
                 }
-                weights(b, slice.num_ref_idx_minus1[0] + 1, chroma, &mut w, 0)?;
-                if slice.kind == B {
-                    weights(b, slice.num_ref_idx_minus1[1] + 1, chroma, &mut w, 1)?;
+                for list in 0..if slice.kind == B { 2 } else { 1 } {
+                    let refs = slice.ref_list(list, slice.curr_counts());
+                    let current: Vec<bool> = (0..=slice.num_ref_idx_minus1[list] as usize)
+                        .map(|i| refs.get(i) == Some(&Some(ListEntry::Current)))
+                        .collect();
+                    weights(b, &current, chroma, &mut w, list)?;
                 }
                 slice.weights = Some(w);
             }
             slice.five_minus_max_num_merge_cand = b.ue_max(4)?;
+            slice.use_integer_mv = match sps.scc.mv_resolution {
+                2 => b.bit()? == 1,
+                idc => idc != 0,
+            };
         }
         slice.qp_delta = b.se()?;
         if pps.slice_chroma_qp_offsets {
             slice.cb_qp_offset = b.se()?;
             slice.cr_qp_offset = b.se()?;
+        }
+        if pps.scc.slice_act_qp_offsets {
+            slice.act_qp_offsets = [b.se()?, b.se()?, b.se()?];
         }
         if pps.rext.chroma_qp_offsets.is_some() {
             slice.cu_chroma_qp_offset = b.bit()? == 1;

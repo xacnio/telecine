@@ -28,10 +28,20 @@ pub(super) struct Results {
 pub(super) struct Expected {
     pub digests: Vec<Digest>,
     pub results: Arc<Results>,
+    /// The picture to check when the job decodes only one of its colour
+    /// planes, once all of them are final.
+    pub whole: Option<Arc<Picture>>,
 }
 
 impl Expected {
     pub fn check(&self, pic: &Picture, depth_y: u32, depth_c: u32) {
+        let pic = match &self.whole {
+            Some(whole) => {
+                whole.wait_all();
+                whole
+            }
+            None => pic,
+        };
         let Some(want) = self.digests.first() else {
             self.results.unchecked.fetch_add(1, Ordering::Relaxed);
             return;
@@ -96,9 +106,10 @@ pub(super) fn find(data: &[u8]) -> Vec<Digest> {
 /// The digest of the kind of `want` over the decoded picture.
 fn digest(pic: &Picture, depth_y: u32, depth_c: u32, want: &Digest) -> Digest {
     let mut planes: Vec<(&[u16], usize, usize, u32)> = vec![(pic.luma_rows(), pic.width, pic.height, depth_y)];
-    if pic.chroma.planes {
-        planes.push((pic.chroma_rows(0), pic.cw, pic.ch, depth_c));
-        planes.push((pic.chroma_rows(1), pic.cw, pic.ch, depth_c));
+    let (chroma, cw, ch, [cb, cr]) = pic.shown_chroma();
+    if chroma.planes {
+        planes.push((cb, cw, ch, depth_c));
+        planes.push((cr, cw, ch, depth_c));
     }
     let bytes = |(data, w, h, depth): (&[u16], usize, usize, u32)| -> Vec<u8> {
         let mut out = Vec::with_capacity(w * h * 2);

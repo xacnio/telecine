@@ -90,42 +90,26 @@ impl Dec<'_> {
             self.predict(x0, y0, log2, 0, mode);
         }
         let cbf_chroma = cbf.iter().flatten().any(|&f| f);
+        self.act = false;
         if luma || cbf_chroma {
-            if self.pps.cu_qp_delta && !self.qp_delta_coded {
-                let mut abs = 0;
-                while abs < 5 && c.decision(QP_DELTA + (abs > 0) as usize) == 1 {
-                    abs += 1;
-                }
-                if abs == 5 {
-                    abs += exp_golomb(c, 0);
-                }
-                let negative = abs > 0 && c.bypass() == 1;
-                let range = 26 + 3 * (self.depth_y as i32 - 8);
-                let delta = if negative { -(abs as i32) } else { abs as i32 };
-                if !(-range - 1..=range).contains(&delta) {
-                    return Err(());
-                }
-                self.qp_delta = delta;
-                self.qp_delta_coded = true;
-                self.update_qp();
+            // In 4:4:4 only, where every transform unit has its chroma blocks.
+            if self.pps.scc.act.is_some() && (!cu.intra || self.chroma_dm.iter().all(|&dm| dm)) {
+                self.act = c.decision(RESIDUAL_ACT) == 1;
             }
-            if self.h.cu_chroma_qp_offset && cbf_chroma && !self.bypass && !self.cu_qp_offset_coded {
-                let list = self.pps.rext.chroma_qp_offsets.as_ref().map_or(&[][..], |o| &o.1[..]);
-                let on = c.decision(CHROMA_QP_OFFSET) == 1;
-                let mut idx = 0;
-                if on && list.len() > 1 {
-                    while idx < list.len() - 1 && c.decision(CHROMA_QP_OFFSET_IDX) == 1 {
-                        idx += 1;
-                    }
-                }
-                self.cu_qp_offset = match list.get(idx) {
-                    Some(&(cb, cr)) if on => [cb, cr],
-                    _ => [0, 0],
-                };
-                self.cu_qp_offset_coded = true;
+            self.delta_qp(c)?;
+            if cbf_chroma && !self.bypass {
+                self.chroma_qp_offset(c);
             }
             if luma {
-                self.residual(c, x0, y0, log2, 0, cu.intra, mode, true, 0)?;
+                self.residual_samples(c, log2, 0, cu.intra, mode, true, 0)?;
+                if self.act {
+                    let n = 1 << (2 * log2);
+                    self.t.act[0][..n].copy_from_slice(&self.t.coeffs[..n]);
+                } else {
+                    self.add_residual(x0, y0, log2, 0);
+                }
+            } else if self.act {
+                self.t.act[0].fill(0);
             }
         }
         self.tu_edges(cu, x0, y0, size, luma);
@@ -150,13 +134,111 @@ impl Dec<'_> {
                     if cu.intra {
                         self.predict(xc, yt, log2c, 1 + k, chroma_mode);
                     }
-                    if coded || scale != 0 {
-                        self.residual(c, xc, yt, log2c, 1 + k, cu.intra, chroma_mode, coded, scale)?;
+                    if self.act {
+                        let n = 1 << (2 * log2c);
+                        if coded || scale != 0 {
+                            self.residual_samples(c, log2c, 1 + k, cu.intra, chroma_mode, coded, scale)?;
+                            self.t.act[1 + k][..n].copy_from_slice(&self.t.coeffs[..n]);
+                        } else {
+                            self.t.act[1 + k][..n].fill(0);
+                        }
+                    } else if coded || scale != 0 {
+                        self.residual_samples(c, log2c, 1 + k, cu.intra, chroma_mode, coded, scale)?;
+                        self.add_residual(xc, yt, log2c, 1 + k);
                     }
+                }
+            }
+            if self.act {
+                self.colour_transform(log2);
+                for ci in 0..3 {
+                    let n = 1 << (2 * log2);
+                    self.t.coeffs[..n].copy_from_slice(&self.t.act[ci][..n]);
+                    self.add_residual(x0, y0, log2, ci);
                 }
             }
         }
         Ok(())
+    }
+
+    /// delta_qp() (7.3.8.14).
+    pub(super) fn delta_qp(&mut self, c: &mut Cabac) -> Result<(), ()> {
+        if !self.pps.cu_qp_delta || self.qp_delta_coded {
+            return Ok(());
+        }
+        let mut abs = 0;
+        while abs < 5 && c.decision(QP_DELTA + (abs > 0) as usize) == 1 {
+            abs += 1;
+        }
+        if abs == 5 {
+            abs += exp_golomb(c, 0);
+        }
+        let negative = abs > 0 && c.bypass() == 1;
+        let range = 26 + 3 * (self.depth_y as i32 - 8);
+        let delta = if negative { -(abs as i32) } else { abs as i32 };
+        if !(-range - 1..=range).contains(&delta) {
+            return Err(());
+        }
+        self.qp_delta = delta;
+        self.qp_delta_coded = true;
+        self.update_qp();
+        Ok(())
+    }
+
+    /// chroma_qp_offset() (7.3.8.15).
+    pub(super) fn chroma_qp_offset(&mut self, c: &mut Cabac) {
+        if !self.h.cu_chroma_qp_offset || self.cu_qp_offset_coded {
+            return;
+        }
+        let list = self.pps.rext.chroma_qp_offsets.as_ref().map_or(&[][..], |o| &o.1[..]);
+        let on = c.decision(CHROMA_QP_OFFSET) == 1;
+        let mut idx = 0;
+        if on && list.len() > 1 {
+            while idx < list.len() - 1 && c.decision(CHROMA_QP_OFFSET_IDX) == 1 {
+                idx += 1;
+            }
+        }
+        self.cu_qp_offset = match list.get(idx) {
+            Some(&(cb, cr)) if on => [cb, cr],
+            _ => [0, 0],
+        };
+        self.cu_qp_offset_coded = true;
+    }
+
+    /// The adaptive colour transform of the residuals in `t.act` (8.6.8.2).
+    fn colour_transform(&mut self, log2: u32) {
+        let n = 1usize << (2 * log2);
+        let extended = self.sps.rext.extended_precision;
+        let range = |depth: u32| if extended { 15.max(depth + 6) } else { 15 };
+        let (ry, rc) = (range(self.depth_y), range(self.depth_c));
+        let (dy, dc) = if self.bypass {
+            (0, 0)
+        } else {
+            let most = self.depth_y.max(self.depth_c);
+            (most - self.depth_y, most - self.depth_c)
+        };
+        let round = |d: u32| if d > 0 { 1i64 << (d - 1) } else { 0 };
+        let (oy, oc) = (round(dy), round(dc));
+        let (bypass, [y, cb, cr]) = (self.bypass, &mut self.t.act);
+        for i in 0..n {
+            let mut vy = (y[i] as i64).clamp(-(1 << ry), (1 << ry) - 1);
+            let mut vb = (cb[i] as i64).clamp(-(1 << rc), (1 << rc) - 1);
+            let mut vr = (cr[i] as i64).clamp(-(1 << rc), (1 << rc) - 1);
+            if !bypass {
+                vy <<= dy;
+                vb <<= dc + 1;
+                vr <<= dc + 1;
+            }
+            let t = vy - (vb >> 1);
+            vy = t + vb;
+            vb = t - (vr >> 1);
+            vr += vb;
+            if !bypass {
+                vy = (vy + oy) >> dy;
+                vb = (vb + oc) >> dc;
+                vr = (vr + oc) >> dc;
+            }
+            (y[i], cb[i], cr[i]) = (vy as i32, vb as i32, vr as i32);
+        }
     }
 
     /// The plane of component `ci`: samples, stride and height.
@@ -228,22 +310,19 @@ impl Dec<'_> {
         let tools = intra::Tools {
             filter: (ci == 0 || self.cat == 3) && !rext.intra_smoothing_disabled,
             strong: ci == 0 && self.sps.strong_intra_smoothing,
-            edges: ci == 0,
-            angular_edges: ci == 0 && !(rext.implicit_rdpcm && self.bypass),
+            edges: ci == 0 && !self.sps.scc.intra_boundary_filtering_disabled,
+            angular_edges: ci == 0 && !self.sps.scc.intra_boundary_filtering_disabled && !(rext.implicit_rdpcm && self.bypass),
         };
         intra::predict(p, n, mode, tools, depth, out, stride);
     }
 
-    /// residual_coding() of a block at `xc`, `yc` in the plane of `ci`
-    /// when `coded`, then its reconstruction on the prediction there, with
-    /// `res_scale` times the luma residual added in cross-component
-    /// prediction.
+    /// residual_coding() of a block of component `ci` when `coded`: its
+    /// residuals in `t.coeffs`, with `res_scale` times the luma residual
+    /// added in cross-component prediction.
     #[allow(clippy::too_many_arguments)]
-    fn residual(
+    fn residual_samples(
         &mut self,
         c: &mut Cabac,
-        xc: usize,
-        yc: usize,
         log2: u32,
         ci: usize,
         intra: bool,
@@ -252,7 +331,6 @@ impl Dec<'_> {
         res_scale: i32,
     ) -> Result<(), ()> {
         let n = 1usize << log2;
-        let depth = if ci > 0 { self.depth_c } else { self.depth_y };
         if coded {
             self.coefficients(c, log2, ci, intra, mode)?;
         } else {
@@ -268,6 +346,14 @@ impl Dec<'_> {
         if ci == 0 && self.pps.rext.cross_component {
             self.t.res_y[..n * n].copy_from_slice(res);
         }
+        Ok(())
+    }
+
+    /// Adds the residuals in `t.coeffs` to the prediction of the block at
+    /// `xc`, `yc` in the plane of `ci`.
+    fn add_residual(&mut self, xc: usize, yc: usize, log2: u32, ci: usize) {
+        let n = 1usize << log2;
+        let depth = if ci > 0 { self.depth_c } else { self.depth_y };
         let (buf, stride, _) = self.plane(ci);
         let max = (1i32 << depth) - 1;
         for y in 0..n {
@@ -278,7 +364,6 @@ impl Dec<'_> {
                 *o = (*o as i32 + r).clamp(0, max) as u16;
             }
         }
-        Ok(())
     }
 
     /// Parses the coefficients of a block and turns them into residuals
@@ -566,14 +651,23 @@ impl Dec<'_> {
         Ok(())
     }
 
-    /// Qp′Y, Qp′Cb or Qp′Cr of the current CU (8.6.1).
-    fn qp_for(&self, ci: usize) -> i32 {
+    /// Qp′Y, Qp′Cb or Qp′Cr of the current CU (8.6.1), as scaling takes
+    /// them in a transform unit with the adaptive colour transform (8.6.2).
+    pub(super) fn qp_for(&self, ci: usize) -> i32 {
         let offset_y = 6 * (self.depth_y as i32 - 8);
+        let act = self.pps.scc.act.filter(|_| self.act).map(|o| [0, 1, 2].map(|i| o[i] + self.h.act_qp_offsets[i]));
         if ci == 0 {
-            return self.qp_y + offset_y;
+            return match act {
+                Some(o) => (self.qp_y + offset_y + o[0]).clamp(0, 51 + offset_y),
+                None => self.qp_y + offset_y,
+            };
         }
         let offset_c = 6 * (self.depth_c as i32 - 8);
-        let extra = if ci == 1 { self.pps.cb_qp_offset + self.h.cb_qp_offset } else { self.pps.cr_qp_offset + self.h.cr_qp_offset };
+        let extra = match act {
+            Some(o) => o[ci],
+            None if ci == 1 => self.pps.cb_qp_offset + self.h.cb_qp_offset,
+            None => self.pps.cr_qp_offset + self.h.cr_qp_offset,
+        };
         let qpi = (self.qp_y + extra + self.cu_qp_offset[ci - 1]).clamp(-offset_c, 57);
         let qpc = if self.cat == 1 { chroma_qp(qpi) } else { qpi.min(51) };
         qpc + offset_c

@@ -10,6 +10,7 @@ use super::cabac::{self, Cabac, Contexts};
 use super::filter;
 use super::inter::{self, Weight};
 use super::intra;
+use super::palette::Predictor;
 use super::picture::{Motion, Picture};
 use super::tables::*;
 use crate::hevc::{self, Pps, Slice, Sps};
@@ -60,6 +61,8 @@ pub(super) const NO_FILTER: u8 = 4;
 pub(super) const PCM: u8 = 8;
 /// In a luma transform block with coefficients.
 pub(super) const CODED: u8 = 16;
+/// Palette coded: the deblocking filter leaves it alone.
+pub(super) const PALETTE: u8 = 32;
 
 /// What later blocks and the filters need of a decoded 4x4 luma block.
 #[derive(Clone, Copy, Default)]
@@ -273,6 +276,11 @@ pub(super) struct Local {
     pub coeffs: Vec<i32>,
     /// The luma residual, for cross-component prediction.
     pub res_y: Vec<i32>,
+    /// Residuals of the three components of a transform unit with the
+    /// adaptive colour transform.
+    pub act: [Vec<i32>; 3],
+    /// Samples of the picture itself a block is predicted from.
+    pub copy: Vec<u16>,
 }
 
 impl Default for Local {
@@ -282,6 +290,8 @@ impl Default for Local {
             pred: [vec![0; 64 * 64], vec![0; 64 * 64]],
             coeffs: vec![0; 32 * 32],
             res_y: vec![0; 32 * 32],
+            act: [vec![0; 32 * 32], vec![0; 32 * 32], vec![0; 32 * 32]],
+            copy: Vec::new(),
         }
     }
 }
@@ -293,8 +303,8 @@ pub(super) struct Seq {
     row_left: Vec<u32>,
     /// Complete rows from the top.
     rows: usize,
-    wpp: Option<Contexts>,
-    dependent: Option<(Contexts, i32)>,
+    wpp: Option<(Contexts, Predictor)>,
+    dependent: Option<(Contexts, i32, Predictor)>,
     pub filter: filter::State,
 }
 
@@ -314,9 +324,10 @@ pub(super) struct Scratch {
 struct Rows {
     /// CTBs done in each row.
     done: Vec<AtomicUsize>,
-    /// The contexts after each row's second CTB.
-    contexts: Vec<Mutex<Option<Contexts>>>,
-    /// Chains of CTBs finished, when the picture is decoded by chains.
+    /// The contexts and palette predictor after each row's second CTB.
+    contexts: Vec<Mutex<Option<(Contexts, Predictor)>>>,
+    /// Chains of CTBs finished, when the picture is decoded by chains, or
+    /// 1 once a picture decoded one CTB after another is.
     finished: AtomicUsize,
     lock: Mutex<()>,
     changed: Condvar,
@@ -466,20 +477,10 @@ pub(super) fn decode_picture(job: &PictureJob, s: &mut Scratch) {
         decode_rows(job, l, s);
     } else if let Some(chains) = chains(job, l) {
         decode_chains(job, l, s, &chains);
+    } else if job.row_threads > 1 && !job.pps.scc.curr_pic_ref {
+        decode_piped(job, l, s);
     } else {
-        let mut previous_addr = -1;
-        for (index, slice) in job.slices.iter().enumerate() {
-            let h = &slice.header;
-            let addr = if h.dependent && previous_addr >= 0 { previous_addr } else { h.address as i32 };
-            previous_addr = addr;
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut d = Dec::new(job, l, &s.g, &mut s.t, Some(&mut s.seq), None, index, addr);
-                let _ = d.slice(None);
-            }));
-            if run.is_err() {
-                break;
-            }
-        }
+        decode_slices(job, l, &s.g, &mut s.t, &mut s.seq, None);
     }
     let rest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         conceal(job, l, &s.g);
@@ -487,6 +488,62 @@ pub(super) fn decode_picture(job: &PictureJob, s: &mut Scratch) {
     }));
     if rest.is_err() {
         pic.publish(pic.height);
+    }
+}
+
+/// Decodes the slice segments of a picture one CTB after another, filtering
+/// rows as they complete unless `rows` takes them to another thread.
+fn decode_slices(job: &PictureJob, l: &Layout, g: &Grid, t: &mut Local, seq: &mut Seq, rows: Option<&Rows>) {
+    let mut previous_addr = -1;
+    for (index, slice) in job.slices.iter().enumerate() {
+        let h = &slice.header;
+        let addr = if h.dependent && previous_addr >= 0 { previous_addr } else { h.address as i32 };
+        previous_addr = addr;
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = Dec::new(job, l, g, t, Some(&mut *seq), rows, index, addr).slice(None);
+        }));
+        if run.is_err() {
+            break;
+        }
+    }
+}
+
+/// Decodes a picture one CTB after another while a thread of its own
+/// deblocks and filters the rows already decoded.
+fn decode_piped(job: &PictureJob, l: &Layout, s: &mut Scratch) {
+    let rows = Rows::new(l.hc);
+    let Scratch { g, t, seq, .. } = s;
+    let g = &*g;
+    let mut filter = std::mem::take(&mut seq.filter);
+    let piped = std::thread::scope(|scope| {
+        let (rows, filter) = (&rows, &mut filter);
+        let work = move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut complete = 0;
+                loop {
+                    let all = || rows.finished.load(Ordering::Acquire) > 0;
+                    rows.wait_for(|| complete >= l.hc || rows.done[complete].load(Ordering::Acquire) >= l.wc || all());
+                    while complete < l.hc && rows.done[complete].load(Ordering::Acquire) >= l.wc {
+                        complete += 1;
+                    }
+                    filter::rows_decoded(job, l, g, filter, complete);
+                    if complete >= l.hc || all() {
+                        break;
+                    }
+                }
+            }));
+        };
+        if std::thread::Builder::new().name("hevc filter".into()).spawn_scoped(scope, work).is_err() {
+            return false;
+        }
+        decode_slices(job, l, g, t, seq, Some(rows));
+        rows.finished.store(1, Ordering::Release);
+        rows.notify();
+        true
+    });
+    seq.filter = filter;
+    if !piped {
+        decode_slices(job, l, g, t, seq, None);
     }
 }
 
@@ -802,6 +859,13 @@ pub(super) struct Dec<'a> {
     pub cu_qp_offset: [i32; 2],
     pub cu_qp_offset_coded: bool,
     pub log2_chroma_qg: u32,
+    /// The palette predictor, and the one slices, tiles and rows start with.
+    pub palette: Predictor,
+    fresh_palette: Predictor,
+    /// tu_residual_act_flag of the transform unit.
+    pub act: bool,
+    /// TwoVersionsOfCurrDecPicFlag.
+    pub two_versions: bool,
 }
 
 impl<'a> Dec<'a> {
@@ -854,6 +918,7 @@ impl<'a> Dec<'a> {
         let chroma = job.pic.chroma;
         let cat = if chroma.planes { sps.chroma_format } else { 0 };
         let log2_chroma_qg = l.ctb_log2.saturating_sub(pps.rext.chroma_qp_offsets.as_ref().map_or(0, |o| o.0));
+        let fresh_palette = Predictor::initial(sps, pps);
         Self {
             job,
             slice,
@@ -896,6 +961,10 @@ impl<'a> Dec<'a> {
             cu_qp_offset: [0; 2],
             cu_qp_offset_coded: false,
             log2_chroma_qg,
+            palette: fresh_palette,
+            fresh_palette,
+            act: false,
+            two_versions: pps.scc.curr_pic_ref && (sps.sao || !pps.deblocking_disabled || pps.deblocking_override),
         }
     }
 
@@ -955,7 +1024,7 @@ impl<'a> Dec<'a> {
         let mut first = true;
         if from.is_none()
             && self.h.dependent
-            && let Some((_, qp)) = self.seq.as_ref().and_then(|s| s.dependent)
+            && let Some((_, qp, _)) = self.seq.as_ref().and_then(|s| s.dependent)
         {
             self.last_qp = qp;
             self.first_qg = false;
@@ -973,17 +1042,18 @@ impl<'a> Dec<'a> {
             if first || new_tile || row_start {
                 // The CTB above and to the right, for wavefronts.
                 let up = || cx + 1 < l.wc && self.available(self.ctb_x, self.ctb_y, (self.ctb_x + l.ctb) as isize, self.ctb_y as isize - 1);
-                c.ctx = if new_tile {
-                    fresh
+                let start = (fresh, self.fresh_palette);
+                (c.ctx, self.palette) = if new_tile {
+                    start
                 } else if row_start {
                     match self.seq.as_ref().and_then(|s| s.wpp) {
-                        Some(ctx) if up() => ctx,
-                        _ => fresh,
+                        Some(saved) if up() => saved,
+                        _ => start,
                     }
                 } else if self.h.dependent {
-                    self.seq.as_ref().and_then(|s| s.dependent).map_or(fresh, |d| d.0)
+                    self.seq.as_ref().and_then(|s| s.dependent).map_or(start, |d| (d.0, d.2))
                 } else {
-                    fresh
+                    start
                 };
                 if new_tile || row_start || (first && !self.h.dependent) {
                     self.first_qg = true;
@@ -999,7 +1069,7 @@ impl<'a> Dec<'a> {
                 && cx == l.tile_x0[cx] as usize + 1
                 && let Some(seq) = self.seq.as_deref_mut()
             {
-                seq.wpp = Some(c.ctx);
+                seq.wpp = Some((c.ctx, self.palette));
             }
             if c.overrun() {
                 return bad();
@@ -1010,7 +1080,7 @@ impl<'a> Dec<'a> {
                 if self.pps.dependent_slices
                     && let Some(seq) = self.seq.as_deref_mut()
                 {
-                    seq.dependent = Some((c.ctx, self.last_qp));
+                    seq.dependent = Some((c.ctx, self.last_qp, self.palette));
                 }
                 return Ok(());
             }
@@ -1063,8 +1133,9 @@ impl<'a> Dec<'a> {
         let mut ctx = fresh;
         if r > 0 && l.wc > 1 {
             rows.wait(r - 1, 2);
-            if let Some(above) = *rows.contexts[r - 1].lock().unwrap_or_else(|e| e.into_inner()) {
+            if let Some((above, palette)) = *rows.contexts[r - 1].lock().unwrap_or_else(|e| e.into_inner()) {
                 ctx = above;
+                self.palette = palette;
             }
         }
         let mut c = Cabac::new(&self.slice.data, start, ctx);
@@ -1082,7 +1153,7 @@ impl<'a> Dec<'a> {
             self.quadtree(&mut c, self.ctb_x, self.ctb_y, l.ctb_log2, 0)?;
             let end = c.terminate() == 1;
             if cx == 1 {
-                *rows.contexts[r].lock().unwrap_or_else(|e| e.into_inner()) = Some(c.ctx);
+                *rows.contexts[r].lock().unwrap_or_else(|e| e.into_inner()) = Some((c.ctx, self.palette));
             }
             if c.overrun() {
                 return bad();
@@ -1223,6 +1294,7 @@ impl<'a> Dec<'a> {
     fn coding_unit(&mut self, c: &mut Cabac, x0: usize, y0: usize, log2: u32, depth: u32) -> Result<(), ()> {
         let size = 1usize << log2;
         self.bypass = self.pps.transquant_bypass && c.decision(BYPASS) == 1;
+        self.act = false;
         self.update_qp();
         let mut skip = false;
         if self.h.kind != hevc::I {
@@ -1246,6 +1318,15 @@ impl<'a> Dec<'a> {
             self.cu_edges(x0, y0, size);
         } else {
             intra = self.h.kind == hevc::I || c.decision(PRED_MODE) == 1;
+            let max_tb = self.sps.log2_min_tb + self.sps.log2_diff_max_min_tb;
+            if intra && self.sps.scc.palette.is_some() && log2 <= max_tb && c.decision(PALETTE_MODE) == 1 {
+                let flags = INTRA | PALETTE | base;
+                self.set_blocks(x0, y0, size, |b| *b = Block { flags, depth: depth as u8, mode: 1, qp: 0 });
+                self.palette_coding(c, x0, y0, log2)?;
+                self.cu_edges(x0, y0, size);
+                self.finish_cu(x0, y0, size);
+                return Ok(());
+            }
             if !intra || log2 == self.sps.log2_min_cb {
                 part = self.part_mode(c, intra, log2)?;
             }

@@ -1,9 +1,12 @@
 //! HEVC decoding on the CPU, written from ITU-T H.265: Main, Main 10, Main
-//! Still Picture and the range extensions' profiles (4:0:0 to 4:4:4, up to
-//! 16 bits). Parameter sets, reference picture sets and output order come
-//! from [`hwdec`](crate::hwdec); this side decodes the slices, one picture a
-//! thread, each waiting on the rows of its references, and the wavefront
-//! rows, tiles or slices of a picture on the threads left over.
+//! Still Picture, the range extensions' profiles (4:0:0 to 4:4:4, up to
+//! 16 bits, separate colour planes) and the screen content coding ones
+//! (palette mode, intra block copy, adaptive colour transform, integer
+//! motion vectors). Parameter sets, reference picture sets and output order
+//! come from [`hwdec`](crate::hwdec); this side decodes the slices, one
+//! picture a thread, each waiting on the rows of its references, and the
+//! wavefront rows, tiles or slices of a picture on the threads left over;
+//! a picture of one chain of CTBs has its rows filtered on another thread.
 
 pub(crate) mod cabac;
 pub(crate) mod filter;
@@ -12,6 +15,7 @@ mod hash;
 mod inter;
 pub(crate) mod intra;
 mod mv;
+mod palette;
 mod picture;
 mod residual;
 mod slice;
@@ -103,11 +107,11 @@ impl HevcDecoder {
     /// decoding waits unless too many are queued.
     pub fn receive(&mut self) -> Option<Frame> {
         let (pic, _, _) = self.cpu.shown.front()?;
-        if !pic.complete() && !self.flushed && self.cpu.shown.len() <= self.cpu.lag {
+        if !pic.done() && !self.flushed && self.cpu.shown.len() <= self.cpu.lag {
             return None;
         }
         let (pic, time, shown) = self.cpu.shown.pop_front()?;
-        pic.wait(pic.height);
+        pic.wait_all();
         #[cfg(test)]
         if let Some(out) = &mut self.planar {
             tests::planar(&pic, shown, self.cpu.depths, out);
@@ -160,7 +164,8 @@ fn pack(pic: &Picture, time: i64, shown: Shown, (depth_y, depth_c): (u32, u32)) 
     let (x, y, width, height) = shown.area;
     let (x, y, w, h) = (x as usize, y as usize, (width as usize).min(pic.width), (height as usize).min(pic.height));
     let (x, y) = (x.min(pic.width - w), y.min(pic.height - h));
-    let (luma, cb, cr) = (pic.luma_rows(), pic.chroma_rows(0), pic.chroma_rows(1));
+    let luma = pic.luma_rows();
+    let (c, pcw, pch, [cb, cr]) = pic.shown_chroma();
     let wide = depth_y > 8 || depth_c > 8;
     let bytes = 1 + wide as usize;
     let (sy, sc) = if wide { (16 - depth_y, 16 - depth_c) } else { (0, 0) };
@@ -182,21 +187,20 @@ fn pack(pic: &Picture, time: i64, shown: Shown, (depth_y, depth_c): (u32, u32)) 
     }
     let (cx, cw) = (x / 2, w / 2);
     let mut pair = vec![0u16; 2 * cw];
-    let c = pic.chroma;
     for (r, out) in bottom.chunks_exact_mut(stride).enumerate() {
         if !c.planes {
             pair.fill(1 << (depth_c - 1));
         } else {
             // The chroma lines and columns under each output sample.
-            let (a, b) = if c.sy == 1 { (y / 2 + r, y / 2 + r) } else { (y + 2 * r, (y + 2 * r + 1).min(pic.ch - 1)) };
+            let (a, b) = if c.sy == 1 { (y / 2 + r, y / 2 + r) } else { (y + 2 * r, (y + 2 * r + 1).min(pch - 1)) };
             for (k, plane) in [cb, cr].into_iter().enumerate() {
-                let (la, lb) = (&plane[a * pic.cw..(a + 1) * pic.cw], &plane[b * pic.cw..(b + 1) * pic.cw]);
+                let (la, lb) = (&plane[a * pcw..(a + 1) * pcw], &plane[b * pcw..(b + 1) * pcw]);
                 for (i, o) in pair.iter_mut().skip(k).step_by(2).enumerate() {
                     *o = if c.sx == 1 {
                         let v = cx + i;
                         ((la[v] as u32 + lb[v] as u32 + 1) >> 1) as u16
                     } else {
-                        let (u, v) = (x + 2 * i, (x + 2 * i + 1).min(pic.cw - 1));
+                        let (u, v) = (x + 2 * i, (x + 2 * i + 1).min(pcw - 1));
                         ((la[u] as u32 + la[v] as u32 + lb[u] as u32 + lb[v] as u32 + 2) >> 2) as u16
                     };
                 }
@@ -329,10 +333,13 @@ impl Cpu {
 
     /// Keeps a picture's buffers when nothing else holds it.
     fn reclaim(&mut self, pic: Arc<Picture>) {
-        if let Ok(p) = Arc::try_unwrap(pic)
-            && self.spare.len() < 4
+        if let Ok(mut p) = Arc::try_unwrap(pic)
+            && self.spare.len() < 6
             && (p.width, p.height) == self.size
         {
+            for c in p.colour.take().into_iter().flatten() {
+                self.reclaim(c);
+            }
             self.spare.push(p.into_buffers());
         }
     }
@@ -362,6 +369,80 @@ impl Cpu {
     }
 }
 
+impl Cpu {
+    /// The picture of colour plane `k` (the only one without separate
+    /// planes), holding the Cb and Cr ones in `colour`, and its slices.
+    fn plane(
+        &mut self,
+        p: &hevc::Picture,
+        k: usize,
+        separate: bool,
+        chroma: Chroma,
+        colour: Option<[Arc<Picture>; 2]>,
+    ) -> (Arc<Picture>, Vec<SliceJob>) {
+        let (width, height) = self.size;
+        let slot = |this: &Self, slot: usize| this.slots.get(slot).cloned().flatten().map(|pic| Picture::plane(&pic, k));
+        // What stands in for a reference that is missing.
+        let stand_in = p.refs.iter().find_map(|r| slot(self, r.slot)).or_else(|| self.last.as_ref().map(|l| Picture::plane(l, k)));
+        let mut pending = Vec::with_capacity(p.slices.len());
+        let mut refs_by_slice = Vec::with_capacity(p.slices.len());
+        for unit in &p.slices {
+            let Some(header) = unit.header.clone() else { continue };
+            if separate && header.colour_plane as usize != k {
+                continue;
+            }
+            // `None` for the picture itself, which doesn't exist yet.
+            let mut lists: [Vec<Option<RefPic>>; 2] = Default::default();
+            let mut complete = true;
+            for (l, list) in lists.iter_mut().enumerate() {
+                for &at in &unit.lists[l] {
+                    if at == Some(hevc::CURRENT) {
+                        list.push(None);
+                        continue;
+                    }
+                    let found = at.and_then(|i| {
+                        let r = p.refs.get(i)?;
+                        Some(RefPic { pic: slot(self, r.slot)?, poc: r.poc, long: r.long_term })
+                    });
+                    match found.or_else(|| stand_in.clone().map(|pic| RefPic { pic, poc: p.poc - 1, long: false })) {
+                        Some(r) => list.push(Some(r)),
+                        None => complete = false,
+                    }
+                }
+            }
+            if !complete {
+                continue;
+            }
+            let nal = p.nal(unit);
+            let data = unit_data(nal);
+            let start = header.header_bytes as usize;
+            if start >= data.len() {
+                continue;
+            }
+            let substreams = substreams(nal, start, &header, data.len() - slice::PADDING);
+            // The picture is a long-term reference of its own while it decodes.
+            let key = |r: &Option<RefPic>| r.as_ref().map_or((p.poc, true), |r| (r.poc, r.long));
+            refs_by_slice.push([0, 1].map(|l| lists[l].iter().map(key).collect()));
+            pending.push((header, data, start, substreams, lists));
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let buffers = self.spare.iter().position(|b| b.fits(width, height, chroma)).map(|i| self.spare.swap_remove(i));
+        let mut pic = Picture::new(id, p.poc, width, height, chroma, buffers, refs_by_slice);
+        pic.colour = colour;
+        let pic = Arc::new(pic);
+        let current = || RefPic { pic: pic.clone(), poc: p.poc, long: true };
+        let slices = pending
+            .into_iter()
+            .map(|(header, data, start, substreams, lists)| {
+                let lists = lists.map(|list| list.into_iter().map(|r| r.unwrap_or_else(current)).collect());
+                SliceJob { header, data, start, substreams, lists }
+            })
+            .collect();
+        (pic, slices)
+    }
+}
+
 /// What of two SPSs matters to decoding slices.
 fn same_sps(a: &crate::hevc::Sps, b: &crate::hevc::Sps) -> bool {
     (a.width, a.height, a.bit_depth_luma, a.bit_depth_chroma, a.log2_min_cb, a.log2_diff_max_min_cb, a.log2_min_tb)
@@ -370,6 +451,7 @@ fn same_sps(a: &crate::hevc::Sps, b: &crate::hevc::Sps) -> bool {
             == (b.log2_diff_max_min_tb, b.max_transform_depth_inter, b.max_transform_depth_intra, b.amp, b.sao)
         && (a.temporal_mvp, a.strong_intra_smoothing, a.chroma_format, a.rext)
             == (b.temporal_mvp, b.strong_intra_smoothing, b.chroma_format, b.rext)
+        && a.scc == b.scc
         && a.scaling.as_ref().map(|s| (s.lists, s.dc)) == b.scaling.as_ref().map(|s| (s.lists, s.dc))
         && a.pcm.map(|p| (p.bit_depth_luma, p.bit_depth_chroma, p.log2_min_size, p.log2_diff_size, p.loop_filter_disabled))
             == b.pcm.map(|p| (p.bit_depth_luma, p.bit_depth_chroma, p.log2_min_size, p.log2_diff_size, p.loop_filter_disabled))
@@ -382,7 +464,7 @@ fn same_pps(a: &crate::hevc::Pps, b: &crate::hevc::Pps) -> bool {
             (p.diff_cu_qp_delta_depth, p.cb_qp_offset, p.cr_qp_offset, p.transquant_bypass, p.tiles, p.entropy_sync),
             (p.tile_columns_minus1, p.tile_rows_minus1, p.uniform_spacing, p.column_widths.clone(), p.row_heights.clone()),
             (p.loop_filter_across_tiles, p.log2_parallel_merge_level, p.scaling.as_ref().map(|s| (s.lists, s.dc))),
-            p.rext.clone(),
+            (p.rext.clone(), p.scc.clone()),
         )
     };
     key(a) == key(b)
@@ -422,87 +504,64 @@ impl Accel for Cpu {
 
     fn hevc(&mut self, p: &hevc::Picture) -> Result<()> {
         let sps = &p.sps;
-        if sps.separate_planes || sps.scc || p.pps.scc {
-            let why = "HEVC with separate colour planes or screen content coding isn't decoded here";
-            return Err(Error::Unsupported(why.into()));
-        }
         let (width, height) = (sps.width as usize, sps.height as usize);
         if width == 0 || height == 0 || width % 8 != 0 || height % 8 != 0 {
             return Err(Error::Unsupported("bad HEVC picture size".into()));
         }
-        self.depths = (sps.bit_depth_luma, sps.bit_depth_chroma);
+        // Separate colour planes decode as three monochrome pictures at the luma bit depth.
+        let separate = sps.separate_planes;
+        self.depths = (sps.bit_depth_luma, if separate { sps.bit_depth_luma } else { sps.bit_depth_chroma });
+        let chroma = Chroma::new(if separate { 0 } else { sps.chroma_format });
         let (sps, pps) = self.sets(p);
-        // What stands in for a reference that is missing.
-        let stand_in = p.refs.iter().find_map(|r| self.slots.get(r.slot).cloned().flatten()).or_else(|| self.last.clone());
-        let mut slices = Vec::with_capacity(p.slices.len());
-        let mut refs_by_slice = Vec::with_capacity(p.slices.len());
-        for unit in &p.slices {
-            let Some(header) = unit.header.clone() else { continue };
-            let mut lists: [Vec<RefPic>; 2] = Default::default();
-            let mut complete = true;
-            for (l, list) in lists.iter_mut().enumerate() {
-                for &at in &unit.lists[l] {
-                    let found = at.and_then(|i| {
-                        let r = p.refs.get(i)?;
-                        let pic = self.slots.get(r.slot)?.clone()?;
-                        Some(RefPic { pic, poc: r.poc, long: r.long_term })
-                    });
-                    match found.or_else(|| stand_in.clone().map(|pic| RefPic { pic, poc: p.poc - 1, long: false })) {
-                        Some(r) => list.push(r),
-                        None => complete = false,
-                    }
-                }
-            }
-            if !complete {
-                continue;
-            }
-            let nal = p.nal(unit);
-            let data = unit_data(nal);
-            let start = header.header_bytes as usize;
-            if start >= data.len() {
-                continue;
-            }
-            let substreams = substreams(nal, start, &header, data.len() - slice::PADDING);
-            refs_by_slice.push([0, 1].map(|l| lists[l].iter().map(|r| (r.poc, r.long)).collect()));
-            slices.push(SliceJob { header, data, start, substreams, lists });
+        let row_threads = self.row_threads();
+        // Cr and Cb first, which the Y plane holds.
+        let mut planes: Vec<(Arc<Picture>, Vec<SliceJob>)> = Vec::new();
+        for k in (0..if separate { 3 } else { 1 }).rev() {
+            let colour = (k == 0 && separate).then(|| [planes[1].0.clone(), planes[0].0.clone()]);
+            planes.push(self.plane(p, k, separate, chroma, colour));
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        let chroma = Chroma::new(sps.chroma_format);
-        let buffers = self.spare.iter().position(|b| b.fits(width, height, chroma)).map(|i| self.spare.swap_remove(i));
-        let pic = Arc::new(Picture::new(id, p.poc, width, height, chroma, buffers, refs_by_slice));
-        let job = PictureJob {
-            pic: pic.clone(),
-            sps,
-            pps,
-            slices,
-            fallback: self.last.clone(),
-            row_threads: self.row_threads(),
-            #[cfg(test)]
-            hash: self.verify.clone().map(|results| hash::Expected { digests: std::mem::take(&mut self.expected), results }),
-        };
+        planes.reverse();
+        let main = planes[0].0.clone();
+        #[cfg(test)]
+        let mut hash = self.verify.clone().map(|results| {
+            let whole = separate.then(|| main.clone());
+            hash::Expected { digests: std::mem::take(&mut self.expected), results, whole }
+        });
+        #[cfg(test)]
+        let last = planes.len() - 1;
+        let jobs: Vec<PictureJob> = planes
+            .into_iter()
+            .enumerate()
+            .map(|(k, (pic, slices))| PictureJob {
+                pic,
+                sps: sps.clone(),
+                pps: pps.clone(),
+                slices,
+                fallback: self.last.as_ref().map(|f| Picture::plane(f, k)),
+                row_threads,
+                #[cfg(test)]
+                hash: if k == last { hash.take() } else { None },
+            })
+            .collect();
         if p.slot >= self.slots.len() {
             self.slots.resize(p.slot + 1, None);
         }
-        if let Some(old) = self.slots[p.slot].replace(pic.clone()) {
+        if let Some(old) = self.slots[p.slot].replace(main.clone()) {
             self.reclaim(old);
         }
-        self.last = Some(pic);
+        self.last = Some(main);
         let generation = self.generation.load(Ordering::Acquire);
         let workers = self.workers.get_or_insert_with(|| Workers::start(self.count, self.generation.clone()));
-        let job = Job { picture: job, generation };
-        match workers.send.as_ref().map(|s| s.send(job)) {
-            Some(Ok(())) => Ok(()),
-            Some(Err(e)) => {
+        for job in jobs {
+            let job = Job { picture: job, generation };
+            if let Some(Err(e)) = workers.send.as_ref().map(|s| s.send(job)) {
                 // No thread to decode on: the picture is decoded here.
                 let mut scratch = Scratch::default();
                 slice::decode_picture(&e.0.picture, &mut scratch);
-                Ok(())
             }
-            None => Ok(()),
         }
+        Ok(())
     }
-
     fn vp9(&mut self, _: &vp9::Picture) -> Result<()> {
         Err(Error::Unsupported("this decoder takes HEVC only".into()))
     }

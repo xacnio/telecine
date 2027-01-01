@@ -41,10 +41,18 @@ pub(crate) const RDPCM: usize = 168;
 pub(crate) const RDPCM_DIR: usize = 170;
 /// cbf_cb and cbf_cr at transform depth 4, in 4:4:4.
 pub(crate) const CBF_CHROMA_4: usize = 172;
+/// Screen content coding: palette_mode_flag, tu_residual_act_flag,
+/// palette_run_prefix, copy_above_palette_indices_flag (with
+/// copy_above_indices_for_final_run_flag) and palette_transpose_flag.
+pub(crate) const PALETTE_MODE: usize = 173;
+pub(crate) const RESIDUAL_ACT: usize = 174;
+pub(crate) const PALETTE_RUN: usize = 175;
+pub(crate) const COPY_ABOVE: usize = 183;
+pub(crate) const PALETTE_TRANSPOSE: usize = 184;
 /// StatCoeff of persistent_rice_adaptation_enabled_flag, kept with the
 /// contexts as they are stored and synchronised the same way.
-pub(crate) const STAT_COEFF: usize = 173;
-pub(crate) const CONTEXTS: usize = 177;
+pub(crate) const STAT_COEFF: usize = 185;
+pub(crate) const CONTEXTS: usize = 189;
 
 const LAST_0: [u8; 18] = [110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63];
 const LAST_1: [u8; 18] = [125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123, 108];

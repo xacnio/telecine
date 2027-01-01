@@ -2,8 +2,11 @@
 //! (8.7.2), then sample adaptive offset (8.7.3) one row behind, then the
 //! rows are published for prediction.
 
-use super::slice::{Grid, Layout, PictureJob, NO_FILTER};
+use super::slice::{Grid, Layout, PictureJob, NO_FILTER, PALETTE};
 use super::tables::{chroma_qp, BETA, TC};
+
+/// Blocks the deblocking filter leaves alone.
+const KEEP: u8 = NO_FILTER | PALETTE;
 
 /// How far the filters have come in the picture, in CTB rows.
 #[derive(Default)]
@@ -34,6 +37,10 @@ impl State {
 /// Takes the rows decoded so far, `decoded` from the top, as far as the
 /// filters can.
 pub(super) fn rows_decoded(job: &PictureJob, l: &Layout, g: &Grid, f: &mut State, decoded: usize) {
+    if job.pps.scc.curr_pic_ref {
+        // The picture predicts from itself as it was before the filters.
+        return;
+    }
     f.decoded = decoded.min(l.hc);
     run(job, l, g, f);
 }
@@ -132,7 +139,7 @@ fn deblock_row_any(job: &PictureJob, l: &Layout, g: &Grid, r: usize) {
             let qp = (p.qp as i32 + q.qp as i32 + 1) >> 1;
             let (beta, tc, _) = params(x, y, bs, qp);
             let at = (y - top) * stride + x;
-            luma_edge(luma, at, 1, stride, beta << (depth_y - 8), tc << (depth_y - 8), p.flags & NO_FILTER != 0, q.flags & NO_FILTER != 0, depth_y);
+            luma_edge(luma, at, 1, stride, beta << (depth_y - 8), tc << (depth_y - 8), p.flags & KEEP != 0, q.flags & KEEP != 0, depth_y);
         }
     }
     // Horizontal edges.
@@ -146,7 +153,7 @@ fn deblock_row_any(job: &PictureJob, l: &Layout, g: &Grid, r: usize) {
             let qp = (p.qp as i32 + q.qp as i32 + 1) >> 1;
             let (beta, tc, _) = params(x, y, bs, qp);
             let at = (y - top) * stride + x;
-            luma_edge(luma, at, stride, 1, beta << (depth_y - 8), tc << (depth_y - 8), p.flags & NO_FILTER != 0, q.flags & NO_FILTER != 0, depth_y);
+            luma_edge(luma, at, stride, 1, beta << (depth_y - 8), tc << (depth_y - 8), p.flags & KEEP != 0, q.flags & KEEP != 0, depth_y);
         }
     }
     // Chroma: edges on the 8x8 chroma grid with bS 2, four lines of the
@@ -175,7 +182,7 @@ fn deblock_row_any(job: &PictureJob, l: &Layout, g: &Grid, r: usize) {
                 let (p, q) = (block(x - 1, y), block(x, y));
                 let tc = tc_of(x, y, p.qp, q.qp);
                 let at = ((y >> sy) - ctop) * cs + (x >> sx);
-                chroma_edge(plane, at, 1, cs, tc, p.flags & NO_FILTER != 0, q.flags & NO_FILTER != 0, depth_c);
+                chroma_edge(plane, at, 1, cs, tc, p.flags & KEEP != 0, q.flags & KEEP != 0, depth_c);
             }
         }
         for y in (y_start..y_end).step_by(8 << sy).filter(|&y| y > 0) {
@@ -186,7 +193,7 @@ fn deblock_row_any(job: &PictureJob, l: &Layout, g: &Grid, r: usize) {
                 let (p, q) = (block(x, y - 1), block(x, y));
                 let tc = tc_of(x, y, p.qp, q.qp);
                 let at = ((y >> sy) - ctop) * cs + (x >> sx);
-                chroma_edge(plane, at, cs, 1, tc, p.flags & NO_FILTER != 0, q.flags & NO_FILTER != 0, depth_c);
+                chroma_edge(plane, at, cs, 1, tc, p.flags & KEEP != 0, q.flags & KEEP != 0, depth_c);
             }
         }
     }

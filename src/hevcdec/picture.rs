@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// A buffer one thread writes while others read the parts it is done with.
 /// Callers keep reads and writes apart; [`Picture`] tells them where.
@@ -136,6 +136,9 @@ pub(super) struct Picture {
     /// 4x4 blocks in raster order.
     pub motion: Shared<Motion>,
     pub slices: Vec<SliceRefs>,
+    /// With separate colour planes, the Cb and Cr planes, each decoded as
+    /// a monochrome picture of its own; this one is the Y plane.
+    pub colour: Option<[Arc<Picture>; 2]>,
     /// Luma rows that are final.
     rows: AtomicUsize,
     lock: Mutex<()>,
@@ -168,6 +171,7 @@ impl Picture {
             cr: Shared::new(b.cr),
             motion: Shared::new(b.motion),
             slices,
+            colour: None,
             rows: AtomicUsize::new(0),
             lock: Mutex::new(()),
             changed: Condvar::new(),
@@ -181,6 +185,37 @@ impl Picture {
 
     pub fn complete(&self) -> bool {
         self.rows() >= self.height
+    }
+
+    /// Whether the picture and its colour planes are all final.
+    pub fn done(&self) -> bool {
+        self.complete() && self.colour.iter().flatten().all(|c| c.complete())
+    }
+
+    /// Waits for the whole picture and its colour planes.
+    pub fn wait_all(&self) {
+        self.wait(self.height);
+        for c in self.colour.iter().flatten() {
+            c.wait(c.height);
+        }
+    }
+
+    /// Plane `k` of a picture with separate colour planes, the picture
+    /// itself otherwise.
+    pub fn plane(this: &Arc<Self>, k: usize) -> Arc<Self> {
+        match (&this.colour, k) {
+            (Some(c), 1 | 2) => c[k - 1].clone(),
+            _ => this.clone(),
+        }
+    }
+
+    /// The chroma planes as shown: format, size, and the final rows of Cb
+    /// and Cr.
+    pub fn shown_chroma(&self) -> (Chroma, usize, usize, [&[u16]; 2]) {
+        match &self.colour {
+            Some([cb, cr]) => (Chroma::new(3), self.width, self.height, [cb.luma_rows(), cr.luma_rows()]),
+            None => (self.chroma, self.cw, self.ch, [self.chroma_rows(0), self.chroma_rows(1)]),
+        }
     }
 
     /// Marks `rows` luma rows final.

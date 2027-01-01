@@ -3,7 +3,7 @@
 
 use super::{Accel, Layout, Shown};
 use crate::error::{Error, Result};
-use crate::hevc::{self, Pps, Slice, Sps};
+use crate::hevc::{self, ListEntry, Pps, Slice, Sps};
 use crate::VideoCodec;
 
 /// A picture in the decoded picture buffer.
@@ -200,7 +200,7 @@ impl State {
         if hevc::is_rasl(kind) && self.skip_rasl {
             return Ok(());
         }
-        let rext = sps.range_extension || pps.range_extension;
+        let rext = sps.range_extension || pps.range_extension || sps.scc.any() || pps.scc.any();
         let bit_depth = match (sps.chroma_format, sps.bit_depth_luma, sps.bit_depth_chroma) {
             _ if A::HIGH => sps.bit_depth_luma.max(sps.bit_depth_chroma) as u8,
             (1, 8, 8) if !rext => 8,
@@ -253,8 +253,11 @@ impl State {
 
         let (before, after, long) = self.mark_references(poc, max_lsb, &header, hevc::is_idr(kind));
         self.dpb.retain(|p| p.reference || p.output);
+        // TwoVersionsOfCurrDecPicFlag: the picture takes a second place while it decodes.
+        let two_versions = pps.scc.curr_pic_ref
+            && (sps.sao || !pps.deblocking_disabled || pps.deblocking_override);
         while self.dpb.iter().filter(|p| p.output).count() > sps.max_num_reorder as usize
-            || self.dpb.len() >= sps.max_dec_pic_buffering as usize
+            || self.dpb.len() + two_versions as usize >= sps.max_dec_pic_buffering as usize
         {
             if !self.bump(accel) {
                 break;
@@ -359,26 +362,25 @@ impl State {
     }
 }
 
+/// The list place of the picture being decoded, a reference of its own with
+/// screen content coding.
+pub(crate) const CURRENT: usize = usize::MAX;
+
 /// `RefPicList0` and `RefPicList1` of a slice (8.3.4), as places in
-/// `picture.refs`.
+/// `picture.refs` or [`CURRENT`].
 pub(crate) fn ref_lists(picture: &Picture, header: &Slice) -> [Vec<Option<usize>>; 2] {
-    let mut out: [Vec<Option<usize>>; 2] = Default::default();
-    let total = picture.before.len() + picture.after.len() + picture.long.len();
-    if header.kind == hevc::I || total == 0 {
-        return out;
-    }
-    for (x, list) in out.iter_mut().enumerate().take(if header.kind == hevc::B { 2 } else { 1 }) {
-        let sets = if x == 0 { [&picture.before, &picture.after, &picture.long] } else { [&picture.after, &picture.before, &picture.long] };
-        let active = header.num_ref_idx_minus1[x] as usize + 1;
-        let temp: Vec<Option<usize>> = sets.into_iter().flatten().copied().cycle().take(active.max(total)).collect();
-        *list = (0..active)
-            .map(|i| {
-                let at = header.list_entries[x].as_ref().map_or(i, |e| e.get(i).copied().unwrap_or(0) as usize);
-                temp.get(at).copied().flatten()
+    let counts = [picture.before.len(), picture.after.len(), picture.long.len()];
+    [0, 1].map(|x| {
+        let list = header.ref_list(x, counts);
+        list.into_iter()
+            .map(|e| match e? {
+                ListEntry::Before(i) => picture.before.get(i).copied().flatten(),
+                ListEntry::After(i) => picture.after.get(i).copied().flatten(),
+                ListEntry::Long(i) => picture.long.get(i).copied().flatten(),
+                ListEntry::Current => Some(CURRENT),
             })
-            .collect();
-    }
-    out
+            .collect()
+    })
 }
 
 #[cfg(test)]

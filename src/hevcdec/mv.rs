@@ -62,7 +62,13 @@ impl Dec<'_> {
                     idx += 1;
                 }
             }
-            self.merge(pb, part, idx)
+            let mut m = self.merge(pb, part, idx);
+            for list in 0..2 {
+                if m.uses(list) && self.integer_mv(list, m.ref_idx[list]) {
+                    m.mv[list] = m.mv[list].map(|v| (v >> 2) << 2);
+                }
+            }
+            m
         } else {
             let dir = if self.h.kind == hevc::B {
                 if w + h != 12 && c.decision(INTER_PRED + self.block(xc, yc).depth as usize) == 1 {
@@ -98,7 +104,11 @@ impl Dec<'_> {
             for list in 0..2 {
                 if m.uses(list) {
                     let p = self.amvp(pb, list, m.ref_idx[list] as usize, flag[list]);
-                    m.mv[list] = [0, 1].map(|k| (p[k] as i32).wrapping_add(mvd[list][k]) as i16);
+                    m.mv[list] = if self.integer_mv(list, m.ref_idx[list]) {
+                        [0, 1].map(|k| (((p[k] as i32) >> 2).wrapping_add(mvd[list][k]) << 2) as i16)
+                    } else {
+                        [0, 1].map(|k| (p[k] as i32).wrapping_add(mvd[list][k]) as i16)
+                    };
                 }
             }
             m
@@ -106,6 +116,16 @@ impl Dec<'_> {
         if m.uses(0) && m.uses(1) && w + h == 12 {
             m.ref_idx[1] = -1;
             m.mv[1] = [0, 0];
+        }
+        if m.uses(0) && m.uses(1) && self.two_versions && w == 8 && h == 8 {
+            // 8x8 bi-prediction at fractional positions goes with the
+            // picture being its own reference (8.5.3.2.1).
+            let integer = |mv: [i16; 2]| mv[0] & 3 == 0 && mv[1] & 3 == 0;
+            let same_ref = self.ref_poc(0, m.ref_idx[0]).map(|r| r.0) == self.ref_poc(1, m.ref_idx[1]).map(|r| r.0);
+            if !integer(m.mv[0]) && !integer(m.mv[1]) && !(m.mv[0] == m.mv[1] && same_ref) {
+                m.ref_idx[1] = -1;
+                m.mv[1] = [0, 0];
+            }
         }
         // Indices past the lists can't be predicted from.
         for list in 0..2 {
@@ -115,8 +135,14 @@ impl Dec<'_> {
         }
         m.slice = self.index as u16;
         self.set_motion_pb(x, y, w, h, m);
-        self.compensate(x, y, w, h, &m);
+        self.compensate(pb, &m);
         Ok(merge)
+    }
+
+    /// Whether vectors to reference `idx` of `list` are in whole samples:
+    /// with use_integer_mv_flag, or to the picture itself.
+    fn integer_mv(&self, list: usize, idx: i8) -> bool {
+        self.h.use_integer_mv || self.slice.lists[list].get(idx as usize).is_some_and(|r| r.pic.id == self.pic.id)
     }
 
     fn set_motion_pb(&mut self, x: usize, y: usize, w: usize, h: usize, m: Motion) {
@@ -358,17 +384,86 @@ impl Dec<'_> {
         }
     }
 
+    /// Whether the samples `mv` points at from the block `pb` are decoded
+    /// in its slice and tile, as prediction from the picture itself needs
+    /// (8.5.3.2.1).
+    fn copy_allowed(&self, pb: Pb, mv: [i16; 2]) -> bool {
+        let (sx, sy) = (self.sx, self.sy);
+        // Chroma at half sample positions reaches a sample further.
+        let frac = |k: usize, s: u32| self.cat != 0 && ((mv[k] as i32 * 2) >> s) & 7 != 0;
+        let (ox, oy) = (if frac(0, sx) { 2 } else { 0 }, if frac(1, sy) { 2 } else { 0 });
+        let (x0, y0) = (pb.x as isize + (mv[0] as isize >> 2) - ox, pb.y as isize + (mv[1] as isize >> 2) - oy);
+        let (x1, y1) = (x0 + pb.w as isize - 1 + 2 * ox, y0 + pb.h as isize - 1 + 2 * oy);
+        if !self.available(pb.xc, pb.yc, x0, y0) || !self.available(pb.xc, pb.yc, x1, y1) {
+            return false;
+        }
+        let log2 = self.l.ctb_log2;
+        let ((cx, cy), (bx, by)) = ((pb.xc >> log2, pb.yc >> log2), (x1 as usize >> log2, y1 as usize >> log2));
+        bx as isize - cx as isize <= cy as isize - by as isize
+    }
+
+    /// Prediction samples of component `ci` of the block at `px`, `py` in
+    /// its plane from the picture itself, before the in-loop filters.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_block(&mut self, ci: usize, px: usize, py: usize, pw: usize, ph: usize, mv: [i32; 2], out: usize, depth: u32) {
+        let pic = self.pic;
+        let (buf, stride, height, shift) = match ci {
+            0 => (&pic.luma, pic.width, pic.height, 2),
+            1 => (&pic.cb, pic.cw, pic.ch, 3),
+            _ => (&pic.cr, pic.cw, pic.ch, 3),
+        };
+        let mask = (1 << shift) - 1;
+        let (rx, ry) = (px as isize + (mv[0] as isize >> shift), py as isize + (mv[1] as isize >> shift));
+        // Only what the filter taps reach, inside the plane.
+        let taps = if ci == 0 { (3, 4) } else { (1, 2) };
+        let reach = |at: isize, size: usize, frac: bool, limit: usize| {
+            let (before, after) = if frac { taps } else { (0, 0) };
+            let lo = (at - before).clamp(0, limit as isize) as usize;
+            (lo, ((at + size as isize + after).clamp(0, limit as isize) as usize).max(lo))
+        };
+        let (wx0, wx1) = reach(rx, pw, mv[0] & mask != 0, stride);
+        let (wy0, wy1) = reach(ry, ph, mv[1] & mask != 0, height);
+        let (ww, wh) = (wx1 - wx0, wy1 - wy0);
+        if ww == 0 || wh == 0 {
+            return;
+        }
+        let window = &mut self.t.copy;
+        window.resize(ww * wh, 0);
+        for j in 0..wh {
+            let at = (wy0 + j) * stride + wx0;
+            // SAFETY: Decoded samples of this slice and tile (see `copy_allowed`),
+            // which no thread writes any more until the filters run.
+            window[j * ww..j * ww + ww].copy_from_slice(unsafe { buf.read(at..at + ww) });
+        }
+        let plane = Plane { data: &window[..ww * wh], stride: ww, width: ww, height: wh };
+        let (x, y) = ((rx - wx0 as isize).max(0) as usize, (ry - wy0 as isize).max(0) as usize);
+        let frac = [mv[0] & mask, mv[1] & mask];
+        let out = &mut self.t.pred[out][..pw * ph];
+        if ci == 0 {
+            inter::luma(&plane, x, y, frac.map(|v| v as i16), pw, ph, depth, out, &mut self.t.mc);
+        } else {
+            inter::chroma(&plane, x, y, frac, pw, ph, depth, out, &mut self.t.mc);
+        }
+    }
+
     /// Predicts the samples of a block from its references (8.5.3.3).
-    fn compensate(&mut self, x: usize, y: usize, w: usize, h: usize, m: &Motion) {
+    fn compensate(&mut self, pb: Pb, m: &Motion) {
+        let (x, y, w, h) = (pb.x, pb.y, pb.w, pb.h);
         let pic = self.pic;
         let same = |r: &RefPic| r.pic.width == pic.width && r.pic.height == pic.height && r.pic.chroma == pic.chroma;
-        let refs: [Option<RefPic>; 2] =
+        let mut refs: [Option<RefPic>; 2] =
             [0, 1].map(|l| m.uses(l).then(|| self.slice.lists[l].get(m.ref_idx[l] as usize).cloned()).flatten());
+        let own = [0, 1].map(|l| refs[l].as_ref().is_some_and(|r| r.pic.id == pic.id));
+        for l in 0..2 {
+            if own[l] && !self.copy_allowed(pb, m.mv[l]) {
+                refs[l] = None;
+            }
+        }
         let (sx, sy) = (self.sx, self.sy);
         // The chroma vector in eighths of a chroma sample.
         let mv_c = |mv: [i16; 2]| [(mv[0] as i32 * 2) >> sx, (mv[1] as i32 * 2) >> sy];
         for (l, r) in refs.iter().enumerate() {
-            if let Some(r) = r.as_ref().filter(|r| same(r)) {
+            if let Some(r) = r.as_ref().filter(|r| same(r) && !own[l]) {
                 let mv = m.mv[l];
                 let luma_need = y as i64 + h as i64 + (mv[1] as i64 >> 2) + 4;
                 let chroma_need = if self.cat != 0 {
@@ -390,6 +485,12 @@ impl Dec<'_> {
                 let Some(r) = r.as_ref().filter(|r| same(r)) else {
                     continue;
                 };
+                if own[l] {
+                    let mv = if ci == 0 { m.mv[l].map(|v| v as i32) } else { mv_c(m.mv[l]) };
+                    self.copy_block(ci, px, py, pw, ph, mv, l, depth);
+                    got[l] = true;
+                    continue;
+                }
                 let p = &*r.pic;
                 let out = &mut self.t.pred[l][..pw * ph];
                 if ci == 0 {

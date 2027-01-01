@@ -87,6 +87,22 @@ fn matches_the_picture_hashes() {
     }
 }
 
+/// Three monochrome streams of 8 pictures put together as the colour
+/// planes of one (`separate_colour_plane_flag`), the hashes of the three
+/// in one SEI message.
+#[test]
+fn decodes_separate_colour_planes() {
+    let data = include_bytes!("testdata/separate.265");
+    for (threads, rows) in [(1, None), (4, None), (3, Some(2))] {
+        let results = Arc::new(hash::Results::default());
+        let frames = decode_with(data, threads, rows, Some(results.clone())).unwrap();
+        assert_eq!(frames.len(), 8);
+        assert_eq!(results.matched.load(Ordering::Relaxed), 8);
+        assert_eq!(results.failed.load(Ordering::Relaxed), 0);
+        assert_eq!(checksum(&frames), 0xdf4e_b1ab_93dd_daba, "{threads} threads");
+    }
+}
+
 /// The hardware decoders' test streams; the sums are of output checked
 /// sample for sample against another decoder.
 #[test]
@@ -159,11 +175,11 @@ pub(super) fn planar(pic: &Picture, shown: Shown, (depth_y, depth_c): (u32, u32)
         }
     };
     write(pic.luma_rows(), pic.width, (x, y, w, h));
-    let c = pic.chroma;
+    let (c, cw, _, [cb, cr]) = pic.shown_chroma();
     if c.planes {
         let area = (x >> c.sx, y >> c.sy, w >> c.sx, h >> c.sy);
-        write(pic.chroma_rows(0), pic.cw, area);
-        write(pic.chroma_rows(1), pic.cw, area);
+        write(cb, cw, area);
+        write(cr, cw, area);
     }
 }
 
@@ -217,7 +233,12 @@ fn conformance() {
         let bad = results.failed.load(Ordering::Relaxed);
         let unchecked = results.unchecked.load(Ordering::Relaxed);
         // The MD5 of the output file, where the package gives one.
-        let file_md5 = output_md5(path.parent().unwrap());
+        let (file_md5, rgb) = output_md5(path.parent().unwrap()).unzip();
+        if rgb == Some(true) && !frames.is_empty() {
+            // Written as R, G, B from the coded G, B, R planes of 4:4:4.
+            let plane = raw.len() / frames.len() / 3;
+            raw = raw.chunks_exact(3 * plane).flat_map(|f| [&f[2 * plane..], &f[..plane], &f[plane..2 * plane]].concat()).collect();
+        }
         let ours = hash::md5(&raw).iter().map(|b| format!("{b:02x}")).collect::<String>();
         let file_ok = file_md5.as_ref().map(|m| *m == ours);
         let ok = bad == 0 && (matched > 0 || file_ok == Some(true)) && file_ok != Some(false);
@@ -241,8 +262,8 @@ fn conformance() {
 
 /// The MD5 of the decoded pictures a conformance package in `folder`
 /// lists: the one named after a picture file, else the one in a file
-/// named for them.
-fn output_md5(folder: &std::path::Path) -> Option<String> {
+/// named for them; and whether that file is RGB.
+fn output_md5(folder: &std::path::Path) -> Option<(String, bool)> {
     let lower = |p: &std::path::PathBuf| p.file_name().unwrap().to_string_lossy().to_lowercase();
     let listing = |p: &std::path::PathBuf| {
         p.extension().is_some_and(|e| e == "md5") || (lower(p).contains("md5") && lower(p).ends_with(".txt"))
@@ -255,14 +276,14 @@ fn output_md5(folder: &std::path::Path) -> Option<String> {
         for pair in words.windows(2) {
             let name = pair[1].trim_start_matches('*').to_lowercase();
             if hex(pair[0]) && [".yuv", ".gbr", ".rgb"].iter().any(|e| name.ends_with(e)) {
-                return Some(pair[0].to_lowercase());
+                return Some((pair[0].to_lowercase(), name.ends_with(".rgb")));
             }
         }
     }
     let listed = md5s.iter().find(|p| lower(p).contains("yuv"));
     let listed = listed.or_else(|| md5s.iter().find(|p| !lower(p).contains("_bit")))?;
     let text = std::fs::read(listed).ok()?;
-    String::from_utf8_lossy(&text).split_whitespace().find(|w| hex(w)).map(str::to_lowercase)
+    String::from_utf8_lossy(&text).split_whitespace().find(|w| hex(w)).map(|w| (w.to_lowercase(), false))
 }
 
 /// Decodes the HEVC in the file `TC_HEVC_SPEED` (MPEG-TS, MP4 or MKV) as
