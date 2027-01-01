@@ -143,6 +143,76 @@ pub(crate) fn specific_format(eac3: bool, body: &[u8]) -> Option<(u32, u16)> {
     Some(([48_000, 44_100, 32_000][fscod], output(&places).len() as u16))
 }
 
+/// The body of the MP4 `dac3` box for the AC-3 stream starting at `data`,
+/// or of the `dec3` box for E-AC-3 (ETSI TS 102 366 annex F): the
+/// independent substreams of the programme `data` starts, each with the
+/// channels its dependent substreams add.
+pub(crate) fn specific(data: &[u8]) -> Option<Vec<u8>> {
+    let first = Header::parse(data)?;
+    let fscod = match first.rate {
+        48_000 => 0,
+        44_100 => 1,
+        _ => 2,
+    };
+    let mut w = crate::bit_writer::BitWriter::new();
+    // An AC-3 frame with E-AC-3 dependent frames after it makes E-AC-3.
+    let next = data.get(first.size..).and_then(Header::parse);
+    if !first.eac3 && !next.is_some_and(|h| h.eac3 && h.kind == 1) {
+        w.put(fscod, 2);
+        // bsid and bsmod, then the bit rate code, frmsizecod's upper bits.
+        w.put(data[5] as u32, 8);
+        w.put(first.acmod as u32, 3);
+        w.bit(first.lfe);
+        w.put((data[4] & 0x3f) as u32 >> 1, 5);
+        w.put(0, 5);
+        return Some(w.finish());
+    }
+    // fscod, bsid, bsmod, acmod, lfeon, dependent substreams and their chan_loc.
+    let mut substreams: Vec<(u32, u8, u8, u8, bool, u32, u32)> = Vec::new();
+    let mut bytes = 0;
+    while let Some(h) = data.get(bytes..).and_then(Header::parse) {
+        let Some(frame) = data.get(bytes..bytes + h.size) else { break };
+        let info = Frame::read(&mut Reader::new(frame), &h).ok();
+        if h.kind != 1 {
+            if h.substream as usize != substreams.len() || substreams.len() == 8 {
+                break;
+            }
+            let bsmod = if h.eac3 { info.map_or(0, |f| f.bsmod) } else { frame[5] & 7 };
+            substreams.push((fscod, frame[5] >> 3, bsmod, h.acmod, h.lfe, 0, 0));
+        } else {
+            let Some(last) = substreams.last_mut() else { break };
+            last.5 += 1;
+            // Channel map locations 5 to 12 and 14 (LFE2) are chan_loc's bits 0 to 8.
+            let map = info.and_then(|f| f.chanmap).unwrap_or(0);
+            for (bit, location) in [5, 6, 7, 8, 9, 10, 11, 12, 14].into_iter().enumerate() {
+                if map & 0x8000 >> location != 0 {
+                    last.6 |= 1 << bit;
+                }
+            }
+        }
+        bytes += h.size;
+    }
+    let seconds = (256 * first.blocks) as u64;
+    w.put((bytes as u64 * 8 * first.rate as u64 / seconds / 1000) as u32, 13);
+    w.put(substreams.len() as u32 - 1, 3);
+    for (fscod, bsid, bsmod, acmod, lfe, dependent, chan_loc) in substreams {
+        w.put(fscod, 2);
+        w.put(bsid as u32, 5);
+        w.put(0, 1 + 1);
+        w.put(bsmod as u32, 3);
+        w.put(acmod as u32, 3);
+        w.bit(lfe);
+        w.put(0, 3);
+        w.put(dependent, 4);
+        if dependent > 0 {
+            w.put(chan_loc, 9);
+        } else {
+            w.put(0, 1);
+        }
+    }
+    Some(w.finish())
+}
+
 /// Bits of the centre, surround and Dolby Surround mix fields for `acmod`.
 fn mix_bits(acmod: u8) -> usize {
     let mut bits = 0;
@@ -381,6 +451,8 @@ struct Frame {
     blocks: usize,
     kind: u8,
     chanmap: Option<u16>,
+    /// Service type, from the informational metadata.
+    bsmod: u8,
     block_switch: bool,
     dither_flags: bool,
     allocation: bool,
@@ -410,6 +482,7 @@ impl Frame {
             blocks: h.blocks,
             kind: h.kind,
             chanmap: None,
+            bsmod: 0,
             block_switch: true,
             dither_flags: true,
             allocation: true,
@@ -496,7 +569,8 @@ impl Frame {
             }
         }
         if r.flag() {
-            r.skip(3 + 1 + 1);
+            f.bsmod = r.get(3) as u8;
+            r.skip(1 + 1);
             if acmod == 2 {
                 r.skip(4);
             }
@@ -2125,6 +2199,18 @@ mod tests {
             let p = purity(&got, 2, channel, freq, 44_100.0);
             assert!(p > 0.98, "channel {channel}: {p}");
         }
+    }
+
+    #[test]
+    fn describes_streams_for_mp4() {
+        // As another muxer writes them for these files.
+        let ac3 = specific(include_bytes!("../demuxer/testdata/sine.ac3")).unwrap();
+        assert_eq!(ac3, [0x10, 0x3d, 0x40]);
+        assert_eq!(specific_format(false, &ac3), Some((48_000, 6)));
+        let eac3 = include_bytes!("../demuxer/testdata/sine.eac3");
+        let body = specific(&eac3[..Header::parse(eac3).unwrap().size]).unwrap();
+        assert_eq!(body[2..], [0x60, 0x04, 0x00]);
+        assert_eq!(specific_format(true, &body), Some((44_100, 2)));
     }
 
     #[test]

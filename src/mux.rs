@@ -820,8 +820,15 @@ fn dops(b: &mut Boxes, head: &[u8]) {
     b.u8(head.get(9).copied().unwrap_or(2));
     b.u16(u16::from_le_bytes([head.get(10).copied().unwrap_or(0), head.get(11).copied().unwrap_or(0)]));
     b.u32(u32::from_le_bytes(head.get(12..16).and_then(|r| r.try_into().ok()).unwrap_or([0x80, 0xbb, 0, 0])));
-    b.u16(0);
-    b.u8(0);
+    b.u16(u16::from_le_bytes([head.get(16).copied().unwrap_or(0), head.get(17).copied().unwrap_or(0)]));
+    // The mapping family, and the stream counts and channel mapping of the others.
+    match head.get(18..) {
+        Some([family, table @ ..]) if *family != 0 && table.len() >= 2 => {
+            b.u8(*family);
+            b.raw(table);
+        }
+        _ => b.u8(0),
+    }
     b.close(dops);
 }
 

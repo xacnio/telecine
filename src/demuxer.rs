@@ -269,6 +269,14 @@ impl<R: Read> Demuxer<R> {
         while !demuxer.known() && !demuxer.ended && demuxer.input.position < LOOK_AHEAD {
             demuxer.step()?;
         }
+        // AC-3 and DTS take their config from a first frame.
+        while !matches!(demuxer.format, Format::Mp4(_))
+            && unlearned(&demuxer.tracks, &demuxer.queue)
+            && !demuxer.ended
+            && demuxer.input.position < LOOK_AHEAD
+        {
+            demuxer.step()?;
+        }
         for packet in &demuxer.queue {
             learn(&mut demuxer.tracks, packet);
         }
@@ -753,8 +761,24 @@ fn learn(tracks: &mut [Track], packet: &Packet) {
                 track.config = headers;
             }
         }
+        // The body of the MP4 box that describes the stream, as MP4 gives it.
+        TrackKind::Audio { codec: AudioCodec::Ac3 | AudioCodec::Eac3, .. } => {
+            track.config = crate::ac3::specific(&packet.data).unwrap_or_default();
+        }
+        TrackKind::Audio { codec: AudioCodec::Dts, .. } => {
+            track.config = crate::dts::specific(&packet.data).unwrap_or_default();
+        }
         _ => {}
     }
+}
+
+/// Whether a track still waits for the first packet its config comes from.
+fn unlearned(tracks: &[Track], queue: &VecDeque<Packet>) -> bool {
+    tracks.iter().any(|t| {
+        matches!(t.kind, TrackKind::Audio { codec: AudioCodec::Ac3 | AudioCodec::Eac3 | AudioCodec::Dts, .. })
+            && t.config.is_empty()
+            && !queue.iter().any(|p| p.track == t.id)
+    })
 }
 
 /// Video packets looked at for the time of the first frame shown.
@@ -802,6 +826,10 @@ enum Content {
     Ac3,
     /// DTS core frames, each with the DTS-HD extension substream after it.
     Dts,
+    /// Opus access units, each after its control header.
+    Opus,
+    /// AES3 sound as SMPTE 302M carries it.
+    Aes3,
     /// Picture subtitles, a packet a PES.
     Subtitles(SubtitleCodec),
 }
@@ -850,6 +878,87 @@ fn dts_frame(data: &[u8]) -> Option<usize> {
             None => Some(h.size),
         },
     }
+}
+
+/// The Opus access unit `data` starts after its control header, the
+/// samples its start trim cuts and the bytes it takes, header included.
+fn opus_unit(data: &[u8]) -> Option<(&[u8], u16, usize)> {
+    if data.len() < 3 || data[0] != 0x7f || data[1] & 0xe0 != 0xe0 {
+        return None;
+    }
+    let flags = data[1];
+    let (mut at, mut size) = (2, 0);
+    loop {
+        let byte = *data.get(at)?;
+        at += 1;
+        size += byte as usize;
+        if byte != 255 {
+            break;
+        }
+    }
+    let mut trim = 0;
+    if flags & 0x10 != 0 {
+        trim = u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?) & 0x1fff;
+        at += 2;
+    }
+    if flags & 0x08 != 0 {
+        at += 2;
+    }
+    if flags & 0x04 != 0 {
+        at += 1 + *data.get(at)? as usize;
+    }
+    Some((data.get(at..at + size)?, trim, at + size))
+}
+
+/// An `OpusHead` with no pre-skip from the body of the Opus audio
+/// descriptor: its channel configuration code, and for 0x81 the
+/// configuration after it.
+pub(crate) fn opus_descriptor(body: &[u8]) -> Option<Vec<u8>> {
+    let code = *body.first()?;
+    // Channels, mapping family, streams, coupled streams, mapping.
+    let (channels, family, streams, coupled, mapping): (u8, u8, u8, u8, Vec<u8>) = match code {
+        0x00 => (2, 255, 1, 1, vec![0, 1]),
+        0x01 | 0x02 => (code, 0, 1, code - 1, Vec::new()),
+        0x03..=0x08 => {
+            const STREAMS: [(u8, u8, &[u8]); 6] = [
+                (2, 1, &[0, 2, 1]),
+                (2, 2, &[0, 1, 2, 3]),
+                (3, 2, &[0, 4, 1, 2, 3]),
+                (4, 2, &[0, 4, 1, 2, 3, 5]),
+                (4, 3, &[0, 4, 1, 2, 3, 5, 6]),
+                (5, 3, &[0, 6, 1, 2, 3, 4, 5, 7]),
+            ];
+            let (streams, coupled, mapping) = STREAMS[code as usize - 3];
+            (code, 1, streams, coupled, mapping.to_vec())
+        }
+        0x80 => (2, 255, 2, 0, vec![0, 1]),
+        0x81 => {
+            let (channels, family) = (*body.get(1)?, *body.get(2)?);
+            if family == 0 {
+                (channels, 0, 1, channels.saturating_sub(1), Vec::new())
+            } else {
+                // Fields as wide as their largest value needs.
+                let width = |n: u32| 32 - n.saturating_sub(1).leading_zeros();
+                let mut r = crate::bitstream::Bits::new(body.get(3..)?);
+                let streams = r.bits(width(channels as u32))? as u8 + 1;
+                let coupled = r.bits(width(streams as u32 + 1))? as u8;
+                let bits = width(streams as u32 + coupled as u32 + 1);
+                let mapping = (0..channels).map(|_| r.bits(bits).map(|m| m as u8)).collect::<Option<_>>()?;
+                (channels, family, streams, coupled, mapping)
+            }
+        }
+        0x82..=0x88 => (code - 0x80, 1, code - 0x80, 0, (0..code - 0x80).collect()),
+        _ => return None,
+    };
+    let mut head = b"OpusHead".to_vec();
+    head.extend_from_slice(&[1, channels, 0, 0]);
+    head.extend_from_slice(&48_000u32.to_le_bytes());
+    head.extend_from_slice(&[0, 0, family]);
+    if family != 0 {
+        head.extend_from_slice(&[streams, coupled]);
+        head.extend_from_slice(&mapping);
+    }
+    Some(head)
 }
 
 /// An elementary stream of the program.
@@ -1365,6 +1474,64 @@ impl Ts {
                 stream.carry = bytes[at..].to_vec();
                 stream.next_audio = time;
             }
+            Content::Opus => {
+                let mut time = pts.map(|t| (t, 0)).or(stream.next_audio);
+                let mut first = discontinuity;
+                let mut rest = &data[..];
+                while let Some((unit, start_trim, used)) = opus_unit(rest) {
+                    rest = &rest[used..];
+                    let Some(length) = webm::opus_length(unit) else { continue };
+                    let samples_in = length * 48_000 / HNS_PER_SEC;
+                    if let TrackKind::Audio { sample_rate, channels, .. } = &mut track.kind
+                        && *sample_rate == 0
+                        && track.config.len() >= 19
+                    {
+                        // The first unit's trim is the stream's pre-skip.
+                        track.config[10..12].copy_from_slice(&start_trim.to_le_bytes());
+                        (*sample_rate, *channels) = (48_000, track.config[9] as u16);
+                        if start_trim > 0 {
+                            track.audio_start = Some(0);
+                        }
+                        *changed = true;
+                    }
+                    let (base, samples) = time.unwrap_or((0, 0));
+                    let t = hns(base) + to_hns(samples, 48_000);
+                    keys.note(pid as u32, t, stream.pes_at);
+                    queue.push_back(Packet {
+                        track: pid as u32,
+                        data: unit.to_vec(),
+                        pts: t,
+                        dts: t,
+                        duration: length,
+                        keyframe: true,
+                        discontinuity: std::mem::take(&mut first),
+                    });
+                    time = Some((base, samples + samples_in));
+                }
+                stream.next_audio = time;
+            }
+            Content::Aes3 => {
+                let Some((pcm, channels, bits)) = crate::ts::aes3_samples(&data) else { return };
+                if let TrackKind::Audio { sample_rate, channels: count, .. } = &mut track.kind
+                    && (*sample_rate, *count, pcm_format(&track.config)) != (48_000, channels, Some((bits, false)))
+                {
+                    (*sample_rate, *count, track.config) = (48_000, channels, pcm_config(bits, false));
+                    *changed = true;
+                }
+                let frames = (pcm.len() / (bits as usize / 8 * channels as usize)) as i64;
+                let pts = pts.unwrap_or(stream.last_pts);
+                stream.last_pts = pts + frames * 90_000 / 48_000;
+                keys.note(pid as u32, hns(pts), stream.pes_at);
+                queue.push_back(Packet {
+                    track: pid as u32,
+                    data: pcm,
+                    pts: hns(pts),
+                    dts: hns(pts),
+                    duration: to_hns(frames, 48_000),
+                    keyframe: true,
+                    discontinuity,
+                });
+            }
             Content::Ac3 => {
                 let mut bytes = std::mem::take(&mut stream.carry);
                 let from_pes = pts.map(|t| (t, 0));
@@ -1495,6 +1662,7 @@ impl Ts {
             let mut registration = [0u8; 4];
             let mut ac3 = None;
             let mut dts = false;
+            let mut opus = None;
             // DVB subtitles: their pages.
             let mut subtitling = None;
             let mut d = 0;
@@ -1511,6 +1679,7 @@ impl Ts {
                     // The DTS descriptor, or the DTS-HD one among the extension descriptors.
                     0x7b => dts = true,
                     0x7f if body.first() == Some(&0x0e) => dts = true,
+                    0x7f if body.first() == Some(&0x80) => opus = opus_descriptor(&body[1..]),
                     0x59 if body.len() >= 8 => {
                         language = Some(String::from_utf8_lossy(&body[..3]).into_owned()).filter(|l| l != "und");
                         subtitling = Some(body[4..8].to_vec());
@@ -1531,6 +1700,8 @@ impl Ts {
                 0x06 if ac3.is_some() || &registration == b"AC-3" || &registration == b"EAC3" => Content::Ac3,
                 0x82 | 0x85 | 0x86 | 0x88 => Content::Dts,
                 0x06 if dts || matches!(&registration, b"DTS1" | b"DTS2" | b"DTS3") => Content::Dts,
+                0x06 if &registration == b"Opus" => Content::Opus,
+                0x06 if &registration == b"BSSD" => Content::Aes3,
                 0x90 => Content::Subtitles(SubtitleCodec::Pgs),
                 0x06 if subtitling.is_some() => Content::Subtitles(SubtitleCodec::Dvb),
                 _ => continue,
@@ -1539,7 +1710,12 @@ impl Ts {
                 (0x87, _) | (_, b"EAC3") => AudioCodec::Eac3,
                 _ => ac3.unwrap_or(AudioCodec::Ac3),
             };
-            found.push((pid, content, language, subtitling.unwrap_or_default(), ac3));
+            // Opus without its descriptor: stereo.
+            let config = match content {
+                Content::Opus => opus.or_else(|| opus_descriptor(&[2])).unwrap_or_default(),
+                _ => subtitling.unwrap_or_default(),
+            };
+            found.push((pid, content, language, config, ac3));
         }
         let mut old = std::mem::take(&mut self.streams);
         let old_tracks = std::mem::take(tracks);
@@ -1552,6 +1728,8 @@ impl Ts {
                 Content::Mpeg => TrackKind::Audio { codec: AudioCodec::Mp3, sample_rate: 0, channels: 0 },
                 Content::Ac3 => TrackKind::Audio { codec: ac3, sample_rate: 0, channels: 0 },
                 Content::Dts => TrackKind::Audio { codec: AudioCodec::Dts, sample_rate: 0, channels: 0 },
+                Content::Opus => TrackKind::Audio { codec: AudioCodec::Opus, sample_rate: 0, channels: 0 },
+                Content::Aes3 => TrackKind::Audio { codec: AudioCodec::Pcm, sample_rate: 0, channels: 0 },
                 Content::Subtitles(codec) => TrackKind::Subtitle { codec },
             };
             // A stream that stays keeps what was learned of it.
@@ -2131,6 +2309,24 @@ pub(crate) fn config_units(codec: VideoCodec, record: &[u8]) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_opus_access_units() {
+        // A unit of 3 bytes trimming 312 samples, then one of 300 with an extension.
+        let mut data = vec![0x7f, 0xf0, 3, 0x01, 0x38, 0xf8, 0xff, 0xfe];
+        data.extend_from_slice(&[0x7f, 0xe4, 0xff, 45, 2, 9, 9]);
+        data.extend(std::iter::repeat_n(0xf8, 300));
+        let (unit, trim, used) = opus_unit(&data).unwrap();
+        assert_eq!((unit, trim, used), (&[0xf8, 0xff, 0xfe][..], 312, 8));
+        let (unit, trim, _) = opus_unit(&data[used..]).unwrap();
+        assert_eq!((unit.len(), trim), (300, 0));
+        // Codes 1 to 8 as the Vorbis channel order has them.
+        let head = opus_descriptor(&[6]).unwrap();
+        assert_eq!(head[9..], [6, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 1, 4, 2, 0, 4, 1, 2, 3, 5]);
+        // Spelled out: 4 channels in 3 streams, 1 coupled, mapping 0 1 2 3 in 3 bits each.
+        let head = opus_descriptor(&[0x81, 4, 1, 0b1001_0000, 0b0101_0011]).unwrap();
+        assert_eq!(head[18..], [1, 3, 1, 0, 1, 2, 3]);
+    }
 
     /// Video NAL units that carry pictures, whatever the framing.
     fn pictures(packet: &Packet, length_prefixed: bool, hevc: bool) -> Vec<Vec<u8>> {

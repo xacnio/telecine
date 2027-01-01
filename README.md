@@ -157,12 +157,15 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   LBR) are left out, and so is dynamic range compression. DTS in MPEG-TS
   under stream type 0x06 is found only by its descriptor or registration. DTS
   isn't encoded.
-- Copied packets go where the container carries them: MP4 and MOV take
-  AC-3, E-AC-3 and DTS only from an MP4 or MOV source, whose track holds the
-  configuration box they need, and no Vorbis; MPEG-TS takes no FLAC, ALAC,
-  Vorbis or PCM; WebM takes AV1, VP8 or VP9 with Opus or Vorbis. Other
-  pairs fail before anything is written. Opus in MPEG-TS is written but not
-  read.
+- Copied packets go where the container carries them: MP4 and MOV take no
+  Vorbis, and MP4 no 8-bit PCM; MPEG-TS takes no FLAC, ALAC or Vorbis, and
+  PCM only as SMPTE 302M carries it, 16 or 24 bits at 48 kHz in 2, 4, 6 or
+  8 channels; WebM takes AV1, VP8 or VP9 with Opus or Vorbis. Other pairs
+  fail before anything is written. The configuration box MP4 and MOV need
+  for AC-3, E-AC-3 and DTS from other containers is built from the first
+  frame; for DTS-HD from the first asset of its extension substream.
+  Big-endian PCM read from MOV comes out little endian, and 20-bit SMPTE
+  302M as 24-bit samples.
 
 ## Features in detail
 
@@ -348,7 +351,7 @@ into scaled BGRA, HDR tone mapped to SDR.
 | MOV | Yes | Yes |
 | Matroska (MKV) | Yes | Yes |
 | WebM | Yes | Yes: AV1, VP8 or VP9; Opus or Vorbis |
-| MPEG-TS | Yes | Yes: H.264, HEVC, MPEG-1 or MPEG-2; AAC, MP3, MP2, Opus, AC-3, E-AC-3 or DTS |
+| MPEG-TS | Yes | Yes: H.264, HEVC, MPEG-1 or MPEG-2; AAC, MP3, MP2, Opus, AC-3, E-AC-3, DTS or PCM (SMPTE 302M) |
 | MPEG-PS (`.mpg`, `.vob`) | Yes: MPEG-1 or MPEG-2 video; MPEG audio, AC-3, DTS, DVD LPCM; VobSub | No |
 | MPEG video (`.m2v`, `.m1v`) | Yes | No |
 | MP3 | Yes | Audio tracks (`save_audio`) |

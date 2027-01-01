@@ -44,7 +44,12 @@ enum Kind {
     /// Frames as they are: MPEG audio, AC-3, E-AC-3.
     Plain,
     Dts,
-    Opus,
+    /// Each access unit after its control header; the first ones trim
+    /// the pre-skip.
+    Opus { trim: u16 },
+    /// PCM as SMPTE 302M: 16 or 24-bit words of 2 to 8 channels, and the
+    /// frames written so far.
+    Aes3 { channels: usize, bits: u32, frames: u64 },
 }
 
 impl Stream {
@@ -157,12 +162,22 @@ impl TsSink {
         let mut pes = Vec::new();
         for (dts, pts, index, key, bytes) in samples {
             let s = &mut self.streams[index].1;
-            pes.clear();
-            let payload = payload(&s.kind, key, bytes);
-            pes_header(&mut pes, s.stream_id, pts, (dts != pts).then_some(dts), payload.len(), matches!(s.kind, Kind::Video { .. }));
-            pes.extend_from_slice(&payload);
-            let pcr = (s.pid == self.pcr_pid).then_some((dts - PCR_LEAD).max(0));
-            packets(&mut out, s.pid, &mut s.counter, &pes, pcr, key);
+            // SMPTE 302M's units hold up to 40 ms.
+            let (step, frame) = match s.kind {
+                Kind::Aes3 { channels, bits, .. } => (1920 * channels * bits as usize / 8, channels * bits as usize / 8),
+                _ => (bytes.len().max(1), 1),
+            };
+            for (i, part) in bytes.chunks(step).enumerate() {
+                let later = (i * step / frame) as i64 * 90_000 / 48_000 * (frame > 1) as i64;
+                let (pts, dts) = (pts + later, dts + later);
+                pes.clear();
+                let payload = payload(&mut s.kind, key, part);
+                let video = matches!(s.kind, Kind::Video { .. });
+                pes_header(&mut pes, s.stream_id, pts, (dts != pts).then_some(dts), payload.len(), video);
+                pes.extend_from_slice(&payload);
+                let pcr = (s.pid == self.pcr_pid).then_some((dts - PCR_LEAD).max(0));
+                packets(&mut out, s.pid, &mut s.counter, &pes, pcr, key);
+            }
         }
         self.out.write_all(&out)?;
         // Each fragment reaches the disk whole.
@@ -216,10 +231,23 @@ fn stream(track: &TrackInfo, pid: u16) -> Result<Stream> {
             }
             // MPEG-2 audio below 32 kHz.
             AudioCodec::Mp3 => (if *sample_rate < 32_000 { 0x04 } else { 0x03 }, 0xC0, Kind::Plain),
-            AudioCodec::Opus if *channels <= 2 => {
-                // Registration "Opus", and the channel count of mapping family 0.
-                descriptors = vec![0x05, 4, b'O', b'p', b'u', b's', 0x7F, 2, 0x80, *channels as u8];
-                (0x06, 0xBD, Kind::Opus)
+            AudioCodec::Opus => {
+                // Registration "Opus", and the channel configuration in an extension descriptor.
+                let config = opus_channels(&track.config).ok_or(Error::Unsupported("an Opus track without its header".into()))?;
+                descriptors = [&[0x05, 4, b'O', b'p', b'u', b's', 0x7F, 1 + config.len() as u8, 0x80][..], &config].concat();
+                let trim = u16::from_le_bytes([track.config[10], track.config[11]]);
+                (0x06, 0xBD, Kind::Opus { trim })
+            }
+            AudioCodec::Pcm => {
+                let bits = match crate::demuxer::pcm_format(&track.config) {
+                    Some((bits @ (16 | 24), false)) => bits,
+                    _ => return Err(Error::Unsupported("MPEG-TS output carries 16 or 24-bit integer PCM only".into())),
+                };
+                if *sample_rate != 48_000 || !matches!(channels, 2 | 4 | 6 | 8) {
+                    return Err(Error::Unsupported("MPEG-TS output carries PCM at 48 kHz in 2, 4, 6 or 8 channels".into()));
+                }
+                descriptors = vec![0x05, 4, b'B', b'S', b'S', b'D'];
+                (0x06, 0xBD, Kind::Aes3 { channels: *channels as usize, bits, frames: 0 })
             }
             // As DVB carries them: private data with an AC-3 or enhanced AC-3
             // descriptor that sets no flags.
@@ -233,7 +261,6 @@ fn stream(track: &TrackInfo, pid: u16) -> Result<Stream> {
             }
             // Registered by its frame length, once the first frame tells it.
             AudioCodec::Dts => (0x06, 0xBD, Kind::Dts),
-            AudioCodec::Opus => return Err(Error::Unsupported("Opus with more than two channels in MPEG-TS".into())),
             other => return Err(Error::Unsupported(format!("{other:?} in MPEG-TS output"))),
         },
         Media::Subtitle { .. } => return Err(Error::Unsupported("subtitles in MPEG-TS output".into())),
@@ -301,8 +328,96 @@ pub(crate) fn adts(header: &[u8; 7], size: usize) -> [u8; 7] {
     h
 }
 
+/// The channel configuration code of the Opus audio descriptor for an
+/// `OpusHead`, and for code 0x81 the configuration after it.
+fn opus_channels(head: &[u8]) -> Option<Vec<u8>> {
+    let (channels, family) = (*head.get(9)?, *head.get(18)?);
+    let (streams, coupled) = (head.get(19).copied().unwrap_or(1), head.get(20).copied().unwrap_or(channels - 1));
+    let mapping = head.get(21..21 + channels as usize).unwrap_or_default();
+    let vorbis: [&[u8]; 6] =
+        [&[0, 2, 1], &[0, 1, 2, 3], &[0, 4, 1, 2, 3], &[0, 4, 1, 2, 3, 5], &[0, 4, 1, 2, 3, 5, 6], &[0, 6, 1, 2, 3, 4, 5, 7]];
+    let standard = [(2, 1), (2, 2), (3, 2), (4, 2), (4, 3), (5, 3)];
+    let code = match (family, channels) {
+        (0, 1 | 2) => channels,
+        (1, 3..=8) if (streams, coupled) == standard[channels as usize - 3] && mapping == vorbis[channels as usize - 3] => {
+            channels
+        }
+        (255, 2) if (streams, coupled, mapping) == (1, 1, &[0, 1][..]) => 0x00,
+        (255, 2) if (streams, coupled, mapping) == (2, 0, &[0, 1][..]) => 0x80,
+        (1, 2..=8) if coupled == 0 && streams == channels && mapping.iter().copied().eq(0..channels) => 0x80 + channels,
+        _ => {
+            // Fields as wide as their largest value needs.
+            let width = |n: u32| 32 - n.saturating_sub(1).leading_zeros();
+            let mut w = crate::bit_writer::BitWriter::new();
+            w.put(0x81, 8);
+            w.put(channels as u32, 8);
+            w.put(family as u32, 8);
+            if family != 0 {
+                w.put(streams as u32 - 1, width(channels as u32));
+                w.put(coupled as u32, width(streams as u32 + 1));
+                for &m in mapping {
+                    w.put(m as u32, width(streams as u32 + coupled as u32 + 1));
+                }
+            }
+            return Some(w.finish());
+        }
+    };
+    Some(vec![code])
+}
+
+/// SMPTE 302M's PES payload for little endian PCM of 16 or 24-bit samples:
+/// its header, then each channel pair's words, the samples least
+/// significant bit first with their validity, user, channel status and
+/// frame start bits after. `frames` counts the frames before, for the frame
+/// start bit of each 192.
+fn aes3_payload(pcm: &[u8], channels: usize, bits: u32, frames: &mut u64) -> Vec<u8> {
+    let bytes = bits as usize / 8;
+    let count = pcm.len() / (bytes * channels);
+    let mut w = crate::bit_writer::BitWriter::new();
+    for frame in pcm.chunks_exact(bytes * channels).take(count) {
+        let start = frames.is_multiple_of(192);
+        for (i, sample) in frame.chunks_exact(bytes).enumerate() {
+            let value = sample.iter().rev().fold(0u32, |v, &b| v << 8 | b as u32);
+            w.put(value.reverse_bits() >> (32 - bits), bits);
+            // V, U and C clear, F on the first subframe of a block.
+            w.put((start && i % 2 == 0) as u32, 4);
+        }
+        *frames += 1;
+    }
+    let data = w.finish();
+    let code = (channels / 2 - 1) as u8;
+    let size = data.len() as u16;
+    let mut out = vec![(size >> 8) as u8, size as u8, code << 6, if bits == 24 { 0x20 } else { 0 }];
+    out.extend_from_slice(&data);
+    out
+}
+
+/// Little endian PCM from a SMPTE 302M PES payload, with its channels and
+/// bits: 20-bit words come as 24-bit samples.
+pub(crate) fn aes3_samples(payload: &[u8]) -> Option<(Vec<u8>, u16, u32)> {
+    let header = payload.get(..4)?;
+    let size = u16::from_be_bytes([header[0], header[1]]) as usize;
+    let channels = 2 * (header[2] as usize >> 6) + 2;
+    let word = [16, 20, 24, 0][(header[3] >> 4 & 3) as usize];
+    if word == 0 {
+        return None;
+    }
+    let data = payload.get(4..4 + size).unwrap_or(&payload[4..]);
+    let bits = if word == 16 { 16 } else { 24 };
+    let mut r = crate::bitstream::Bits::new(data);
+    let mut out = Vec::with_capacity(data.len() * bits as usize / (word as usize + 4) + 8);
+    let frames = data.len() * 8 / ((word as usize + 4) * channels);
+    for _ in 0..frames * channels {
+        let value = (r.bits(word)? as u32).reverse_bits() >> (32 - word);
+        r.skip(4);
+        let value = value << (bits - word);
+        out.extend_from_slice(&value.to_le_bytes()[..bits as usize / 8]);
+    }
+    Some((out, channels as u16, bits))
+}
+
 /// A sample as the elementary stream carries it.
-fn payload(kind: &Kind, key: bool, sample: &[u8]) -> Vec<u8> {
+fn payload(kind: &mut Kind, key: bool, sample: &[u8]) -> Vec<u8> {
     match kind {
         Kind::Video { hevc, sets, length } => {
             let mut out = Vec::with_capacity(sample.len() + 64);
@@ -337,14 +452,21 @@ fn payload(kind: &Kind, key: bool, sample: &[u8]) -> Vec<u8> {
             out
         }
         Kind::Plain | Kind::Dts => sample.to_vec(),
-        Kind::Opus => {
-            // The control header, then the size as runs of 255.
-            let mut out = vec![0x7F, 0xE0];
+        Kind::Opus { trim } => {
+            // The control header, the size as runs of 255, and at the start
+            // what to trim of each unit.
+            let cut = (*trim as i64).min(crate::demuxer::opus_length(sample).unwrap_or(0) * 48_000 / HNS_PER_SEC) as u16;
+            *trim -= cut;
+            let mut out = vec![0x7F, if cut > 0 { 0xF0 } else { 0xE0 }];
             out.extend(std::iter::repeat_n(0xFF, sample.len() / 255));
             out.push((sample.len() % 255) as u8);
+            if cut > 0 {
+                out.extend_from_slice(&cut.min(0x1fff).to_be_bytes());
+            }
             out.extend_from_slice(sample);
             out
         }
+        Kind::Aes3 { channels, bits, frames } => aes3_payload(sample, *channels, *bits, frames),
     }
 }
 
@@ -448,6 +570,36 @@ fn packets(out: &mut Vec<u8>, pid: u16, counter: &mut u8, data: &[u8], pcr: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packs_pcm_as_aes3() {
+        for (bits, channels) in [(16, 2), (24, 6)] {
+            let pcm: Vec<u8> = (0..1000 * channels * bits / 8).map(|i| (i * 7919 % 251) as u8).collect();
+            let mut frames = 0;
+            let payload = aes3_payload(&pcm, channels, bits as u32, &mut frames);
+            assert_eq!(frames, 1000);
+            assert_eq!(payload.len() - 4, 1000 * channels / 2 * (bits + 4) / 4);
+            assert_eq!(aes3_samples(&payload), Some((pcm, channels as u16, bits as u32)));
+        }
+        // The first A subframe of a block has its frame start bit, last in its word.
+        let mut frames = 0;
+        let payload = aes3_payload(&[0x01, 0x00, 0x00, 0x00], 2, 16, &mut frames);
+        assert_eq!(payload[4..], [0x80, 0x00, 0x10, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn describes_opus_channels() {
+        let head = |channels: u8, family: u8, table: &[u8]| {
+            [b"OpusHead", &[1, channels, 0x38, 1, 0x80, 0xbb, 0, 0, 0, 0, family][..], table].concat()
+        };
+        assert_eq!(opus_channels(&head(2, 0, &[])), Some(vec![2]));
+        assert_eq!(opus_channels(&head(6, 1, &[4, 2, 0, 4, 1, 2, 3, 5])), Some(vec![6]));
+        assert_eq!(opus_channels(&head(2, 255, &[2, 0, 0, 1])), Some(vec![0x80]));
+        // Anything else spelled out: 4 channels in 3 streams, 1 coupled.
+        let explicit = opus_channels(&head(4, 1, &[3, 1, 0, 1, 2, 3])).unwrap();
+        assert_eq!(explicit[..3], [0x81, 4, 1]);
+        assert_eq!(crate::demuxer::opus_descriptor(&explicit).unwrap()[18..], [1, 3, 1, 0, 1, 2, 3]);
+    }
 
     #[test]
     fn crc_of_a_pat() {

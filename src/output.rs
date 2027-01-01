@@ -84,8 +84,8 @@ impl Container {
             Self::Ts if !matches!(video, VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Mpeg2) => {
                 Err(Error::Unsupported("MPEG-TS output carries H.264, HEVC and MPEG-2 video".into()))
             }
-            Self::Ts if audio.is_some_and(|a| !matches!(a, Aac | HeAac | HeAacV2 | Mp3 | Opus | Ac3 | Eac3 | Dts)) => {
-                Err(Error::Unsupported("MPEG-TS output carries AAC, MP3, MP2, Opus, AC-3, E-AC-3 or DTS sound".into()))
+            Self::Ts if audio.is_some_and(|a| !matches!(a, Aac | HeAac | HeAacV2 | Mp3 | Opus | Ac3 | Eac3 | Dts | Pcm)) => {
+                Err(Error::Unsupported("MPEG-TS output carries AAC, MP3, MP2, Opus, AC-3, E-AC-3, DTS or PCM sound".into()))
             }
             Self::Mp4 | Self::Mp4Fragmented | Self::Mov | Self::MovFragmented if audio == Some(Vorbis) => {
                 Err(Error::Unsupported("MP4 and MOV output don't carry Vorbis".into()))
@@ -97,15 +97,27 @@ impl Container {
     /// Fails when this container can't carry a copied audio track as it is.
     pub(crate) fn carries(self, audio: &AudioTrack) -> Result<()> {
         let mp4 = matches!(self, Self::Mp4 | Self::Mp4Fragmented | Self::Mov | Self::MovFragmented);
-        // Their sample entries need the configuration box an MP4 source has.
-        let from_mp4 =
-            |name: &str| Err(Error::Unsupported(format!("MP4 and MOV output take {name} only from MP4 or MOV")));
+        // Their sample entries need a configuration box, from an MP4 source or a first frame.
+        let from_mp4 = |name: &str| Err(Error::Unsupported(format!("MP4 and MOV output need a frame of {name} first")));
         match audio.codec {
             AudioCodec::Ac3 if mp4 && audio.config.is_empty() => from_mp4("AC-3"),
             AudioCodec::Eac3 if mp4 && audio.config.is_empty() => from_mp4("E-AC-3"),
             AudioCodec::Dts if mp4 && audio.config.len() < 14 => from_mp4("DTS"),
-            AudioCodec::Opus if self == Self::Ts && audio.channels > 2 => {
-                Err(Error::Unsupported("MPEG-TS output carries Opus in up to two channels".into()))
+            // ISO's PCM sample entries take 16 bits and up; QuickTime's take 8.
+            AudioCodec::Pcm
+                if matches!(self, Self::Mp4 | Self::Mp4Fragmented)
+                    && crate::demuxer::pcm_format(&audio.config).is_some_and(|(bits, _)| bits == 8) =>
+            {
+                Err(Error::Unsupported("MP4 output carries PCM of 16 bits and up; MOV takes 8-bit".into()))
+            }
+            // As SMPTE 302M.
+            AudioCodec::Pcm
+                if self == Self::Ts
+                    && (audio.sample_rate != 48_000
+                        || !matches!(audio.channels, 2 | 4 | 6 | 8)
+                        || !matches!(crate::demuxer::pcm_format(&audio.config), Some((16 | 24, false)))) =>
+            {
+                Err(Error::Unsupported("MPEG-TS output carries PCM of 16 or 24 bits at 48 kHz in 2, 4, 6 or 8 channels".into()))
             }
             _ => Ok(()),
         }

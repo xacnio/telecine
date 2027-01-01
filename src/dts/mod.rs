@@ -183,6 +183,261 @@ pub(crate) fn hd_size(data: &[u8]) -> Option<usize> {
     Some(r.get(size) as usize + 1)
 }
 
+/// What the first asset of a DTS-HD extension substream holds (ETSI TS
+/// 102 114 clause 7.5).
+#[derive(Default)]
+struct Substream {
+    /// Bytes of the substream.
+    size: usize,
+    /// Of the asset: the highest rate, bits, speaker mask and whether it
+    /// has an embedded stereo downmix, where its static fields tell.
+    rate: u32,
+    bits: u32,
+    speakers: u16,
+    channels: u32,
+    stereo: bool,
+    /// Its coding components as `nuCoreExtensionMask` has them.
+    components: u32,
+    assets: u32,
+    /// Samples a frame, at `clock` Hz.
+    duration: u32,
+    clock: u32,
+}
+
+/// Components of the extension substream: core, XBR, XXCH, X96, LBR, XLL.
+const HD_CORE: u32 = 0x010;
+const HD_XBR: u32 = 0x020;
+const HD_XXCH: u32 = 0x040;
+const HD_X96: u32 = 0x080;
+const HD_LBR: u32 = 0x100;
+const HD_XLL: u32 = 0x200;
+
+/// Channels of a speaker mask: its pairs count twice.
+fn speakers_in(mask: u32) -> u32 {
+    (0..16).filter(|bit| mask >> bit & 1 != 0).map(|bit| if 0xae66 >> bit & 1 != 0 { 2 } else { 1 }).sum()
+}
+
+/// The header and first asset descriptor of the extension substream `data` starts.
+fn substream(data: &[u8]) -> Option<Substream> {
+    let mut r = Bits::new(data);
+    if r.get(32) != SYNC_HD {
+        return None;
+    }
+    r.skip(8);
+    let index = r.get(2) + 1;
+    let wide = r.flag();
+    let (header_bits, size_bits) = if wide { (12, 20) } else { (8, 16) };
+    r.skip(header_bits);
+    let mut out = Substream { size: r.get(size_bits) as usize + 1, assets: 1, ..Default::default() };
+    let fixed = r.flag();
+    let mut mix_outputs = Vec::new();
+    if fixed {
+        out.clock = [32_000, 44_100, 48_000, 0][r.get(2) as usize];
+        out.duration = 512 * (r.get(3) + 1);
+        if r.flag() {
+            r.skip(36);
+        }
+        let presentations = r.get(3) + 1;
+        out.assets = r.get(3) + 1;
+        let masks: Vec<u32> = (0..presentations).map(|_| r.get(index)).collect();
+        for mask in masks {
+            for ss in 0..index {
+                if mask >> ss & 1 != 0 {
+                    r.skip(8);
+                }
+            }
+        }
+        if r.flag() {
+            r.skip(2);
+            let bits = (r.get(2) + 1) << 2;
+            for _ in 0..r.get(2) + 1 {
+                mix_outputs.push(speakers_in(r.get(bits)));
+            }
+        }
+    }
+    r.skip(out.assets as usize * size_bits as usize);
+    // The first asset's descriptor.
+    r.skip(9 + 3);
+    let (mut stereo, mut six) = (false, false);
+    if fixed {
+        if r.flag() {
+            r.skip(4);
+        }
+        if r.flag() {
+            r.skip(24);
+        }
+        if r.flag() {
+            let bytes = r.get(10) as usize + 1;
+            r.skip(8 * bytes);
+        }
+        out.bits = r.get(5) + 1;
+        const RATES_HD: [u32; 16] = [
+            8000, 16000, 32000, 64000, 128_000, 22050, 44100, 88200, 176_400, 352_800, 12000, 24000, 48000, 96000,
+            192_000, 384_000,
+        ];
+        out.rate = RATES_HD[r.get(4) as usize];
+        out.channels = r.get(8) + 1;
+        let channels = out.channels;
+        if r.flag() {
+            stereo = channels > 2 && r.flag();
+            six = channels > 6 && r.flag();
+            let mut mask_bits = 0;
+            if r.flag() {
+                mask_bits = (r.get(2) + 1) << 2;
+                out.speakers = r.get(mask_bits) as u16;
+            }
+            let sets = r.get(3);
+            if sets > 0 && mask_bits == 0 {
+                return None;
+            }
+            let layouts: Vec<u32> = (0..sets).map(|_| r.get(mask_bits)).collect();
+            for layout in layouts {
+                let decoded = r.get(5) + 1;
+                for _ in 0..speakers_in(layout) {
+                    let map = r.get(decoded);
+                    r.skip(5 * map.count_ones() as usize);
+                }
+            }
+        } else {
+            r.skip(3);
+        }
+    }
+    out.stereo = stereo;
+    let drc = r.flag();
+    if drc {
+        r.skip(8);
+    }
+    if r.flag() {
+        r.skip(5);
+    }
+    if drc && stereo {
+        r.skip(8);
+    }
+    if !mix_outputs.is_empty() && r.flag() {
+        r.skip(1 + 6);
+        if r.get(2) < 3 {
+            r.skip(3);
+        } else {
+            r.skip(8);
+        }
+        let per_channel = r.flag();
+        for &n in &mix_outputs {
+            r.skip(6 * if per_channel { n as usize } else { 1 });
+        }
+        let mut decoded = vec![out.channels];
+        if six {
+            decoded.push(6);
+        }
+        if stereo {
+            decoded.push(2);
+        }
+        for &n in &mix_outputs {
+            for &channels in &decoded {
+                for _ in 0..channels {
+                    let map = r.get(n);
+                    r.skip(6 * map.count_ones() as usize);
+                }
+            }
+        }
+    }
+    out.components = match r.get(2) {
+        0 => r.get(12),
+        1 => HD_XLL,
+        2 => HD_LBR,
+        _ => 0,
+    };
+    Some(out)
+}
+
+/// The body of the MP4 `ddts` box for the DTS stream `data` starts: a core
+/// frame and the extension substream after it, or an extension substream
+/// alone (ETSI TS 102 114 annex E).
+pub(crate) fn specific(data: &[u8]) -> Option<Vec<u8>> {
+    let core = Header::parse(data);
+    let (hd_at, pcmr) = match &core {
+        Some(h) => {
+            let mut r = Bits::new(data);
+            r.skip(38);
+            let protected = r.flag();
+            r.skip(88 - 39 + if protected { 16 } else { 0 } + 7);
+            (h.size, r.get(3))
+        }
+        None => (0, 0),
+    };
+    let hd = data.get(hd_at..).and_then(substream);
+    if core.is_none() && hd.is_none() {
+        return None;
+    }
+    // The extension in the core frame: XCh, X96 or XXCh.
+    let in_core = core.and_then(|h| h.extension).filter(|id| matches!(id, 0 | 2 | 6));
+    let parts = hd.as_ref().map_or(0, |s| s.components & 0x3f0);
+    let construction = match (core.is_some(), in_core, parts) {
+        (true, None, 0) => 1,
+        (true, Some(0), 0) => 2,
+        (true, Some(6), 0) => 3,
+        (true, Some(2), 0) => 4,
+        (true, None, HD_XXCH) => 5,
+        (true, None, HD_XBR) => 6,
+        (true, Some(0), HD_XBR) => 7,
+        (true, Some(6), HD_XBR) => 8,
+        (true, None, 0x060) => 9,
+        (true, None, HD_X96) => 10,
+        (true, Some(0), HD_X96) => 11,
+        (true, Some(6), HD_X96) => 12,
+        (true, None, 0x0c0) => 13,
+        (true, None, HD_XLL) => 14,
+        (true, Some(0), HD_XLL) => 15,
+        (true, Some(2), HD_XLL) => 16,
+        (false, _, HD_XLL) => 17,
+        (false, _, HD_LBR) => 18,
+        (false, _, HD_CORE) => 19,
+        (false, _, 0x050) => 20,
+        (false, _, 0x210) => 21,
+        _ => 0,
+    };
+    let hd_rate = hd.as_ref().map_or(0, |s| s.rate);
+    let core_rate = core.map_or(0, |h| h.rate * if in_core == Some(2) || parts & HD_X96 != 0 { 2 } else { 1 });
+    let rate = hd_rate.max(core_rate);
+    // Seconds a frame lasts, as samples at `rate`.
+    let samples = match (&core, &hd) {
+        (Some(h), _) => (32 * h.blocks) as u64 * rate as u64 / h.rate as u64,
+        (None, Some(s)) if s.clock > 0 => s.duration as u64 * rate as u64 / s.clock as u64,
+        _ => return None,
+    };
+    let bytes = hd_at + hd.as_ref().map_or(0, |s| s.size);
+    let bitrate = (bytes as u64 * 8 * rate as u64 / samples.max(1)) as u32;
+    let bits = match hd.as_ref().map(|s| s.bits).filter(|&b| b > 0) {
+        Some(bits) => bits,
+        None if pcmr >= 5 => 24,
+        None if pcmr >= 2 => 20,
+        None => 16,
+    };
+    let layout = match hd.as_ref().map(|s| s.speakers).filter(|&m| m != 0) {
+        Some(mask) => mask,
+        None => core.map_or(0, |h| {
+            const BY_AMODE: [u16; 10] = [0x1, 0x2, 0x2, 0x2, 0x2, 0x3, 0x12, 0x13, 0x6, 0x7];
+            let xch = in_core == Some(0);
+            BY_AMODE[h.amode as usize] | if h.lff > 0 { 0x8 } else { 0 } | if xch { 0x10 } else { 0 }
+        }),
+    };
+    let mut w = crate::bit_writer::BitWriter::new();
+    w.put(rate, 32);
+    w.put(bitrate, 32);
+    w.put(bitrate, 32);
+    w.put(if bits > 16 { 24 } else { 16 }, 8);
+    w.put(((samples / 512).max(1).ilog2()).min(3), 2);
+    w.put(construction, 5);
+    w.bit(core.is_some_and(|h| h.lff > 0));
+    w.put(core.map_or(31, |h| if matches!(h.amode, 1 | 3) { 31 } else { h.amode as u32 }), 6);
+    w.put(core.map_or(0, |h| h.size.min(16383) as u32), 14);
+    w.bit(hd.as_ref().is_some_and(|s| s.stereo));
+    w.put(0, 3);
+    w.put(layout as u32, 16);
+    w.bit(hd.as_ref().is_some_and(|s| s.assets > 1));
+    w.put(0, 1 + 1 + 5);
+    Some(w.finish())
+}
+
 /// Rate and channels of the stream `data` starts: the core's, with the
 /// centre surround of XCh.
 pub(crate) fn stream_format(data: &[u8]) -> Option<(u32, u16)> {
@@ -1023,6 +1278,22 @@ mod tests {
             let p = purity(&got, 6, channel, freq);
             assert!(p > 0.98, "channel {channel}: {p}");
         }
+    }
+
+    #[test]
+    fn describes_a_core_stream_for_mp4() {
+        let h = Header::parse(SINE).unwrap();
+        let body = specific(SINE).unwrap();
+        assert_eq!(body.len(), 20);
+        assert_eq!(u32::from_be_bytes(body[..4].try_into().unwrap()), 48_000);
+        let bitrate = (h.size * 8 * 48_000 / (32 * h.blocks)) as u32;
+        assert_eq!(u32::from_be_bytes(body[4..8].try_into().unwrap()), bitrate);
+        // 512 samples a frame, core only, an LFE, 3/2 channels, the core's size.
+        assert_eq!(body[13], 0b0000_0011);
+        assert_eq!(body[14] >> 2, 9);
+        assert_eq!(((body[14] as usize & 3) << 12) | (body[15] as usize) << 4 | body[16] as usize >> 4, h.size);
+        // C, L/R, Ls/Rs and the LFE.
+        assert_eq!(u16::from_be_bytes([body[17], body[18]]), 0x000f);
     }
 
     /// The frames of `stream` in 14-bit little endian words, each word's top

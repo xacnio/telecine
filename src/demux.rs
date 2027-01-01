@@ -518,7 +518,12 @@ pub(crate) fn opus_head(dops: &[u8]) -> Option<Vec<u8>> {
     head.extend_from_slice(&u16::from_be_bytes(dops.get(2..4)?.try_into().ok()?).to_le_bytes());
     head.extend_from_slice(&u32_at(dops, 4)?.to_le_bytes());
     head.extend_from_slice(&u16::from_be_bytes(dops.get(8..10)?.try_into().ok()?).to_le_bytes());
-    head.push(0);
+    // The mapping family, and for the others the stream counts and mapping.
+    let family = *dops.get(10)?;
+    head.push(family);
+    if family != 0 {
+        head.extend_from_slice(dops.get(11..13 + *dops.get(1)? as usize)?);
+    }
     Some(head)
 }
 
