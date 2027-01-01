@@ -70,10 +70,11 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 - AVI, ASF (WMV) and FLV files, and video codecs the crate doesn't decode
   (MPEG-4 Part 2, VC-1, WMV), aren't read; Windows' export and media tools
   hand them to Media Foundation.
-- Under Wayland the player's window has a title bar only where the compositor
-  draws one (xdg-decoration; GNOME doesn't): without it the window moves by
-  dragging and resizes from its edges. Compositors without cursor-shape-v1
-  leave the pointer over it as it was.
+- Under Wayland, where the compositor draws no title bar (xdg-decoration;
+  GNOME doesn't), the player draws a plain one of its own: the title, minimize,
+  maximize and close, not themed, with no window menu or shadow
+  (`TELECINE_CSD=1` asks for it everywhere). Without cursor-shape-v1 the
+  pointer images come from the XCursor theme (`XCURSOR_THEME`, `XCURSOR_SIZE`).
 
 **Not tested yet**
 
@@ -86,7 +87,8 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   and drop, and PipeWire's own latency have not run on a real desktop yet.
   The player's Wayland window ran on headless compositors, keys and the mouse
   through virtual devices; a file dragged over it got as far as the window
-  accepting it, not to the drop.
+  accepting it, not to the drop. Its own title bar was only seen drawn, not
+  clicked.
 
 **On Windows**
 

@@ -30,9 +30,7 @@ impl Text {
         Self { face: Face::load().ok(), size: 0, glyphs: HashMap::new() }
     }
 
-    /// Draws `text` over the bottom of a BGRA picture.
-    pub fn draw(&mut self, canvas: &mut [u8], width: usize, height: usize, text: &str) {
-        let size = (height as f32 * 0.055).clamp(14.0, 96.0).round() as u32;
+    fn resize(&mut self, size: u32) -> (i32, i32) {
         if size != self.size {
             self.glyphs.clear();
             self.size = size;
@@ -40,10 +38,50 @@ impl Text {
                 face.set_size(size);
             }
         }
-        let (ascent, line) = match &self.face {
+        match &self.face {
             Some(face) => face.metrics(),
             None => font::metrics(size),
-        };
+        }
+    }
+
+    /// Draws one line of `text` `size` pixels high in `color` (BGR) into a
+    /// BGRA canvas: from `left` across, centred in its rows, and cut off
+    /// before `right`.
+    pub fn label(&mut self, canvas: &mut [u8], width: usize, (left, right): (i32, i32), size: u32, color: [u8; 3], text: &str) {
+        let (ascent, line) = self.resize(size);
+        let height = canvas.len() / (width * 4).max(1);
+        let baseline = (height as i32 - line) / 2 + ascent;
+        let mut pen = left;
+        for c in text.chars() {
+            let glyph = self.glyph(c);
+            if pen + glyph.advance > right.min(width as i32) {
+                break;
+            }
+            for gy in 0..glyph.rows {
+                let y = baseline - glyph.top + gy as i32;
+                if !(0..height as i32).contains(&y) {
+                    continue;
+                }
+                for gx in 0..glyph.width {
+                    let x = pen + glyph.left + gx as i32;
+                    let alpha = glyph.alpha[gy * glyph.width + gx] as u32;
+                    if alpha == 0 || !(0..width as i32).contains(&x) {
+                        continue;
+                    }
+                    let at = (y as usize * width + x as usize) * 4;
+                    for (c, &to) in canvas[at..at + 3].iter_mut().zip(&color) {
+                        *c = ((*c as u32 * (255 - alpha) + to as u32 * alpha) / 255) as u8;
+                    }
+                }
+            }
+            pen += glyph.advance;
+        }
+    }
+
+    /// Draws `text` over the bottom of a BGRA picture.
+    pub fn draw(&mut self, canvas: &mut [u8], width: usize, height: usize, text: &str) {
+        let size = (height as f32 * 0.055).clamp(14.0, 96.0).round() as u32;
+        let (ascent, line) = self.resize(size);
         let edge = (size as f32 / 16.0).clamp(1.0, 4.0).round() as i32;
         let lines = self.wrap(text, (width as f32 * 0.9) as i32);
         if lines.is_empty() {

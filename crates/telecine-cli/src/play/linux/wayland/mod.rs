@@ -1,11 +1,15 @@
 //! The window under Wayland: an xdg-shell toplevel drawn in with shared
 //! memory buffers, which the compositor scales through a viewport where it
 //! has one, fractional scales included. It asks for the compositor's
-//! decorations; without them it has none, moves by dragging and resizes from
-//! its edges. Keys go through the compositor's keymap, and a file dropped on
-//! the window opens.
+//! decorations; without them it draws a title bar of its own above the
+//! picture, and it moves by dragging and resizes from its edges. The pointer
+//! takes its shapes by name where the compositor has cursor-shape-v1, else
+//! from the XCursor theme. Keys go through the compositor's keymap, and a
+//! file dropped on the window opens.
 
+use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,7 +17,7 @@ use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_keyboard, wl_output, wl_pointer,
-    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::backend::WaylandError;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
@@ -28,12 +32,16 @@ use super::super::{Command, Key, Shared};
 use super::{first_path, key, window_size, DOUBLE_CLICK};
 use crate::Result;
 
+mod cursor;
+mod decor;
 mod keyboard;
 mod paint;
 
 pub use paint::Painter;
 
+use decor::Part;
 use keyboard::Keys;
+use super::text::Text;
 
 /// How long the compositor has to configure a new window.
 const CONFIGURE: Duration = Duration::from_secs(5);
@@ -78,6 +86,40 @@ struct Output {
     mode: (i32, i32),
 }
 
+/// The title bar: a surface above the picture's.
+struct Bar {
+    surface: wl_surface::WlSurface,
+    subsurface: wl_subsurface::WlSubsurface,
+    viewport: Option<wp_viewport::WpViewport>,
+    /// The last buffers shown, the newest last.
+    buffers: Vec<wl_buffer::WlBuffer>,
+    /// In pixels; zero while hidden.
+    size: (u32, u32),
+    hover: Option<Part>,
+    dirty: bool,
+}
+
+/// The pointer's shape: the usual one, or a resize edge's.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Shape {
+    /// None set since it entered.
+    Unset,
+    Default,
+    Edge(u32),
+}
+
+/// A pointer image: its buffer, hotspot and buffer scale.
+type Loaded = (wl_buffer::WlBuffer, (i32, i32), i32);
+
+/// The pointer's images from the XCursor theme, by shape and scale.
+struct Pointer {
+    surface: wl_surface::WlSurface,
+    images: HashMap<(Shape, u32), Option<Loaded>>,
+}
+
+/// Surfaces other than the picture's, whose outputs don't matter.
+struct Side;
+
 /// What is known of a dragged offer.
 #[derive(Default)]
 struct Offer {
@@ -98,6 +140,20 @@ struct State {
     pointer: Option<wl_pointer::WlPointer>,
     cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     cursor: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    /// Without cursor-shape-v1: the pointer's surface, the images loaded
+    /// and the one shown.
+    pointer_images: Option<Pointer>,
+    compositor: wl_compositor::WlCompositor,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    /// The title bar the window draws itself.
+    bar: Option<Bar>,
+    text: Text,
+    maximized: bool,
+    /// The pointer is over the title bar, and the last enter's serial.
+    on_bar: bool,
+    enter_serial: u32,
+    shape: Shape,
     _data_device: Option<wl_data_device::WlDataDevice>,
     drag: Option<wl_data_offer::WlDataOffer>,
     outputs: Vec<(wl_output::WlOutput, Output)>,
@@ -145,9 +201,13 @@ impl Window {
         let viewporter: Option<wp_viewporter::WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
         let fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> =
             globals.bind(&qh, 1..=1, ()).ok();
-        let decorations: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+        // TELECINE_CSD=1 asks for the window's own title bar where the compositor would draw one.
+        let own = std::env::var_os("TELECINE_CSD").is_some_and(|v| v == "1");
+        let decorations: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1> =
+            if own { None } else { globals.bind(&qh, 1..=1, ()).ok() };
         let data: Option<wl_data_device_manager::WlDataDeviceManager> = globals.bind(&qh, 1..=3, ()).ok();
         let cursor_shapes = globals.bind(&qh, 1..=1, ()).ok();
+        let subcompositor: Option<wl_subcompositor::WlSubcompositor> = globals.bind(&qh, 1..=1, ()).ok();
         let wm_base: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=5, ())?;
         let outputs = globals.contents().clone_list().into_iter().filter(|g| g.interface == "wl_output");
         let bind = |g: wayland_client::globals::Global| globals.registry().bind(g.name, g.version.min(4), &qh, ());
@@ -182,6 +242,16 @@ impl Window {
             pointer: None,
             cursor_shapes,
             cursor: None,
+            pointer_images: None,
+            compositor,
+            subcompositor,
+            viewporter,
+            bar: None,
+            text: Text::new(),
+            maximized: false,
+            on_bar: false,
+            enter_serial: 0,
+            shape: Shape::Unset,
             _data_device: data_device,
             drag: None,
             outputs,
@@ -284,6 +354,10 @@ impl Window {
         if title != self.state.title {
             title.clone_into(&mut self.state.title);
             self.state.toplevel.set_title(title.into());
+            if let Some(bar) = &mut self.state.bar {
+                bar.dirty = true;
+                self.state.apply(&self.queue.handle());
+            }
             let _ = self.queue.flush();
         }
     }
@@ -322,11 +396,21 @@ impl Window {
 }
 
 impl State {
+    /// The picture's part of the window.
     fn logical(&self) -> (u32, u32) {
         match self.configured {
-            (w, h) if w > 0 && h > 0 => (w, h),
+            (w, h) if w > 0 && h > 0 => (w, h.saturating_sub(self.bar_height()).max(1)),
             _ => self.size,
         }
+    }
+
+    /// The window draws its own title bar.
+    fn csd(&self) -> bool {
+        !self.decorated && !self.fullscreen && self.subcompositor.is_some()
+    }
+
+    fn bar_height(&self) -> u32 {
+        if self.csd() { decor::HEIGHT } else { 0 }
     }
 
     /// The scale in 120ths: the fractional one with a viewport, else the
@@ -350,7 +434,11 @@ impl State {
         let surface = self.surface.clone();
         let mut geometry = surface.geometry.lock().unwrap();
         let changed = (geometry.logical, geometry.scale) != (logical, scale);
-        if !changed && self.serial.is_none() && !self.repaint {
+        let bar_changed = match &self.bar {
+            Some(bar) => bar.dirty || (bar.size.0 > 0) != self.csd(),
+            None => self.csd(),
+        };
+        if !changed && self.serial.is_none() && !self.repaint && !bar_changed {
             return;
         }
         if changed {
@@ -389,7 +477,218 @@ impl State {
         if let Some(viewport) = &surface.viewport {
             viewport.set_destination(logical.0 as i32, logical.1 as i32);
         }
+        self.decorate(qh, logical, scale);
         surface.surface.commit();
+    }
+
+    /// Shows the title bar, drawn again where it changed, or hides it; and
+    /// sets the window's bounds, the bar included.
+    fn decorate(&mut self, qh: &QueueHandle<Self>, logical: (u32, u32), scale: u32) {
+        let height = self.bar_height();
+        let (w, h) = (logical.0 as i32, logical.1 as i32);
+        if height == 0 {
+            if let Some(bar) = self.bar.as_mut().filter(|b| b.size.0 > 0) {
+                bar.surface.attach(None, 0, 0);
+                bar.surface.commit();
+                bar.size = (0, 0);
+            }
+            self.xdg_surface.set_window_geometry(0, 0, w, h);
+            return;
+        }
+        let Some(subcompositor) = &self.subcompositor else { return };
+        let bar = self.bar.get_or_insert_with(|| {
+            let surface = self.compositor.create_surface(qh, Side);
+            let subsurface = subcompositor.get_subsurface(&surface, &self.surface.surface, qh, ());
+            let viewport = self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ()));
+            Bar { surface, subsurface, viewport, buffers: Vec::new(), size: (0, 0), hover: None, dirty: true }
+        });
+        bar.subsurface.set_position(0, -(height as i32));
+        let whole = (scale / 120).max(1);
+        let size = match bar.viewport {
+            Some(_) => device((logical.0, height), scale),
+            None => (logical.0 * whole, height * whole),
+        };
+        if bar.dirty || bar.size != size {
+            let mut canvas = vec![0; size.0 as usize * size.1 as usize * 4];
+            let pixels = size.0 as f64 / logical.0.max(1) as f64;
+            decor::draw(&mut canvas, size, pixels, &self.title, bar.hover, self.maximized, &mut self.text);
+            if let Some(buffer) = buffer_of(&self.shm, qh, size, &canvas, wl_shm::Format::Xrgb8888) {
+                bar.surface.attach(Some(&buffer), 0, 0);
+                bar.surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+                match &bar.viewport {
+                    Some(viewport) => viewport.set_destination(w, height as i32),
+                    None => bar.surface.set_buffer_scale(whole as i32),
+                }
+                bar.surface.commit();
+                // The one before was let go once this one was committed.
+                bar.buffers.push(buffer);
+                if bar.buffers.len() > 2 {
+                    bar.buffers.remove(0).destroy();
+                }
+                bar.size = size;
+            }
+            bar.dirty = false;
+        }
+        self.xdg_surface.set_window_geometry(0, -(height as i32), w, h + height as i32);
+    }
+
+    /// Follows the pointer: the bar's button under it and its shape.
+    fn hovered(&mut self, qh: &QueueHandle<Self>) {
+        let logical = self.surface.geometry.lock().unwrap().logical;
+        let (x, y) = self.pointer_at;
+        let (edge, hover) = if self.on_bar {
+            let edge = self.bar_edge(logical);
+            (edge, if edge.is_some() || y < decor::EDGE { None } else { Some(decor::part(x, logical.0)) })
+        } else {
+            (self.content_edge(logical), None)
+        };
+        if let Some(bar) = &mut self.bar
+            && bar.hover != hover
+        {
+            bar.hover = hover;
+            bar.dirty = true;
+        }
+        self.set_shape(qh, edge.map_or(Shape::Default, |e| Shape::Edge(e as u32)));
+    }
+
+    /// The edge a press on the picture resizes.
+    fn content_edge(&self, logical: (u32, u32)) -> Option<xdg_toplevel::ResizeEdge> {
+        use xdg_toplevel::ResizeEdge as E;
+        if self.decorated || self.fixed || self.fullscreen {
+            return None;
+        }
+        // The bar's top is the window's.
+        match edge(self.pointer_at, logical)? {
+            E::Top if self.csd() => None,
+            E::TopLeft if self.csd() => Some(E::Left),
+            E::TopRight if self.csd() => Some(E::Right),
+            edge => Some(edge),
+        }
+    }
+
+    /// The edge a press on the title bar resizes: its top, and its left
+    /// side, the right having the close button.
+    fn bar_edge(&self, logical: (u32, u32)) -> Option<xdg_toplevel::ResizeEdge> {
+        use xdg_toplevel::ResizeEdge as E;
+        let (x, y) = self.pointer_at;
+        match (y < decor::EDGE, x < decor::EDGE) {
+            _ if self.fixed => None,
+            (true, _) if x < 2.0 * decor::EDGE => Some(E::TopLeft),
+            (true, _) if x >= logical.0 as f64 - 2.0 * decor::EDGE => Some(E::TopRight),
+            (true, _) => Some(E::Top),
+            (false, true) => Some(E::Left),
+            _ => None,
+        }
+    }
+
+    /// A press of the left button: on the bar's buttons, or to move or
+    /// resize the window.
+    fn pressed(&mut self, serial: u32, time: u32) {
+        let double = self.last_click.take().is_some_and(|t| time.wrapping_sub(t) < DOUBLE_CLICK);
+        let logical = self.surface.geometry.lock().unwrap().logical;
+        let Some(seat) = self.seat.clone() else { return };
+        if self.on_bar {
+            self.last_click = (!double).then_some(time);
+            if let Some(edge) = self.bar_edge(logical) {
+                self.toplevel.resize(&seat, serial, edge);
+                return;
+            }
+            match decor::part(self.pointer_at.0, logical.0) {
+                Part::Close => self.commands.push(Command::Quit),
+                Part::Minimize => self.toplevel.set_minimized(),
+                Part::Maximize => self.toggle_maximized(),
+                Part::Title if double => self.toggle_maximized(),
+                Part::Title => self.toplevel._move(&seat, serial),
+            }
+            return;
+        }
+        if double {
+            self.commands.push(Command::Fullscreen);
+            return;
+        }
+        self.last_click = Some(time);
+        if self.fullscreen {
+            return;
+        }
+        match self.content_edge(logical) {
+            Some(edge) => self.toplevel.resize(&seat, serial, edge),
+            None => self.toplevel._move(&seat, serial),
+        }
+    }
+
+    fn toggle_maximized(&self) {
+        if self.maximized {
+            self.toplevel.unset_maximized();
+        } else {
+            self.toplevel.set_maximized();
+        }
+    }
+
+    /// Sets the pointer's shape: by name through cursor-shape-v1, else an
+    /// image from the XCursor theme.
+    fn set_shape(&mut self, qh: &QueueHandle<Self>, shape: Shape) {
+        use wp_cursor_shape_device_v1::Shape as Named;
+        use xdg_toplevel::ResizeEdge as E;
+        if shape == self.shape {
+            return;
+        }
+        self.shape = shape;
+        let edge = |e: u32| [E::Top, E::Bottom, E::Left, E::TopLeft, E::BottomLeft, E::Right, E::TopRight, E::BottomRight]
+            .into_iter()
+            .position(|edge| edge as u32 == e);
+        let index = match shape {
+            Shape::Edge(e) => edge(e).map_or(0, |i| i + 1),
+            _ => 0,
+        };
+        if let Some(device) = &self.cursor {
+            let named = [
+                Named::Default,
+                Named::NResize,
+                Named::SResize,
+                Named::WResize,
+                Named::NwResize,
+                Named::SwResize,
+                Named::EResize,
+                Named::NeResize,
+                Named::SeResize,
+            ];
+            device.set_shape(self.enter_serial, named[index]);
+            return;
+        }
+        const NAMES: [&[&str]; 9] = [
+            &["left_ptr", "default", "arrow"],
+            &["top_side", "n-resize"],
+            &["bottom_side", "s-resize"],
+            &["left_side", "w-resize"],
+            &["top_left_corner", "nw-resize"],
+            &["bottom_left_corner", "sw-resize"],
+            &["right_side", "e-resize"],
+            &["top_right_corner", "ne-resize"],
+            &["bottom_right_corner", "se-resize"],
+        ];
+        let Some(pointer) = &self.pointer else { return };
+        let scale = self.scale().div_ceil(120);
+        let images = self.pointer_images.get_or_insert_with(|| Pointer {
+            surface: self.compositor.create_surface(qh, Side),
+            images: HashMap::new(),
+        });
+        let shm = &self.shm;
+        let image = images.images.entry((shape, scale)).or_insert_with(|| {
+            let image = cursor::load(NAMES[index], cursor::size() * scale)?;
+            // A buffer scale has to divide the image's size.
+            let scale = if image.size.0 % scale == 0 && image.size.1 % scale == 0 { scale } else { 1 };
+            let buffer = buffer_of(shm, qh, image.size, &image.pixels, wl_shm::Format::Argb8888)?;
+            let hotspot = ((image.hotspot.0 / scale) as i32, (image.hotspot.1 / scale) as i32);
+            Some((buffer, hotspot, scale as i32))
+        });
+        if let Some((buffer, hotspot, scale)) = image {
+            let surface = &images.surface;
+            surface.attach(Some(buffer), 0, 0);
+            surface.set_buffer_scale(*scale);
+            surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            surface.commit();
+            pointer.set_cursor(self.enter_serial, Some(surface), hotspot.0, hotspot.1);
+        }
     }
 
     fn press(&mut self, code: u32) {
@@ -500,6 +799,23 @@ fn memfd(len: usize) -> Result<OwnedFd> {
     Ok(fd)
 }
 
+/// A shared memory buffer of `size` pixels holding `pixels`, BGRA rows.
+fn buffer_of(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<State>,
+    size: (u32, u32),
+    pixels: &[u8],
+    format: wl_shm::Format,
+) -> Option<wl_buffer::WlBuffer> {
+    let file = std::fs::File::from(memfd(pixels.len()).ok()?);
+    file.write_all_at(pixels, 0).ok()?;
+    let (w, h) = (size.0 as i32, size.1 as i32);
+    let pool = shm.create_pool(file.as_fd(), pixels.len() as i32, qh, ());
+    let buffer = pool.create_buffer(0, w, h, w * 4, format, qh, ());
+    pool.destroy();
+    Some(buffer)
+}
+
 /// Sends what is queued and waits up to `timeout` for the compositor; what
 /// it sends goes to the queues it belongs to.
 fn wait<D>(queue: &EventQueue<D>, timeout: Duration) -> Result<()> {
@@ -601,6 +917,10 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
     }
 }
 
+impl Dispatch<wl_surface::WlSurface, Side> for State {
+    fn event(_: &mut Self, _: &wl_surface::WlSurface, _: wl_surface::Event, _: &Side, _: &Connection, _: &QueueHandle<Self>) {}
+}
+
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for State {
     fn event(
         state: &mut Self,
@@ -663,9 +983,15 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
                 state.fullscreen = has(S::Fullscreen);
                 let fixed = [S::Maximized, S::TiledLeft, S::TiledRight, S::TiledTop, S::TiledBottom];
                 state.fixed = fixed.into_iter().any(has);
+                if state.maximized != has(S::Maximized) {
+                    state.maximized = has(S::Maximized);
+                    if let Some(bar) = &mut state.bar {
+                        bar.dirty = true;
+                    }
+                }
                 state.configured = (width.max(0) as u32, height.max(0) as u32);
                 if !state.fullscreen && !state.fixed && width > 0 && height > 0 {
-                    state.size = state.configured;
+                    state.size = state.logical();
                 }
             }
             xdg_toplevel::Event::Close => state.commands.push(Command::Quit),
@@ -753,34 +1079,30 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
+            wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
                 state.pointer_at = (surface_x, surface_y);
-                if let Some(cursor) = &state.cursor {
-                    cursor.set_shape(serial, wp_cursor_shape_device_v1::Shape::Default);
+                state.on_bar = state.bar.as_ref().is_some_and(|b| b.surface == surface);
+                // The pointer's image is set again on each enter.
+                (state.enter_serial, state.shape) = (serial, Shape::Unset);
+                state.hovered(qh);
+            }
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                state.pointer_at = (surface_x, surface_y);
+                state.hovered(qh);
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.on_bar = false;
+                if let Some(bar) = state.bar.as_mut().filter(|b| b.hover.is_some()) {
+                    bar.hover = None;
+                    bar.dirty = true;
                 }
             }
-            wl_pointer::Event::Motion { surface_x, surface_y, .. } => state.pointer_at = (surface_x, surface_y),
             wl_pointer::Event::Button {
                 serial, time, button: BTN_LEFT, state: WEnum::Value(wl_pointer::ButtonState::Pressed)
-            } => {
-                if state.last_click.take().is_some_and(|t| time.wrapping_sub(t) < DOUBLE_CLICK) {
-                    state.commands.push(Command::Fullscreen);
-                    return;
-                }
-                state.last_click = Some(time);
-                let Some(seat) = &state.seat else { return };
-                if state.fullscreen {
-                    return;
-                }
-                let logical = state.surface.geometry.lock().unwrap().logical;
-                match edge(state.pointer_at, logical).filter(|_| !state.decorated && !state.fixed) {
-                    Some(edge) => state.toplevel.resize(seat, serial, edge),
-                    None => state.toplevel._move(seat, serial),
-                }
-            }
+            } => state.pressed(serial, time),
             wl_pointer::Event::Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. } => {
                 state.scroll.1 += value;
                 // Before version 5 no frame ends it.
@@ -861,6 +1183,8 @@ impl Dispatch<wl_data_offer::WlDataOffer, Offer> for State {
 }
 
 wayland_client::delegate_noop!(State: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
+wayland_client::delegate_noop!(State: ignore wl_subsurface::WlSubsurface);
 wayland_client::delegate_noop!(State: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(State: ignore wl_buffer::WlBuffer);
