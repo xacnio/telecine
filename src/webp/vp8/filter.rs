@@ -171,9 +171,57 @@ fn store_rows<const N: usize, const C: usize>(buf: &mut [u8], o: usize, stride: 
     }
 }
 
+/// The four pixel rows above a macroblock, when they are kept apart from
+/// its planes.
+#[derive(Clone, Copy, Default)]
+pub struct Above {
+    pub y: [[u8; 16]; 4],
+    pub u: [[u8; 8]; 4],
+    pub v: [[u8; 8]; 4],
+}
+
+/// The rows across horizontal edges: from the plane, with the rows above
+/// taken from `above` when given.
+#[inline(always)]
+fn load_rows_with<const N: usize, const C: usize>(
+    buf: &[u8],
+    o: usize,
+    stride: usize,
+    top: bool,
+    above: Option<&[[u8; N]; 4]>,
+) -> [[u8; N]; C] {
+    let mut t = load_rows::<N, C>(buf, o, stride, top && above.is_none());
+    if let (true, Some(a)) = (top, above) {
+        t[..4].copy_from_slice(a);
+    }
+    t
+}
+
+#[inline(always)]
+fn store_rows_with<const N: usize, const C: usize>(
+    buf: &mut [u8],
+    o: usize,
+    stride: usize,
+    top: bool,
+    above: Option<&mut [[u8; N]; 4]>,
+    t: &[[u8; N]; C],
+) {
+    store_rows(buf, o, stride, top && above.is_none(), t);
+    if let (true, Some(a)) = (top, above) {
+        a[1..].copy_from_slice(&t[1..4]);
+    }
+}
+
 /// Filters one plane of a macroblock, `N` pixels a side, with the normal filter.
 #[inline(always)]
-fn normal_plane<const N: usize, const C: usize>(buf: &mut [u8], o: usize, stride: usize, lim: Limits, e: Edges) {
+fn normal_plane<const N: usize, const C: usize>(
+    buf: &mut [u8],
+    o: usize,
+    stride: usize,
+    above: Option<&mut [[u8; N]; 4]>,
+    lim: Limits,
+    e: Edges,
+) {
     if e.left {
         let mut t = load_columns::<N, C, true>(buf, o, stride);
         normal(&mut t[0..8], lim.mb_edge, lim, true);
@@ -191,7 +239,7 @@ fn normal_plane<const N: usize, const C: usize>(buf: &mut [u8], o: usize, stride
         store_columns::<N, C, false>(buf, o, stride, &t);
     }
     if e.top || e.inner {
-        let mut t = load_rows::<N, C>(buf, o, stride, e.top);
+        let mut t = load_rows_with::<N, C>(buf, o, stride, e.top, above.as_deref());
         if e.top {
             normal(&mut t[0..8], lim.mb_edge, lim, true);
         }
@@ -200,20 +248,38 @@ fn normal_plane<const N: usize, const C: usize>(buf: &mut [u8], o: usize, stride
                 normal(&mut t[y..y + 8], lim.sub_edge, lim, false);
             }
         }
-        store_rows(buf, o, stride, e.top, &t);
+        store_rows_with(buf, o, stride, e.top, above, &t);
     }
 }
 
-/// Filters a macroblock's luma at `yo` and chroma at `co` with the normal filter.
+/// Filters a macroblock's luma at `yo` and chroma at `co` with the normal
+/// filter. The rows above the top edge come from `above` when given, else
+/// from the planes.
 #[allow(clippy::too_many_arguments)]
-pub fn filter_mb(y: &mut [u8], ys: usize, yo: usize, u: &mut [u8], v: &mut [u8], cs: usize, co: usize, lim: Limits, e: Edges) {
-    normal_plane::<16, 20>(y, yo, ys, lim, e);
-    normal_plane::<8, 12>(u, co, cs, lim, e);
-    normal_plane::<8, 12>(v, co, cs, lim, e);
+pub fn filter_mb(
+    y: &mut [u8],
+    ys: usize,
+    yo: usize,
+    u: &mut [u8],
+    v: &mut [u8],
+    cs: usize,
+    co: usize,
+    above: Option<&mut Above>,
+    lim: Limits,
+    e: Edges,
+) {
+    let (ay, au, av) = match above {
+        Some(a) => (Some(&mut a.y), Some(&mut a.u), Some(&mut a.v)),
+        None => (None, None, None),
+    };
+    normal_plane::<16, 20>(y, yo, ys, ay, lim, e);
+    normal_plane::<8, 12>(u, co, cs, au, lim, e);
+    normal_plane::<8, 12>(v, co, cs, av, lim, e);
 }
 
-/// Filters a macroblock's luma at `yo` with the simple filter.
-pub fn filter_mb_simple(y: &mut [u8], ys: usize, yo: usize, lim: Limits, e: Edges) {
+/// Filters a macroblock's luma at `yo` with the simple filter, the luma rows
+/// of `above` standing for the rows above when given.
+pub fn filter_mb_simple(y: &mut [u8], ys: usize, yo: usize, above: Option<&mut Above>, lim: Limits, e: Edges) {
     if e.left {
         let mut t = load_columns::<16, 20, true>(y, yo, ys);
         simple(&mut t[0..8], lim.mb_edge);
@@ -231,7 +297,8 @@ pub fn filter_mb_simple(y: &mut [u8], ys: usize, yo: usize, lim: Limits, e: Edge
         store_columns::<16, 20, false>(y, yo, ys, &t);
     }
     if e.top || e.inner {
-        let mut t = load_rows::<16, 20>(y, yo, ys, e.top);
+        let mut above = above.map(|a| &mut a.y);
+        let mut t = load_rows_with::<16, 20>(y, yo, ys, e.top, above.as_deref());
         if e.top {
             simple(&mut t[0..8], lim.mb_edge);
         }
@@ -240,7 +307,7 @@ pub fn filter_mb_simple(y: &mut [u8], ys: usize, yo: usize, lim: Limits, e: Edge
                 simple(&mut t[r..r + 8], lim.sub_edge);
             }
         }
-        store_rows(y, yo, ys, e.top, &t);
+        store_rows_with(y, yo, ys, e.top, above.take(), &t);
     }
 }
 
@@ -267,10 +334,10 @@ pub fn filter_frame(planes: &mut Planes, levels: &[u8], sharpness: u8, inner: &[
             let e = Edges { left: mx > 0, top: my > 0, inner: inner[my * mbw + mx] };
             let yo = my * 16 * ys + mx * 16;
             if simple {
-                filter_mb_simple(&mut planes.y, ys, yo, lim, e);
+                filter_mb_simple(&mut planes.y, ys, yo, None, lim, e);
             } else {
                 let co = my * 8 * cs + mx * 8;
-                filter_mb(&mut planes.y, ys, yo, &mut planes.u, &mut planes.v, cs, co, lim, e);
+                filter_mb(&mut planes.y, ys, yo, &mut planes.u, &mut planes.v, cs, co, None, lim, e);
             }
         }
     }

@@ -3,17 +3,16 @@
 //! both loop filters, and the state a stream carries from frame to frame.
 
 use crate::webp::vp8::bool_coder::BoolDecoder;
-use crate::webp::vp8::filter::{self, Edges, Limits};
-use crate::webp::vp8::inter::{self, Bounds, MbInfo, Mv, RefPlane};
-use crate::webp::vp8::predict::*;
-use crate::webp::vp8::tables::{AC_Q, COEFF_UPDATE_PROBS, DC_Q, DEFAULT_COEFF_PROBS, KF_BMODE_PROBS, ZIGZAG};
-use crate::webp::vp8::tokens::{CAT_BASE, CAT_PROBS, CoeffProbs};
-use crate::webp::vp8::transform::{dc_add_in_place, idct_add_in_place, iwht};
+use crate::webp::vp8::filter::{self, Limits};
+use crate::webp::vp8::inter::RefPlane;
+use crate::webp::vp8::rows::{self, Rows};
+use crate::webp::vp8::tables::{AC_Q, COEFF_UPDATE_PROBS, DC_Q, DEFAULT_COEFF_PROBS};
+use crate::webp::vp8::tokens::CoeffProbs;
 use crate::webp::vp8::trees::*;
 use crate::webp::vp8::yuv::Planes;
 
 /// Pixels of border around the luma plane, half as many around chroma.
-const BORDER: usize = 32;
+pub(super) const BORDER: usize = 32;
 
 /// A decoded picture, whole macroblocks, with a border its edge pixels
 /// repeat into once it serves as a reference.
@@ -179,28 +178,28 @@ pub(crate) struct FrameHeader {
 /// Dequantization factors of one segment, DC and AC: luma, the second order
 /// block and chroma.
 #[derive(Clone, Copy, Default)]
-struct Quant {
-    y1: [i32; 2],
-    y2: [i32; 2],
-    uv: [i32; 2],
+pub(super) struct Quant {
+    pub y1: [i32; 2],
+    pub y2: [i32; 2],
+    pub uv: [i32; 2],
 }
 
 /// What a frame's header says.
-struct Header {
-    key: bool,
+pub(super) struct Header {
+    pub key: bool,
     /// Bilinear sub-pixel filter, and whole-pixel chroma vectors.
-    bilinear: bool,
-    full_pixel: bool,
-    simple_filter: bool,
-    level: u8,
+    pub bilinear: bool,
+    pub full_pixel: bool,
+    pub simple_filter: bool,
+    pub level: u8,
     /// Filter level deltas by reference and mode apply.
-    deltas: bool,
-    sharpness: u8,
-    skip_prob: Option<u8>,
-    prob_intra: u8,
-    prob_last: u8,
-    prob_golden: u8,
-    sign_bias: [bool; 4],
+    pub deltas: bool,
+    pub sharpness: u8,
+    pub skip_prob: Option<u8>,
+    pub prob_intra: u8,
+    pub prob_last: u8,
+    pub prob_golden: u8,
+    pub sign_bias: [bool; 4],
 }
 
 const LAST: usize = 0;
@@ -220,11 +219,10 @@ pub struct Decoder {
     carried: Carried,
     /// Each macroblock's segment, kept while frames don't update it.
     segments: Vec<u8>,
-    above: Vec<MbInfo>,
-    row: Vec<MbInfo>,
-    top_nz: Vec<[bool; 9]>,
-    /// Filter level and inner edges of each macroblock of the last two rows.
-    filters: [Vec<(u8, bool)>; 2],
+    rows: Rows,
+    /// Threads to decode with; by default as many as the pool has for
+    /// pictures large enough.
+    threads: Option<usize>,
 }
 
 impl Default for Decoder {
@@ -449,60 +447,6 @@ pub(crate) fn read_header<'a>(
     Ok((header, d, tokens, saved))
 }
 
-/// Band of each scan position, and of the position past the last.
-const BANDS: [usize; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
-
-/// The size of a token past ONE, its sign not yet read.
-#[inline(always)]
-fn large_value(d: &mut BoolDecoder, p: &[u8; 11]) -> i32 {
-    if !d.read(p[3]) {
-        if !d.read(p[4]) { 2 } else { 3 + d.read(p[5]) as i32 }
-    } else if !d.read(p[6]) {
-        if !d.read(p[7]) { 5 + d.read(159) as i32 } else { 7 + 2 * d.read(165) as i32 + d.read(145) as i32 }
-    } else {
-        let cat = if !d.read(p[8]) { 2 + d.read(p[9]) as usize } else { 4 + d.read(p[10]) as usize };
-        let mut extra = 0;
-        for &pr in CAT_PROBS[cat] {
-            extra = (extra << 1) | d.read(pr) as u32;
-        }
-        (CAT_BASE[cat] + extra) as i32
-    }
-}
-
-/// Reads one block's tokens from scan position `first` into dequantized
-/// raster coefficients. Returns the scan position past the last token.
-#[inline(always)]
-fn read_block(d: &mut BoolDecoder, probs: &[[[u8; 11]; 3]; 8], ctx: usize, first: usize, dq: [i32; 2], out: &mut [i16; 16]) -> usize {
-    let mut n = first;
-    let mut p = &probs[BANDS[n]][ctx];
-    while n < 16 {
-        if !d.read(p[0]) {
-            return n;
-        }
-        while !d.read(p[1]) {
-            n += 1;
-            if n == 16 {
-                return 16;
-            }
-            p = &probs[BANDS[n]][0];
-        }
-        let (v, next) = if !d.read(p[2]) { (1, 1) } else { (large_value(d, p), 2) };
-        let v = if d.read(128) { -v } else { v };
-        // Stored in 16 bits, as decoders keep coefficients.
-        out[ZIGZAG[n]] = (v * dq[(n > 0) as usize]) as i16;
-        n += 1;
-        p = &probs[BANDS[n]][next];
-    }
-    16
-}
-
-/// A macroblock's coefficients, block by block (16 luma, 4 U, 4 V, then the
-/// second order block), and how far each block's tokens went.
-struct Coeffs {
-    c: [[i16; 16]; 25],
-    eob: [u8; 25],
-}
-
 impl Decoder {
     pub fn new() -> Self {
         Self {
@@ -514,11 +458,15 @@ impl Decoder {
             mbh: 0,
             carried: Carried::default(),
             segments: Vec::new(),
-            above: Vec::new(),
-            row: Vec::new(),
-            top_nz: Vec::new(),
-            filters: [Vec::new(), Vec::new()],
+            rows: Rows::default(),
+            threads: None,
         }
+    }
+
+    /// Decodes with `threads` threads, whatever the picture size.
+    #[cfg(test)]
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = Some(threads);
     }
 
     /// Forgets the references: decoding starts again at a key frame.
@@ -538,7 +486,7 @@ impl Decoder {
         let mut carried = std::mem::take(&mut self.carried);
         let read = read_header(&mut carried, data);
         self.carried = carried;
-        let (fh, mut d, mut tokens, saved) = read?;
+        let (fh, d, tokens, saved) = read?;
         if fh.key && (fh.width, fh.height) != (self.width, self.height) {
             self.resize(fh.width, fh.height);
         }
@@ -581,7 +529,7 @@ impl Decoder {
         // A picture no reference holds.
         let current = (0..4).find(|i| !self.refs.contains(i)).unwrap_or(3);
         let mut pic = std::mem::take(&mut self.pictures[current]);
-        let result = self.decode_macroblocks(&h, &mut d, &mut tokens, &quant, &mut pic);
+        let result = self.decode_macroblocks(&h, d, tokens, &quant, &mut pic);
         self.pictures[current] = pic;
         if let Some(saved) = saved {
             self.carried.probs = saved;
@@ -626,12 +574,11 @@ impl Decoder {
         self.segments = vec![0; self.mbw * self.mbh];
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn decode_macroblocks(
         &mut self,
         h: &Header,
-        d: &mut BoolDecoder,
-        tokens: &mut [BoolDecoder],
+        d: BoolDecoder,
+        tokens: Vec<BoolDecoder>,
         quant: &[Quant; 4],
         pic: &mut Picture,
     ) -> Result<(), String> {
@@ -666,346 +613,14 @@ impl Decoder {
             }
         }
         let limits: [Limits; 64] = std::array::from_fn(|l| filter::limits(l as u8, h.sharpness, h.key));
-
-        self.above.clear();
-        self.above.resize(mbw + 1, MbInfo::default());
-        self.row.clear();
-        self.row.resize(mbw + 1, MbInfo::default());
-        self.top_nz.clear();
-        self.top_nz.resize(mbw, [false; 9]);
-        for f in &mut self.filters {
-            f.clear();
-            f.resize(mbw, (0, false));
-        }
-        let mut co = Coeffs { c: [[0; 16]; 25], eob: [0; 25] };
-
-        for my in 0..mbh {
-            let mut left_nz = [false; 9];
-            let td = &mut tokens[my % tokens.len()];
-            self.row[0] = MbInfo::default();
-            for mx in 0..mbw {
-                let i = my * mbw + mx;
-                if seg.update_map {
-                    let p = seg.probs;
-                    self.segments[i] = if d.read(p[0]) { 2 + d.read(p[2]) as u8 } else { d.read(p[1]) as u8 };
-                } else if h.key {
-                    self.segments[i] = 0;
-                }
-                let segment = if seg.enabled { self.segments[i] as usize } else { 0 };
-                let skip = h.skip_prob.is_some_and(|p| d.read(p));
-
-                // Modes.
-                let (above, left, above_left) = (self.above[mx + 1], self.row[mx], self.above[mx]);
-                let mut info = MbInfo::default();
-                let mut bmodes = [B_DC_PRED; 16];
-                let mut uvmode = DC_PRED;
-                let mut mvs = [Mv::ZERO; 16];
-                let mut split = 0;
-                if h.key {
-                    info.ymode = read_tree(d, &KF_YMODE_TREE, &KF_YMODE_PROBS);
-                    if info.ymode == B_PRED {
-                        for b in 0..16 {
-                            let a = if b < 4 { above.bottom_modes[b] } else { bmodes[b - 4] };
-                            let l = if b & 3 == 0 { left.right_modes[b >> 2] } else { bmodes[b - 1] };
-                            bmodes[b] = read_tree(d, &BMODE_TREE, &KF_BMODE_PROBS[a as usize][l as usize]);
-                        }
-                    } else {
-                        bmodes = [implied_bmode(info.ymode); 16];
-                    }
-                    uvmode = read_tree(d, &UV_MODE_TREE, &KF_UV_MODE_PROBS);
-                } else if !d.read(h.prob_intra) {
-                    info.ymode = read_tree(d, &YMODE_TREE, &self.carried.probs.ymode);
-                    if info.ymode == B_PRED {
-                        for m in &mut bmodes {
-                            *m = read_tree(d, &BMODE_TREE, &BMODE_PROBS);
-                        }
-                    }
-                    uvmode = read_tree(d, &UV_MODE_TREE, &self.carried.probs.uvmode);
-                } else {
-                    info.ref_frame = if d.read(h.prob_last) { 2 + d.read(h.prob_golden) as u8 } else { 1 };
-                    let (near, cnt) = inter::near_mvs(&above, &left, &above_left, info.ref_frame, &h.sign_bias);
-                    let probs: [u8; 4] = std::array::from_fn(|k| MODE_CONTEXTS[cnt[k]][k]);
-                    info.ymode = read_tree(d, &MV_REF_TREE, &probs);
-                    let bounds = Bounds::new(mx, my, mbw, mbh);
-                    info.mv = match info.ymode {
-                        NEARESTMV => bounds.clamp(near[1]),
-                        NEARMV => bounds.clamp(near[2]),
-                        ZEROMV => Mv::ZERO,
-                        NEWMV => inter::read_mv(d, &self.carried.probs.mv) + bounds.clamp(near[0]),
-                        _ => {
-                            let best = bounds.clamp(near[0]);
-                            (split, mvs) = inter::read_split(d, &above, &left, best, &self.carried.probs.mv);
-                            mvs[15]
-                        }
-                    };
-                    if info.ymode != SPLITMV {
-                        mvs = [info.mv; 16];
-                    }
-                }
-                for k in 0..4 {
-                    info.bottom[k] = mvs[12 + k];
-                    info.right[k] = mvs[4 * k + 3];
-                    info.bottom_modes[k] = bmodes[12 + k];
-                    info.right_modes[k] = bmodes[4 * k + 3];
-                }
-                self.row[mx + 1] = info;
-
-                // Tokens.
-                let has_y2 = info.ymode != B_PRED && info.ymode != SPLITMV;
-                let t = &mut self.top_nz[mx];
-                let mut any = false;
-                co.eob = [0; 25];
-                if skip {
-                    t[..8].fill(false);
-                    left_nz[..8].fill(false);
-                    if has_y2 {
-                        t[8] = false;
-                        left_nz[8] = false;
-                    }
-                } else {
-                    let q = &quant[segment];
-                    let probs = &self.carried.probs.coeff;
-                    let first = if has_y2 {
-                        let eob = read_block(td, &probs[1], t[8] as usize + left_nz[8] as usize, 0, q.y2, &mut co.c[24]);
-                        let nz = eob > 0;
-                        (t[8], left_nz[8]) = (nz, nz);
-                        co.eob[24] = eob as u8;
-                        any |= nz;
-                        1
-                    } else {
-                        0
-                    };
-                    let ty = if has_y2 { 0 } else { 3 };
-                    for b in 0..16 {
-                        let (bx, by) = (b & 3, b >> 2);
-                        let ctx = t[bx] as usize + left_nz[by] as usize;
-                        let eob = read_block(td, &probs[ty], ctx, first, q.y1, &mut co.c[b]);
-                        let nz = eob > first;
-                        (t[bx], left_nz[by]) = (nz, nz);
-                        co.eob[b] = eob as u8;
-                        any |= nz;
-                    }
-                    for b in 16..24 {
-                        let k = (b - 16) >> 2;
-                        let (bx, by) = (b & 1, (b >> 1) & 1);
-                        let (ti, li) = (4 + 2 * k + bx, 4 + 2 * k + by);
-                        let eob = read_block(td, &probs[2], t[ti] as usize + left_nz[li] as usize, 0, q.uv, &mut co.c[b]);
-                        let nz = eob > 0;
-                        (t[ti], left_nz[li]) = (nz, nz);
-                        co.eob[b] = eob as u8;
-                        any |= nz;
-                    }
-                }
-
-                // Prediction and residual.
-                if has_y2 && co.eob[24] > 0 {
-                    let block: [i32; 16] = std::array::from_fn(|k| co.c[24][k] as i32);
-                    let dc = iwht(&block);
-                    for b in 0..16 {
-                        co.c[b][0] = dc[b] as i16;
-                        if dc[b] != 0 && co.eob[b] == 0 {
-                            co.eob[b] = 1;
-                        }
-                    }
-                }
-                let (x0, y0) = (mx * 16, my * 16);
-                let yo = pic.y0 + y0 * pic.stride + x0;
-                let co0 = pic.uv0 + my * 8 * pic.uv_stride + mx * 8;
-                if info.ref_frame == 0 {
-                    intra_luma(pic, mx, my, mbw, info.ymode, &bmodes, &co);
-                    intra_chroma(pic, mx, my, uvmode, &co);
-                } else {
-                    let [ry, ru, rv] = planes[info.ref_frame as usize - 1].as_ref().ok_or("missing reference")?;
-                    if info.ymode != SPLITMV {
-                        inter::predict::<16, 16>(ry, x0, y0, info.mv, h.bilinear, &mut pic.y, yo, pic.stride);
-                    } else if split < 3 {
-                        for (q, b) in [0, 2, 8, 10].into_iter().enumerate() {
-                            let (x, y) = (8 * (q & 1), 8 * (q >> 1));
-                            let o = yo + y * pic.stride + x;
-                            inter::predict::<8, 8>(ry, x0 + x, y0 + y, mvs[b], h.bilinear, &mut pic.y, o, pic.stride);
-                        }
-                    } else {
-                        for (b, &mv) in mvs.iter().enumerate() {
-                            let (x, y) = (4 * (b & 3), 4 * (b >> 2));
-                            let o = yo + y * pic.stride + x;
-                            inter::predict::<4, 4>(ry, x0 + x, y0 + y, mv, h.bilinear, &mut pic.y, o, pic.stride);
-                        }
-                    }
-                    let (cx, cy) = (mx * 8, my * 8);
-                    let cs = pic.uv_stride;
-                    if info.ymode != SPLITMV {
-                        let mut c = info.mv;
-                        c.x = (c.x + 1 + (c.x >> 31) * 2) / 2;
-                        c.y = (c.y + 1 + (c.y >> 31) * 2) / 2;
-                        if h.full_pixel {
-                            (c.x, c.y) = (c.x & !7, c.y & !7);
-                        }
-                        inter::predict::<8, 8>(ru, cx, cy, c, h.bilinear, &mut pic.u, co0, cs);
-                        inter::predict::<8, 8>(rv, cx, cy, c, h.bilinear, &mut pic.v, co0, cs);
-                    } else {
-                        for (q, b) in [0, 2, 8, 10].into_iter().enumerate() {
-                            let sum = mvs[b] + mvs[b + 1] + mvs[b + 4] + mvs[b + 5];
-                            let avg = |v: i32| {
-                                let v = (if v < 0 { v - 4 } else { v + 4 }) / 8;
-                                if h.full_pixel { v & !7 } else { v }
-                            };
-                            let c = Mv { x: avg(sum.x), y: avg(sum.y) };
-                            let (x, y) = (4 * (q & 1), 4 * (q >> 1));
-                            let o = co0 + y * cs + x;
-                            inter::predict::<4, 4>(ru, cx + x, cy + y, c, h.bilinear, &mut pic.u, o, cs);
-                            inter::predict::<4, 4>(rv, cx + x, cy + y, c, h.bilinear, &mut pic.v, o, cs);
-                        }
-                    }
-                    for b in 0..16 {
-                        let o = yo + 4 * (b >> 2) * pic.stride + 4 * (b & 3);
-                        residual(&co, b, &mut pic.y, o, pic.stride);
-                    }
-                    for b in 16..24 {
-                        let k = b - 16;
-                        let o = co0 + 4 * ((k >> 1) & 1) * pic.uv_stride + 4 * (k & 1);
-                        let plane = if k < 4 { &mut pic.u } else { &mut pic.v };
-                        residual(&co, b, plane, o, pic.uv_stride);
-                    }
-                }
-                if co.eob.iter().any(|&e| e > 0) {
-                    co.c = [[0; 16]; 25];
-                }
-
-                // The filter level: by segment, reference and mode.
-                let class = match info.ymode {
-                    B_PRED => 0,
-                    ZEROMV => 1,
-                    SPLITMV => 3,
-                    m if m >= NEARESTMV => 2,
-                    _ => 1,
-                };
-                let inner = any || info.ymode == B_PRED || info.ymode == SPLITMV;
-                self.filters[my & 1][mx] = (levels[segment][info.ref_frame as usize][class], inner);
-            }
-            std::mem::swap(&mut self.above, &mut self.row);
-            if d.overrun() > 2 || td.overrun() > 2 {
-                return Err("the VP8 data ends early".into());
-            }
-            if h.level > 0 && my > 0 {
-                self.filter_row(pic, my - 1, h, &limits);
-            }
-        }
-        if h.level > 0 {
-            self.filter_row(pic, mbh - 1, h, &limits);
-        }
-        Ok(())
-    }
-
-    fn filter_row(&self, pic: &mut Picture, my: usize, h: &Header, limits: &[Limits; 64]) {
-        for (mx, &(level, inner)) in self.filters[my & 1].iter().enumerate() {
-            if level == 0 {
-                continue;
-            }
-            let lim = limits[level as usize];
-            let e = Edges { left: mx > 0, top: my > 0, inner };
-            let yo = pic.y0 + my * 16 * pic.stride + mx * 16;
-            if h.simple_filter {
-                filter::filter_mb_simple(&mut pic.y, pic.stride, yo, lim, e);
-            } else {
-                let co = pic.uv0 + my * 8 * pic.uv_stride + mx * 8;
-                filter::filter_mb(&mut pic.y, pic.stride, yo, &mut pic.u, &mut pic.v, pic.uv_stride, co, lim, e);
-            }
-        }
-    }
-}
-
-/// Adds block `b`'s residual to the 4x4 pixels at `o`.
-#[inline(always)]
-fn residual(co: &Coeffs, b: usize, plane: &mut [u8], o: usize, stride: usize) {
-    match co.eob[b] {
-        0 => {}
-        1 => dc_add_in_place(co.c[b][0], plane, o, stride),
-        _ => idct_add_in_place(&co.c[b], plane, o, stride),
-    }
-}
-
-/// Predicts and reconstructs an intra macroblock's luma. Edges outside the
-/// frame read 127 above and 129 to the left.
-fn intra_luma(pic: &mut Picture, mx: usize, my: usize, mbw: usize, ymode: u8, bmodes: &[u8; 16], co: &Coeffs) {
-    let s = pic.stride;
-    let yo = pic.y0 + my * 16 * s + mx * 16;
-    // Row 0: the corner, 16 pixels above and 4 above-right; column 0: the left.
-    const W: usize = 21;
-    let mut cv = [0u8; 17 * W];
-    if my == 0 {
-        cv[..W].fill(127);
-    } else {
-        cv[0] = if mx == 0 { 129 } else { pic.y[yo - s - 1] };
-        cv[1..17].copy_from_slice(&pic.y[yo - s..yo - s + 16]);
-        if mx + 1 == mbw {
-            let v = cv[16];
-            cv[17..21].fill(v);
-        } else {
-            cv[17..21].copy_from_slice(&pic.y[yo - s + 16..yo - s + 20]);
-        }
-    }
-    for r in 0..16 {
-        cv[(r + 1) * W] = if mx == 0 { 129 } else { pic.y[yo + r * s - 1] };
-    }
-    if ymode == B_PRED {
-        for (b, &mode) in bmodes.iter().enumerate() {
-            let (bx, by) = (b & 3, b >> 2);
-            let top = 4 * by * W + 4 * bx;
-            let mut a = [0u8; 8];
-            a[..4].copy_from_slice(&cv[top + 1..top + 5]);
-            // The right column takes its above-right from the macroblock row above.
-            let ar = if bx == 3 { 17 } else { top + 5 };
-            a[4..].copy_from_slice(&cv[ar..ar + 4]);
-            let l: [u8; 4] = std::array::from_fn(|r| cv[top + (r + 1) * W]);
-            let mut pred = [0u8; 16];
-            predict_sub(mode, &a, &l, cv[top], &mut pred);
-            for r in 0..4 {
-                cv[top + (r + 1) * W + 1..][..4].copy_from_slice(&pred[4 * r..4 * r + 4]);
-            }
-            residual(co, b, &mut cv, top + W + 1, W);
-        }
-        for r in 0..16 {
-            pic.y[yo + r * s..][..16].copy_from_slice(&cv[(r + 1) * W + 1..][..16]);
-        }
-    } else {
-        let above: [u8; 16] = std::array::from_fn(|i| cv[1 + i]);
-        let left: [u8; 16] = std::array::from_fn(|r| cv[(r + 1) * W]);
-        let mut pred = [0u8; 256];
-        predict_block(ymode, 16, &above, &left, cv[0], my > 0, mx > 0, &mut pred);
-        for r in 0..16 {
-            pic.y[yo + r * s..][..16].copy_from_slice(&pred[16 * r..16 * r + 16]);
-        }
-        for b in 0..16 {
-            residual(co, b, &mut pic.y, yo + 4 * (b >> 2) * s + 4 * (b & 3), s);
-        }
-    }
-}
-
-/// Predicts and reconstructs an intra macroblock's chroma.
-fn intra_chroma(pic: &mut Picture, mx: usize, my: usize, mode: u8, co: &Coeffs) {
-    let s = pic.uv_stride;
-    let o = pic.uv0 + my * 8 * s + mx * 8;
-    for (k, plane) in [&mut pic.u, &mut pic.v].into_iter().enumerate() {
-        let mut above = [127u8; 8];
-        let mut left = [129u8; 8];
-        let mut corner = 127;
-        if my > 0 {
-            above.copy_from_slice(&plane[o - s..o - s + 8]);
-            corner = if mx == 0 { 129 } else { plane[o - s - 1] };
-        }
-        if mx > 0 {
-            for (r, l) in left.iter_mut().enumerate() {
-                *l = plane[o + r * s - 1];
-            }
-        }
-        let mut pred = [0u8; 64];
-        predict_block(mode, 8, &above, &left, corner, my > 0, mx > 0, &mut pred);
-        for r in 0..8 {
-            plane[o + r * s..][..8].copy_from_slice(&pred[8 * r..8 * r + 8]);
-        }
-        for b in 0..4 {
-            residual(co, 16 + 4 * k + b, plane, o + 4 * (b >> 1) * s + 4 * (b & 1), s);
-        }
+        let f = rows::Frame { h, quant, probs: &self.carried.probs, seg, mbw, mbh, planes, levels, limits };
+        // Small pictures take longer to share out than to decode.
+        let threads = match self.threads {
+            Some(n) => n,
+            None if mbw * mbh >= 256 && mbh >= 4 => crate::pool::width(),
+            None => 1,
+        };
+        rows::decode(&f, &mut self.rows, d, tokens, &mut self.segments, pic, threads)
     }
 }
 

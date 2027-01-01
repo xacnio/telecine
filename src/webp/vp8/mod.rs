@@ -13,6 +13,7 @@ pub(crate) mod encoder;
 pub(crate) mod filter;
 pub(crate) mod inter;
 pub(crate) mod predict;
+mod rows;
 pub(crate) mod tables;
 pub(crate) mod tokens;
 pub(crate) mod transform;

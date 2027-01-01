@@ -35,7 +35,7 @@ pub(super) fn mb_level(level: u8, mb: &Mb) -> u8 {
 /// Filters macroblock (`mx`, `my`) of three planes given as windows: 20x20
 /// luma and 12x12 chroma samples from four above and four to the left.
 fn filter_window(y: &mut [u8; 400], u: &mut [u8; 144], v: &mut [u8; 144], lim: Limits, e: Edges) {
-    filter::filter_mb(y, 20, 4 * 20 + 4, u, v, 12, 4 * 12 + 4, lim, e);
+    filter::filter_mb(y, 20, 4 * 20 + 4, u, v, 12, 4 * 12 + 4, None, lim, e);
 }
 
 /// Filters the whole frame at `level`, rows of macroblocks in a wavefront.
@@ -123,7 +123,7 @@ pub(super) fn pick(
                     let e = Edges { left: mx > 0, top: my > 0, inner: mb.inner() };
                     let yo = (my - first) * 16 * w + mx * 16;
                     let co = (my - first) * 8 * (w / 2) + mx * 8;
-                    filter::filter_mb(&mut y, w, yo, &mut u, &mut v, w / 2, co, lim, e);
+                    filter::filter_mb(&mut y, w, yo, &mut u, &mut v, w / 2, co, None, lim, e);
                 }
             }
         }

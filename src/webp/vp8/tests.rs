@@ -510,21 +510,55 @@ fn md5_hex(data: &[u8]) -> String {
     md5.finish().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A decoder on `threads` threads, or as many as it picks.
+fn decoder(threads: Option<usize>) -> crate::webp::vp8::Decoder {
+    let mut dec = crate::webp::vp8::Decoder::new();
+    if let Some(n) = threads {
+        dec.set_threads(n);
+    }
+    dec
+}
+
+/// Thread counts to decode with: the decoder's choice, one, and several.
+const THREADS: [Option<usize>; 5] = [None, Some(1), Some(2), Some(3), Some(8)];
+
 /// A clip from another encoder, 71x45 with a hidden frame, decodes to the
-/// pictures another decoder gives.
+/// pictures another decoder gives, on any number of threads.
 #[test]
 fn decodes_a_clip() {
-    let mut dec = crate::webp::vp8::Decoder::new();
-    let (mut all, mut shown) = (Vec::new(), 0);
-    for frame in ivf(include_bytes!("testdata/clip.ivf")) {
-        let f = dec.decode(frame).unwrap();
-        if f.show {
-            all.extend(i420(dec.picture(f.picture), f.width, f.height));
-            shown += 1;
+    for threads in THREADS {
+        let mut dec = decoder(threads);
+        let (mut all, mut shown) = (Vec::new(), 0);
+        for frame in ivf(include_bytes!("testdata/clip.ivf")) {
+            let f = dec.decode(frame).unwrap();
+            if f.show {
+                all.extend(i420(dec.picture(f.picture), f.width, f.height));
+                shown += 1;
+            }
         }
+        assert_eq!(shown, 24);
+        assert_eq!(md5_hex(&all), "0d61a4a14bd026689d4cb9298fe34fa3", "{threads:?} threads");
     }
-    assert_eq!(shown, 24);
-    assert_eq!(md5_hex(&all), "0d61a4a14bd026689d4cb9298fe34fa3");
+}
+
+/// A frame whose tokens end early fails on any number of threads, and the
+/// decoder then decodes the next key frame as a new one would.
+#[test]
+fn stops_at_short_tokens() {
+    let frames = ivf(include_bytes!("testdata/clip.ivf"));
+    let key = frames[0];
+    let (header, ..) = crate::webp::vp8::read_header(&mut Default::default(), key).unwrap();
+    let &(at, size) = header.partitions.last().unwrap();
+    let short = &key[..at + size / 4];
+    let mut fresh = decoder(Some(1));
+    let f = fresh.decode(key).unwrap();
+    let want = i420(fresh.picture(f.picture), f.width, f.height);
+    for threads in THREADS {
+        let mut dec = decoder(threads);
+        assert!(dec.decode(short).is_err(), "{threads:?} threads");
+        let f = dec.decode(key).unwrap();
+        assert!(i420(dec.picture(f.picture), f.width, f.height) == want, "{threads:?} threads");
+    }
 }
 
 /// Decodes the test vectors in `VP8_VECTORS` (`vp80-00-comprehensive-*.ivf`
@@ -534,12 +568,12 @@ fn decodes_a_clip() {
 fn conformance_vectors() {
     let dir = std::path::PathBuf::from(std::env::var("VP8_VECTORS").expect("VP8_VECTORS"));
     let mut failed = Vec::new();
-    for i in 1..=18 {
+    for (i, threads) in (1..=18).flat_map(|i| THREADS.map(|t| (i, t))) {
         let name = format!("vp80-00-comprehensive-{i:03}.ivf");
         let Ok(data) = std::fs::read(dir.join(&name)) else { continue };
         let sums = std::fs::read_to_string(dir.join(format!("{name}.md5"))).unwrap();
         let expected: Vec<&str> = sums.lines().filter_map(|l| l.split_whitespace().next()).collect();
-        let mut dec = crate::webp::vp8::Decoder::new();
+        let mut dec = decoder(threads);
         let mut got = Vec::new();
         for (n, frame) in ivf(&data).into_iter().enumerate() {
             match dec.decode(frame) {
@@ -549,16 +583,16 @@ fn conformance_vectors() {
             }
         }
         let bad = got.iter().zip(&expected).position(|(a, b)| a != b);
-        eprintln!("{name}: {} frames, {} expected, first mismatch {bad:?}", got.len(), expected.len());
+        eprintln!("{name} {threads:?}: {} frames, {} expected, first mismatch {bad:?}", got.len(), expected.len());
         if bad.is_some() || got.len() != expected.len() {
-            failed.push(name);
+            failed.push(format!("{name} {threads:?}"));
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
 }
 
-/// Decodes `VP8_FILE` (IVF) and compares it with `VP8_FILE.yuv`, raw I420
-/// from another decoder, then times decoding.
+/// Decodes `VP8_FILE` (IVF) on one thread and on several, compares it with
+/// `VP8_FILE.yuv`, raw I420 from another decoder, then times decoding.
 #[test]
 #[ignore]
 fn matches_reference_decoder() {
@@ -566,30 +600,35 @@ fn matches_reference_decoder() {
     let data = std::fs::read(&path).unwrap();
     let reference = std::fs::read(format!("{path}.yuv")).ok();
     let frames = ivf(&data);
-    let mut dec = crate::webp::vp8::Decoder::new();
-    let mut at = 0;
     let mut shown = 0;
-    for (n, frame) in frames.iter().enumerate() {
-        let f = dec.decode(frame).unwrap_or_else(|e| panic!("frame {n}: {e}"));
-        if !f.show {
-            continue;
+    for threads in [Some(1), None] {
+        let mut dec = decoder(threads);
+        let mut at = 0;
+        shown = 0;
+        for (n, frame) in frames.iter().enumerate() {
+            let f = dec.decode(frame).unwrap_or_else(|e| panic!("frame {n}: {e}"));
+            if !f.show {
+                continue;
+            }
+            let pic = i420(dec.picture(f.picture), f.width, f.height);
+            if let Some(r) = &reference {
+                assert!(r[at..at + pic.len()] == pic[..], "frame {n} (shown {shown}) differs on {threads:?} threads");
+            }
+            at += pic.len();
+            shown += 1;
         }
-        let pic = i420(dec.picture(f.picture), f.width, f.height);
-        if let Some(r) = &reference {
-            assert!(r[at..at + pic.len()] == pic[..], "frame {n} (shown {shown}) differs");
-        }
-        at += pic.len();
-        shown += 1;
     }
-    let mut best = f64::MAX;
-    for _ in 0..3 {
-        let start = std::time::Instant::now();
-        let mut dec = crate::webp::vp8::Decoder::new();
-        for frame in &frames {
-            dec.decode(frame).unwrap();
+    for threads in [Some(1), None] {
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let mut dec = decoder(threads);
+            for frame in &frames {
+                dec.decode(frame).unwrap();
+            }
+            best = best.min(start.elapsed().as_secs_f64());
         }
-        best = best.min(start.elapsed().as_secs_f64());
+        let fps = frames.len() as f64 / best;
+        eprintln!("{shown} frames match; {fps:.1} frames a second on {threads:?} threads");
     }
-    let fps = frames.len() as f64 / best;
-    eprintln!("{shown} frames match; {fps:.1} frames a second");
 }

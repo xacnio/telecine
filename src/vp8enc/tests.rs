@@ -76,7 +76,8 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
 use crate::RateControl;
 
 /// This crate's VP8 decoder gives back the encoder's own reconstruction,
-/// frame after frame, golden frames and split vectors included.
+/// frame after frame, golden frames and split vectors included, on one
+/// thread and on several, rows of two token partitions side by side.
 #[test]
 fn decodes_to_the_reconstruction() {
     for (w, h, rate, speed) in [
@@ -85,25 +86,28 @@ fn decodes_to_the_reconstruction() {
         (71, 45, RateControl::ConstantQp(90), Speed::Good),
     ] {
         let frames = encode(settings(w, h, rate, speed, 3), 40);
-        let mut decoder = crate::webp::vp8::Decoder::new();
         let (w, h) = (w as usize, h as usize);
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        for (i, (frame, recon)) in frames.iter().enumerate() {
-            assert_eq!(frame.key, frame.data[0] & 1 == 0);
-            let d = decoder.decode(&frame.data).unwrap();
-            assert!(d.show);
-            let p = decoder.picture(d.picture);
-            let mut got = Vec::with_capacity(recon.len());
-            for r in 0..h {
-                got.extend_from_slice(&p.y[p.y0 + r * p.stride..][..w]);
-            }
-            for r in 0..ch {
-                let o = p.uv0 + r * p.uv_stride;
-                for x in 0..cw {
-                    got.extend_from_slice(&[p.u[o + x], p.v[o + x]]);
+        for threads in [1, 4] {
+            let mut decoder = crate::webp::vp8::Decoder::new();
+            decoder.set_threads(threads);
+            for (i, (frame, recon)) in frames.iter().enumerate() {
+                assert_eq!(frame.key, frame.data[0] & 1 == 0);
+                let d = decoder.decode(&frame.data).unwrap();
+                assert!(d.show);
+                let p = decoder.picture(d.picture);
+                let mut got = Vec::with_capacity(recon.len());
+                for r in 0..h {
+                    got.extend_from_slice(&p.y[p.y0 + r * p.stride..][..w]);
                 }
+                for r in 0..ch {
+                    let o = p.uv0 + r * p.uv_stride;
+                    for x in 0..cw {
+                        got.extend_from_slice(&[p.u[o + x], p.v[o + x]]);
+                    }
+                }
+                assert!(got == *recon, "{w}x{h} frame {i} differs on {threads} threads");
             }
-            assert!(got == *recon, "{w}x{h} frame {i} differs");
         }
     }
 }
