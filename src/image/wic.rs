@@ -15,9 +15,13 @@ use super::{Format, Picture};
 use crate::error::{Context, Error, Result};
 
 impl Picture {
-    /// Saves as AVIF or HEIC through the GPU's encoder.
+    /// Saves as AVIF or HEIC through the GPU's encoder, AVIF through the
+    /// crate's own where the GPU and SVT-AV1 can't.
     fn save_heif(&self, path: &Path, codec: crate::VideoCodec, quality: u8) -> Result<()> {
-        let data = crate::still::heif(self, codec, quality)?;
+        let data = match crate::still::heif(self, codec, quality) {
+            Err(_) if codec == crate::VideoCodec::Av1 => crate::av1enc::avif(self, quality)?,
+            data => data?,
+        };
         std::fs::write(path, data).map_err(Error::Io)
     }
 

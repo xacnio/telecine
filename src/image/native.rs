@@ -121,7 +121,8 @@ pub(super) fn encode(picture: &Picture, format: Format, quality: u8) -> Result<V
         Format::Gif => picture.gif(),
         Format::WebP => picture.webp(quality),
         Format::Jxl => picture.jxl(quality),
-        Format::Avif => encode_heif(p, VideoCodec::Av1, quality),
+        // The crate's own AV1 encoder where no other takes the picture.
+        Format::Avif => encode_heif(p, VideoCodec::Av1, quality).or_else(|_| crate::av1enc::avif(p, quality)),
         Format::Heif => encode_heif(p, VideoCodec::Hevc, quality),
         Format::JpegXr => crate::jxr::encode(w, h, pixels, quality.clamp(1, 100)),
     }
