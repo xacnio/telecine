@@ -86,9 +86,6 @@ none.
   down (under 144 pixels a side on NVDEC).
 - Media Foundation still reads ASF and the codecs the crate doesn't decode
   (below) for export and the media tools.
-- The crate's VP8 decoder runs on one thread: 1080p VP8 on the CPU exports
-  at about five times real time, against about seven with Media
-  Foundation's decoder.
 
 **Codecs, on every system**
 
@@ -240,7 +237,7 @@ needed:
 |---|---|---|---|
 | H.264 | Baseline, Extended, Main to High 4:4:4 Predictive, 8 to 14 bits, lossless, field pictures and MBAFF, slice groups, SP and SI slices, data partitioning | Bit-exact on all 135 AVCv1 conformance streams and the FRExt ones it takes | About 100 on one thread, 800 on 16 |
 | HEVC | Main, Main 10, Main Still Picture, the range extensions (4:0:0 to 4:4:4, up to 16 bits, separate colour planes) and screen content coding (palette, intra block copy, adaptive colour transform; GPUs refuse it), tiles, wavefronts, PCM | Bit-exact on all 147 version 1, 49 range extensions and 15 screen content conformance streams | About 70 on one thread, 340 on 16 |
-| VP8 | Everything | Bit-exact on RFC 6386's test vectors | About 200 on one thread |
+| VP8 | Everything | Bit-exact on RFC 6386's test vectors | About 180 on one thread, 400 to 870 on 16 (more with more token partitions) |
 | VP9 | Profiles 0 to 3, 8 to 12 bits | Bit-exact on libvpx's test vectors | About 110 on one thread, 300 on 16 with four tile columns |
 | AV1 | Profiles 0 to 2, 8 to 12 bits and monochrome, superres, scaled references, film grain | Bit-exact on libaom's test vectors | 45 to 65 on one thread, about 80 on 16 |
 | MPEG-1, MPEG-2 | Main and 4:2:2 profiles, frame and field pictures | Over 60 dB PSNR against a reference decoder | 200 to 400 (1080i) on one thread |
