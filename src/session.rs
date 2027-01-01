@@ -24,6 +24,7 @@ use crate::clock::{now_hns, Pauses, HNS_PER_SEC};
 use crate::denoise::{self, Denoiser};
 use crate::codec::{AudioCodec, RateControl, VideoCodec};
 use crate::error::{Error, Result};
+use crate::image::Picture;
 use crate::mux::{self, AudioTrack, MuxConfig, MuxMsg, MuxStats};
 use crate::output::{self, Container, Outputs};
 use crate::sound_encode::SoundEncoder as Encoder;
@@ -331,6 +332,7 @@ impl RecorderBuilder {
         let pauses = Arc::new(Pauses::default());
         let counters = Arc::new(Counters::default());
         let levels: Arc<[Arc<Level>]> = self.audio.iter().map(|a| Arc::new(Level::new(a.muted, a.gain))).collect();
+        let live = Arc::new(Live::default());
         let (codec, fps, stream_tracks, stream_attempts) =
             (self.codec, self.fps, self.stream_tracks.clone(), self.stream_attempts);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -341,6 +343,7 @@ impl RecorderBuilder {
                 counters: counters.clone(),
                 outputs: outputs.clone(),
                 levels: levels.clone(),
+                live: live.clone(),
             };
             std::thread::Builder::new()
                 .name("telecine video".into())
@@ -354,6 +357,7 @@ impl RecorderBuilder {
                 counters,
                 outputs,
                 levels,
+                live,
                 thread: Some(thread),
                 info,
                 codec,
@@ -427,6 +431,50 @@ pub(crate) struct Running {
     outputs: Arc<Mutex<Outputs>>,
     /// Each audio input's volume.
     pub levels: Arc<[Arc<Level>]>,
+    pub live: Arc<Live>,
+}
+
+/// What the [`Recorder`] asks of the capture while it runs.
+#[derive(Default)]
+pub(crate) struct Live {
+    /// The cover picture, and a number that changes with it.
+    pub cover: Mutex<(u64, Option<Arc<Picture>>)>,
+    pub frozen: AtomicBool,
+    /// Where the area moves to.
+    pub moved: Mutex<Option<(u32, u32)>>,
+    /// A capture restart asked for, and where its outcome goes.
+    pub restart: Mutex<Option<SyncSender<Result<()>>>>,
+    /// Snapshots asked for: the widest each may be, and where it goes.
+    snapshots: Mutex<Vec<(u32, SyncSender<Picture>)>>,
+}
+
+impl Live {
+    /// The cover when it changed since `version`, which it updates.
+    pub fn cover_since(&self, version: &mut u64) -> Option<Option<Arc<Picture>>> {
+        let cover = self.cover.lock().unwrap();
+        (cover.0 != *version).then(|| {
+            *version = cover.0;
+            cover.1.clone()
+        })
+    }
+
+    /// Whether a snapshot waits.
+    pub fn wants_snapshot(&self) -> bool {
+        !self.snapshots.lock().unwrap().is_empty()
+    }
+
+    /// Answers the snapshots waiting with `picture`, made only when one does.
+    pub fn answer_snapshots(&self, picture: impl FnOnce() -> Option<Picture>) {
+        let waiting = std::mem::take(&mut *self.snapshots.lock().unwrap());
+        if waiting.is_empty() {
+            return;
+        }
+        if let Some(picture) = picture() {
+            for (width, tx) in waiting {
+                let _ = tx.send(picture.scaled(width));
+            }
+        }
+    }
 }
 
 /// A running recording. Call [`Recorder::stop`] to finish the file.
@@ -436,6 +484,7 @@ pub struct Recorder {
     counters: Arc<Counters>,
     outputs: Arc<Mutex<Outputs>>,
     levels: Arc<[Arc<Level>]>,
+    live: Arc<Live>,
     thread: Option<JoinHandle<Result<()>>>,
     info: Info,
     codec: VideoCodec,
@@ -491,6 +540,53 @@ impl Recorder {
 
     fn level(&self, input: usize) -> Result<&Level> {
         self.levels.get(input).map(|l| &**l).ok_or_else(|| Error::Unsupported(format!("no audio input {input}")))
+    }
+
+    /// Moves the recorded [`area`](RecorderBuilder::area) to `x`, `y` of the
+    /// source; its size stays and it stops at the source's edges.
+    pub fn move_area(&self, x: u32, y: u32) {
+        *self.live.moved.lock().unwrap() = Some((x, y));
+    }
+
+    /// Records `picture` instead of the capture until called with `None`, such
+    /// as a card while the recorded window is hidden. It is scaled to the
+    /// recording size.
+    pub fn set_cover(&self, picture: Option<Picture>) {
+        let mut cover = self.live.cover.lock().unwrap();
+        cover.0 += 1;
+        cover.1 = picture.map(Arc::new);
+    }
+
+    /// Keeps recording the frame captured last, ignoring new captures, until
+    /// called with `false`. A cover still wins. [`Recorder::snapshot`] goes on
+    /// showing the capture.
+    pub fn set_frozen(&self, frozen: bool) {
+        self.live.frozen.store(frozen, Ordering::Relaxed);
+    }
+
+    /// Opens a new capture of the same source; the recording goes on. Fails,
+    /// keeping the old capture, when the source can't be opened again.
+    pub fn restart_capture(&self) -> Result<()> {
+        if !self.is_running() {
+            return Err(Error::Stopped("the recorder"));
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        *self.live.restart.lock().unwrap() = Some(tx);
+        rx.recv_timeout(Duration::from_secs(5)).map_err(|_| Error::Stopped("the recorder"))?
+    }
+
+    /// What is being recorded right now, at most `max_width` wide: the cover if
+    /// one is set, else the latest captured frame. `None` before the first frame.
+    pub fn snapshot(&self, max_width: u32) -> Option<Picture> {
+        if let Some(cover) = self.live.cover.lock().unwrap().1.clone() {
+            return Some(cover.scaled(max_width));
+        }
+        if !self.is_running() {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.live.snapshots.lock().unwrap().push((max_width, tx));
+        rx.recv_timeout(Duration::from_secs(1)).ok()
     }
 
     /// False once the recording stopped on its own, such as on an error.

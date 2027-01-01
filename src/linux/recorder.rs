@@ -18,6 +18,7 @@ mod encoding {
     use super::super::encoder::{EncoderSettings, VideoEncoder};
     use super::*;
     use crate::clock::{now_hns, HNS_PER_SEC};
+    use crate::image::Picture;
     use crate::mux::{MuxMsg, Packet};
     use crate::session;
 
@@ -75,7 +76,14 @@ mod encoding {
         rest
     }
 
-    /// Grabs, converts and queues a frame `fps` times a second until stopped.
+    /// A BGRX grab as a picture.
+    fn picture_of(pixels: &[u8], (width, height): (usize, usize)) -> Option<Picture> {
+        let pixels: Vec<u8> = pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        (pixels.len() == width * height * 4).then_some(Picture { width: width as u32, height: height as u32, pixels })
+    }
+
+    /// Grabs, converts and queues a frame `fps` times a second until stopped,
+    /// doing what the recorder asks on the way.
     fn pace(
         cfg: &RecorderBuilder,
         screen: &mut Screen,
@@ -85,11 +93,13 @@ mod encoding {
         frames: SyncSender<(Nv12, i64)>,
         spare: Receiver<Nv12>,
     ) -> Result<()> {
-        let (stop, pauses, counters) = (&running.stop, &running.pauses, &running.counters);
+        let (stop, pauses, counters, live) = (&running.stop, &running.pauses, &running.counters, &running.live);
         let period = HNS_PER_SEC / cfg.fps as i64;
-        let grabbed = screen.size();
-        let grabbed = (grabbed.0 as usize, grabbed.1 as usize);
+        // The last grab, with the pointer, and its size.
         let mut picture = Vec::new();
+        let mut grabbed = (0, 0);
+        let mut cover: Option<Nv12> = None;
+        let mut cover_version = 0;
         let mut tick = 0i64;
         let mut last = i64::MIN;
         while !stop.load(Ordering::Acquire) {
@@ -105,21 +115,53 @@ mod encoding {
             }
             let due = start + tick * period;
             tick += 1;
-            let Some(at) = pauses.unpaused(due) else { continue };
+
+            if let Some((x, y)) = live.moved.lock().unwrap().take() {
+                screen.move_to(x, y);
+            }
+            if let Some(tx) = live.restart.lock().unwrap().take() {
+                let _ = tx.send(screen.restart());
+            }
+            if let Some(changed) = live.cover_since(&mut cover_version) {
+                cover = changed.map(|p| {
+                    let mut frame = Nv12::new(width, height);
+                    to_nv12(&p.pixels, (p.width as usize, p.height as usize), &mut frame);
+                    frame
+                });
+            }
+            let at = pauses.unpaused(due);
+            // A cover or a frozen frame needs no capture, but a snapshot does.
+            let held = cover.is_some() || (live.frozen.load(Ordering::Relaxed) && !picture.is_empty());
+            let fresh = at.is_some() && !held;
+            if fresh || live.wants_snapshot() {
+                let size = screen.size();
+                let size = (size.0 as usize, size.1 as usize);
+                let pointer = screen.pointer();
+                let (pixels, origin) = screen.grab()?;
+                counters.captured.fetch_add(1, Ordering::Relaxed);
+                if fresh {
+                    picture.clear();
+                    picture.extend_from_slice(pixels);
+                    grabbed = size;
+                    if let Some(pointer) = pointer {
+                        draw_pointer(&mut picture, grabbed, origin, &pointer);
+                    }
+                    live.answer_snapshots(|| picture_of(&picture, grabbed));
+                } else {
+                    live.answer_snapshots(|| picture_of(pixels, size));
+                }
+            }
+            let Some(at) = at else { continue };
             let pts = at - start;
-            if pts <= last {
+            if pts <= last || (cover.is_none() && picture.is_empty()) {
                 continue;
             }
 
-            let (pixels, origin) = screen.grab()?;
-            counters.captured.fetch_add(1, Ordering::Relaxed);
-            picture.clear();
-            picture.extend_from_slice(pixels);
-            if let Some(pointer) = screen.pointer() {
-                draw_pointer(&mut picture, grabbed, origin, &pointer);
-            }
             let mut frame = spare.try_recv().unwrap_or_else(|_| Nv12::new(width, height));
-            to_nv12(&picture, grabbed, &mut frame);
+            match &cover {
+                Some(cover) => frame.data.copy_from_slice(&cover.data),
+                None => to_nv12(&picture, grabbed, &mut frame),
+            }
             match frames.try_send((frame, pts)) {
                 Ok(()) => {
                     counters.encoded.fetch_add(1, Ordering::Relaxed);
@@ -194,5 +236,75 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert!((50..=70).contains(&frames), "{frames} frames");
+    }
+
+    /// The colour the middle of `picture` is closest to: 0 blue, 1 green, 2 red.
+    fn colour(picture: &crate::Picture) -> usize {
+        let at = ((picture.height / 2 * picture.width + picture.width / 2) * 4) as usize;
+        let pixel = &picture.pixels[at..at + 3];
+        (0..3).max_by_key(|&c| pixel[c]).unwrap()
+    }
+
+    /// Moves the area, covers, freezes and restarts while recording an X
+    /// screen painted green on the left and blue on the right.
+    #[test]
+    #[ignore = "needs an X display"]
+    fn follows_the_live_controls() {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ConnectionExt, CreateGCAux, Rectangle};
+
+        let (conn, screen) = x11rb::connect(None).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let gc = conn.generate_id().unwrap();
+        conn.create_gc(gc, root, &CreateGCAux::new()).unwrap();
+        for (x, colour) in [(0, 0x00ff00), (320, 0x0000ff)] {
+            conn.change_gc(gc, &x11rb::protocol::xproto::ChangeGCAux::new().foreground(colour)).unwrap();
+            conn.poly_fill_rectangle(root, gc, &[Rectangle { x, y: 0, width: 320, height: 480 }]).unwrap();
+        }
+        conn.flush().unwrap();
+
+        let path = std::env::temp_dir().join(format!("telecine-live-{}.mkv", std::process::id()));
+        let recorder = Recorder::builder(&path)
+            .container(Container::Mkv)
+            .area(0, 0, 160, 120)
+            .cursor(false)
+            .fps(30)
+            .bitrate_kbps(2000)
+            .system_audio(false)
+            .start()
+            .unwrap();
+        let step = || std::thread::sleep(Duration::from_secs(1));
+        step();
+        assert_eq!(colour(&recorder.snapshot(1000).unwrap()), 1);
+        recorder.move_area(1000, 1000);
+        step();
+        let shot = recorder.snapshot(1000).unwrap();
+        assert_eq!((shot.width, shot.height, colour(&shot)), (160, 120, 0));
+        let red = crate::Picture { width: 4, height: 4, pixels: [0, 0, 255, 255].repeat(16) };
+        recorder.set_cover(Some(red));
+        step();
+        assert_eq!(colour(&recorder.snapshot(1000).unwrap()), 2);
+        recorder.set_cover(None);
+        recorder.set_frozen(true);
+        recorder.move_area(0, 0);
+        step();
+        // Frozen on blue, while the capture sees green.
+        assert_eq!(colour(&recorder.snapshot(1000).unwrap()), 1);
+        recorder.set_frozen(false);
+        recorder.restart_capture().unwrap();
+        step();
+        assert_eq!(colour(&recorder.snapshot(1000).unwrap()), 1);
+        recorder.stop().unwrap();
+
+        let picture = std::env::temp_dir().join(format!("telecine-live-{}.png", std::process::id()));
+        let seen: Vec<usize> = (0..5)
+            .map(|second| {
+                crate::media::thumbnail(&path, Duration::from_millis(second * 1000 + 500), 160, &picture).unwrap();
+                colour(&crate::Picture::open(&picture).unwrap())
+            })
+            .collect();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&picture).unwrap();
+        assert_eq!(seen, [1, 0, 2, 0, 1]);
     }
 }

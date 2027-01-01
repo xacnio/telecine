@@ -316,6 +316,7 @@ impl Target {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Options {
     pub size: (u32, u32),
     pub fps: u32,
@@ -330,6 +331,12 @@ pub(crate) struct Options {
 
 pub(crate) struct Capture {
     stream: Retained<SCStream>,
+    config: Retained<SCStreamConfiguration>,
+    /// The area recorded, the display's size, both in physical pixels, and
+    /// pixels per point.
+    area: Option<(u32, u32, u32, u32)>,
+    bounds: (u32, u32),
+    scale: f64,
     stopped: std::sync::atomic::AtomicBool,
     _output: Retained<Output>,
     _queue: DispatchRetained<DispatchQueue>,
@@ -404,8 +411,41 @@ impl Capture {
                     .map_err(|e| Error::Os { context: "Starting capture", message: reason(Retained::as_ptr(&e).cast_mut()) })?;
             }
             wait(|handler| stream.startCaptureWithCompletionHandler(Some(handler)), "Starting capture")?;
-            Ok(Self { stream, stopped: Default::default(), _output: output, _queue: queue, shared })
+            Ok(Self {
+                stream,
+                config,
+                area: options.area,
+                bounds: target.size,
+                scale: target.scale,
+                stopped: Default::default(),
+                _output: output,
+                _queue: queue,
+                shared,
+            })
         }
+    }
+
+    /// The area recorded, where it is now.
+    pub fn area(&self) -> Option<(u32, u32, u32, u32)> {
+        self.area
+    }
+
+    /// Moves the area to `x`, `y` of the display, stopping at its edges.
+    pub fn move_to(&mut self, x: u32, y: u32) -> Result<()> {
+        let Some((_, _, width, height)) = self.area else { return Ok(()) };
+        let x = x.min(self.bounds.0.saturating_sub(width));
+        let y = y.min(self.bounds.1.saturating_sub(height));
+        let s = self.scale;
+        // SAFETY: A running stream and its own configuration.
+        unsafe {
+            self.config.setSourceRect(CGRect {
+                origin: CGPoint { x: x as f64 / s, y: y as f64 / s },
+                size: CGSize { width: width as f64 / s, height: height as f64 / s },
+            });
+            wait(|handler| self.stream.updateConfiguration_completionHandler(&self.config, Some(handler)), "Moving the area")?;
+        }
+        self.area = Some((x, y, width, height));
+        Ok(())
     }
 
     pub fn stop(&self) {
@@ -542,7 +582,17 @@ impl Capture {
                 )
                 .map_err(|e| Error::Os { context: "Recording sound", message: reason(Retained::as_ptr(&e).cast_mut()) })?;
             wait(|handler| stream.startCaptureWithCompletionHandler(Some(handler)), "Recording sound")?;
-            Ok(Self { stream, stopped: Default::default(), _output: output, _queue: queue, shared })
+            Ok(Self {
+                stream,
+                config,
+                area: None,
+                bounds: (2, 2),
+                scale: 1.0,
+                stopped: Default::default(),
+                _output: output,
+                _queue: queue,
+                shared,
+            })
         }
     }
 }

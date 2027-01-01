@@ -80,6 +80,26 @@ impl Screen {
         }
     }
 
+    /// Moves the area to `x`, `y` of the source, stopping at its edges.
+    pub fn move_to(&mut self, x: u32, y: u32) {
+        match self {
+            Self::X11(screen) => screen.move_to(x, y),
+            Self::Cast(screen) => screen.move_to(x, y),
+        }
+    }
+
+    /// Opens the capture again, keeping the area where it is.
+    pub fn restart(&mut self) -> Result<()> {
+        match self {
+            Self::X11(screen) => {
+                let fresh = XScreen::open(screen.source, screen.area(), screen.cursor_asked)?;
+                **screen = fresh;
+                Ok(())
+            }
+            Self::Cast(screen) => screen.restart(),
+        }
+    }
+
     /// A token that picks the same source again without asking.
     pub fn token(&self) -> Option<String> {
         match self {
@@ -96,6 +116,8 @@ pub(crate) struct CastScreen {
     cast: Cast,
     size: (u32, u32),
     origin: (usize, usize),
+    /// Whether an area of the source is recorded.
+    part: bool,
     picture: Vec<u8>,
 }
 
@@ -114,7 +136,22 @@ impl CastScreen {
             None => ((0, 0), whole),
         };
         let picture = vec![0; size.0 as usize * size.1 as usize * 4];
-        Ok(Self { stream, cast, size, origin, picture })
+        Ok(Self { stream, cast, size, origin, part: area.is_some(), picture })
+    }
+
+    fn move_to(&mut self, x: u32, y: u32) {
+        let whole = self.stream.size();
+        self.origin = (x.min(whole.0.saturating_sub(self.size.0)) as usize, y.min(whole.1.saturating_sub(self.size.1)) as usize);
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        self.stream = VideoStream::open(self.cast.pipewire()?, self.cast.node, self.cast.size)?;
+        if !self.part {
+            self.size = self.stream.size();
+            self.picture.resize(self.size.0 as usize * self.size.1 as usize * 4, 0);
+        }
+        self.move_to(self.origin.0 as u32, self.origin.1 as u32);
+        Ok(())
     }
 
     fn grab(&mut self) -> Result<(&[u8], (i32, i32))> {
@@ -143,10 +180,15 @@ pub(crate) struct XScreen {
     segment: u32,
     map: *mut u8,
     len: usize,
-    /// The region of the root window grabbed.
+    /// The region of the root window grabbed, and of the source around it.
     rect: (i16, i16, u16, u16),
+    bounds: (i16, i16, u16, u16),
     window: Option<u32>,
     cursor: bool,
+    /// What it was opened with.
+    source: Source,
+    part: bool,
+    cursor_asked: bool,
 }
 
 // SAFETY: The mapping belongs to the screen and is used by one thread at a time.
@@ -188,6 +230,7 @@ impl XScreen {
                 ((0, 0, geometry.width, geometry.height), Some(id))
             }
         };
+        let bounds = rect;
         let rect = match area {
             Some((x, y, width, height)) => {
                 let fits = x + width <= rect.2 as u32 && y + height <= rect.3 as u32;
@@ -213,9 +256,38 @@ impl XScreen {
         if map == libc::MAP_FAILED {
             return Err(Error::Io(std::io::Error::last_os_error()));
         }
+        let cursor_asked = cursor;
         let cursor = cursor
             && conn.xfixes_query_version(4, 0).ok().and_then(|c| c.reply().ok()).is_some_and(|v| v.major_version >= 1);
-        Ok(Self { conn, root, segment, map: map.cast(), len, rect, window, cursor })
+        Ok(Self {
+            conn,
+            root,
+            segment,
+            map: map.cast(),
+            len,
+            rect,
+            bounds,
+            window,
+            cursor,
+            source,
+            part: area.is_some(),
+            cursor_asked,
+        })
+    }
+
+    /// The area recorded within the source, when one is.
+    fn area(&self) -> Option<(u32, u32, u32, u32)> {
+        self.part.then(|| {
+            let (x, y) = ((self.rect.0 - self.bounds.0) as u32, (self.rect.1 - self.bounds.1) as u32);
+            (x, y, self.rect.2 as u32, self.rect.3 as u32)
+        })
+    }
+
+    fn move_to(&mut self, x: u32, y: u32) {
+        let x = x.min(self.bounds.2.saturating_sub(self.rect.2) as u32);
+        let y = y.min(self.bounds.3.saturating_sub(self.rect.3) as u32);
+        self.rect.0 = self.bounds.0 + x as i16;
+        self.rect.1 = self.bounds.1 + y as i16;
     }
 
     /// Width and height grabbed.

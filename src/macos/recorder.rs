@@ -8,9 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::capture::{Capture, Options, Shared, Target};
+use super::ffi::{self, Cf};
 use super::video::{VideoEncoder, VideoSettings};
 use crate::clock::{now_hns, HNS_PER_SEC};
 use crate::error::{Error, Result};
+use crate::frame::{to_nv12, Nv12};
+use crate::image::Picture;
 use crate::mux::MuxMsg;
 use crate::session::{self, Info, RecorderBuilder, Running};
 
@@ -54,19 +57,20 @@ pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Resu
                 return Err(err);
             }
         };
-        Ok((capture, encoder, started, info))
+        Ok((capture, options, encoder, started, info))
     })();
 
-    let (capture, encoder, started, info) = match setup {
+    let (mut capture, options, encoder, started, info) = match setup {
         Ok(parts) => parts,
         Err(err) => {
             let _ = ready.send(Err(err));
             return Ok(());
         }
     };
+    let size = (info.width, info.height);
     let _ = ready.send(Ok(info));
 
-    let paced = pace(cfg.fps, &capture.shared, &encoder, started.start, &running);
+    let paced = pace(&cfg, (&mut capture, &options), &encoder, size, started.start, &running);
     running.stop.store(true, Ordering::Release);
     capture.stop();
     let counters = &running.counters;
@@ -79,15 +83,75 @@ pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Resu
     rest
 }
 
-/// Hands the newest frame to the encoder `fps` times a second until stopped.
-fn pace(fps: u32, shared: &Shared, encoder: &VideoEncoder, start: i64, running: &Running) -> Result<()> {
-    let (stop, pauses, counters) = (&running.stop, &running.pauses, &running.counters);
-    let period = HNS_PER_SEC / fps as i64;
+/// Opens the capture again, the area where it is now.
+fn restart(cfg: &RecorderBuilder, capture: &mut Capture, options: &Options) -> Result<()> {
+    let target = Target::find(cfg.source)?;
+    let options = Options { area: capture.area(), ..options.clone() };
+    let fresh = Capture::start(&target, &options, capture.shared.clone())?;
+    capture.stop();
+    *capture = fresh;
+    Ok(())
+}
+
+/// A captured NV12 frame as a picture.
+fn picture_of(image: &Cf) -> Option<Picture> {
+    // SAFETY: The buffer is locked for reading while its planes are read,
+    // each within the rows and bytes per row it reports.
+    unsafe {
+        let buffer = image.0;
+        let full = match ffi::CVPixelBufferGetPixelFormatType(buffer) {
+            ffi::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => false,
+            ffi::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => true,
+            _ => return None,
+        };
+        if ffi::CVPixelBufferGetPlaneCount(buffer) != 2 || ffi::CVPixelBufferLockBaseAddress(buffer, READ_ONLY) != 0 {
+            return None;
+        }
+        let (width, height) = (ffi::CVPixelBufferGetWidth(buffer), ffi::CVPixelBufferGetHeight(buffer));
+        let (stride, rows) = (width.next_multiple_of(2), height.next_multiple_of(2));
+        let mut nv12 = vec![0u8; stride * rows * 3 / 2];
+        let (luma, chroma) = nv12.split_at_mut(stride * rows);
+        for (plane, out, count) in [(0, luma, height), (1, chroma, rows / 2)] {
+            let base = ffi::CVPixelBufferGetBaseAddressOfPlane(buffer, plane).cast::<u8>();
+            let pitch = ffi::CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+            if base.is_null() {
+                continue;
+            }
+            for row in 0..count.min(ffi::CVPixelBufferGetHeightOfPlane(buffer, plane)) {
+                std::ptr::copy_nonoverlapping(base.add(row * pitch), out[row * stride..].as_mut_ptr(), stride.min(pitch));
+            }
+        }
+        ffi::CVPixelBufferUnlockBaseAddress(buffer, READ_ONLY);
+        let mut pixels = Vec::new();
+        crate::frame::nv12_to_bgra(&nv12, stride, (width, height), 1, full, &mut pixels);
+        Some(Picture { width: width as u32, height: height as u32, pixels })
+    }
+}
+
+/// `kCVPixelBufferLock_ReadOnly`.
+const READ_ONLY: u64 = 1;
+
+/// Hands the newest frame to the encoder `fps` times a second until stopped,
+/// doing what the recorder asks on the way.
+fn pace(
+    cfg: &RecorderBuilder,
+    (capture, options): (&mut Capture, &Options),
+    encoder: &VideoEncoder,
+    (width, height): (u32, u32),
+    start: i64,
+    running: &Running,
+) -> Result<()> {
+    let (stop, pauses, counters, live) = (&running.stop, &running.pauses, &running.counters, &running.live);
+    let period = HNS_PER_SEC / cfg.fps as i64;
     let mut tick = 0i64;
     let mut shown = 0u64;
     let mut was_paused = false;
+    let mut cover: Option<Vec<u8>> = None;
+    let mut cover_version = 0;
+    // The frame kept while frozen.
+    let mut held: Option<(Cf, u64)> = None;
     while !stop.load(Ordering::Acquire) {
-        if let Some(message) = shared.failed.lock().unwrap().clone() {
+        if let Some(message) = capture.shared.failed.lock().unwrap().clone() {
             return Err(Error::Os { context: "Capturing", message });
         }
         let due = start + tick * period;
@@ -103,11 +167,38 @@ fn pace(fps: u32, shared: &Shared, encoder: &VideoEncoder, start: i64, running: 
         }
         let due = start + tick * period;
         tick += 1;
+
+        if let Some((x, y)) = live.moved.lock().unwrap().take() {
+            let _ = capture.move_to(x, y);
+        }
+        if let Some(tx) = live.restart.lock().unwrap().take() {
+            let _ = tx.send(restart(cfg, capture, options));
+        }
+        if let Some(changed) = live.cover_since(&mut cover_version) {
+            cover = changed.map(|p| {
+                let mut frame = Nv12::new(width, height);
+                to_nv12(&p.pixels, (p.width as usize, p.height as usize), &mut frame);
+                frame.data
+            });
+        }
+        let latest = capture.shared.latest.lock().unwrap().clone();
+        live.answer_snapshots(|| latest.as_ref().and_then(|(image, _)| picture_of(image)));
         let Some(at) = pauses.unpaused(due) else {
             was_paused = true;
             continue;
         };
-        let Some((image, generation)) = shared.latest.lock().unwrap().clone() else { continue };
+        if let Some(cover) = &cover {
+            encoder.encode_nv12(cover, width as usize, (width, height), at - start)?;
+            counters.encoded.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let Some(latest) = latest else { continue };
+        let (image, generation) = if live.frozen.load(Ordering::Relaxed) {
+            held.get_or_insert(latest).clone()
+        } else {
+            held = None;
+            latest
+        };
         if generation == shown {
             counters.repeated.fetch_add(1, Ordering::Relaxed);
         }

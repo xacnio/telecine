@@ -35,7 +35,7 @@ lists every gap.
 | Video encoding | NVENC, Media Foundation (AMD, Intel), x264, x265, SVT-AV1 | VideoToolbox: H.264, HEVC | VA-API: H.264; CPU: x264, x265, SVT-AV1 |
 | Audio capture | System, one process, all but one process, any playback device, microphones | The same; system sound and processes need macOS 13, a playback device macOS 14.2 | The same, from PulseAudio or PipeWire |
 | Audio tracks while recording | One per source, mixed or both; volume, mute, noise suppression, delay; volume and mute change live | The same | The same |
-| Live capture controls | Pause, move the area, cover picture, freeze, restart capture, snapshots | Pause | Pause |
+| Live capture controls | Pause, move the area, cover picture, freeze, restart capture, snapshots | The same | The same |
 | Audio codecs | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC |
 | Files, replay buffer, streaming | Yes | Yes | Yes |
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
@@ -54,10 +54,8 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 **On macOS and Linux, compared with Windows**
 
-- While recording, only pause works. Moving the area, a cover picture,
-  freezing the picture, restarting the capture and snapshots are Windows only,
-  and so are capturing a window's client area alone, secondary windows and the
-  GPU priority setting.
+- Capturing a window's client area alone, secondary windows and the GPU
+  priority setting are Windows only.
 - macOS encodes only H.264 and HEVC on the GPU; AV1 needs the `svt-av1`
   feature, which builds only for Intel Macs. Linux encodes only H.264 on the
   GPU (VA-API); HEVC and AV1 need the `x265` or `svt-av1` feature.
