@@ -268,7 +268,7 @@ fn transform_type(ms: &mut Msac, cdfs: &mut Cdfs, b: &CoefBlock, tx_types: &mut 
 
 /// Sets `TxTypes` over a luma transform block.
 #[inline]
-fn fill_tx_types(tx_types: &mut [u8; 256], b: &CoefBlock, tx_type: u8) {
+pub(crate) fn fill_tx_types(tx_types: &mut [u8; 256], b: &CoefBlock, tx_type: u8) {
     let w4 = (tx_w(b.tx_size) >> 2).min(16);
     let h4 = (tx_h(b.tx_size) >> 2).min(16);
     let x = (b.x4 & 15) as usize;
@@ -282,7 +282,7 @@ fn fill_tx_types(tx_types: &mut [u8; 256], b: &CoefBlock, tx_type: u8) {
 }
 
 /// Context of `all_zero`.
-fn all_zero_ctx(b: &CoefBlock, ctx: &CoefCtx, w4: u32, h4: u32) -> usize {
+pub(crate) fn all_zero_ctx(b: &CoefBlock, ctx: &CoefCtx, w4: u32, h4: u32) -> usize {
     let (ssx, ssy) = if b.plane > 0 { (b.subsampling_x, b.subsampling_y) } else { (0, 0) };
     let max_x4 = b.mi_cols >> ssx;
     let max_y4 = b.mi_rows >> ssy;
@@ -319,7 +319,7 @@ fn all_zero_ctx(b: &CoefBlock, ctx: &CoefCtx, w4: u32, h4: u32) -> usize {
 }
 
 /// Context of `dc_sign`.
-fn dc_sign_ctx(b: &CoefBlock, ctx: &CoefCtx, w4: u32, h4: u32) -> usize {
+pub(crate) fn dc_sign_ctx(b: &CoefBlock, ctx: &CoefCtx, w4: u32, h4: u32) -> usize {
     let (ssx, ssy) = if b.plane > 0 { (b.subsampling_x, b.subsampling_y) } else { (0, 0) };
     let max_x4 = b.mi_cols >> ssx;
     let max_y4 = b.mi_rows >> ssy;

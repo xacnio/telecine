@@ -52,15 +52,15 @@ const SINPI_3_9: i32 = 3344;
 const SINPI_4_9: i32 = 3803;
 
 /// `Transform_Row_Shift`.
-const TRANSFORM_ROW_SHIFT: [u32; TX_SIZES_ALL] = [0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2];
+pub(crate) const TRANSFORM_ROW_SHIFT: [u32; TX_SIZES_ALL] = [0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2];
 
 // Kinds of 1D transform.
 const K_DCT: u8 = 0;
-const K_ADST: u8 = 1;
-const K_IDTX: u8 = 2;
+pub(crate) const K_ADST: u8 = 1;
+pub(crate) const K_IDTX: u8 = 2;
 
 /// The row (horizontal) and column (vertical) 1D transforms of a tx type.
-fn kinds(tx_type: u8) -> (u8, u8) {
+pub(crate) fn kinds(tx_type: u8) -> (u8, u8) {
     let row = match tx_type {
         DCT_DCT | ADST_DCT | FLIPADST_DCT | H_DCT => K_DCT,
         DCT_ADST | ADST_ADST | DCT_FLIPADST | FLIPADST_FLIPADST | ADST_FLIPADST | FLIPADST_ADST | H_ADST
@@ -532,6 +532,13 @@ fn tx1d_n<L: Lane>(kind: u8, n: u32, t: &mut [L; 64], cl: Clamp<L>) {
         5 => tx1d(kind, part::<L, 32>(t), cl),
         _ => tx1d(kind, part::<L, 64>(t), cl),
     }
+}
+
+/// The 1D inverse transform of kind `kind` (`K_DCT`, `K_ADST`, `K_IDTX`) on
+/// the first `1 << log2n` values of `t`, without clamping, for encoders
+/// that build their forward transforms from it.
+pub(crate) fn inverse_1d(kind: u8, log2n: u32, t: &mut [i32; 64]) {
+    tx1d_n(kind, log2n, t, Clamp::bits(31));
 }
 
 /// Everything about a transform block the 2D process needs.

@@ -54,7 +54,7 @@ pub(super) const SUBSAMPLED_SIZE: [[[u8; 2]; 2]; BLOCK_SIZES] = {
     ]
 };
 
-const MAX_TX_DEPTH: [u8; BLOCK_SIZES] = [0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 2, 2, 3, 3, 4, 4];
+pub(crate) const MAX_TX_DEPTH: [u8; BLOCK_SIZES] = [0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 2, 2, 3, 3, 4, 4];
 const INTRA_MODE_CONTEXT: [u8; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0];
 const COMPOUND_MODE_CTX_MAP: [[u8; 5]; 3] = [[0, 1, 1, 1, 1], [1, 2, 3, 4, 4], [4, 4, 5, 6, 7]];
 const WIENER_TAPS_MIN: [i32; 3] = [-5, -23, -17];

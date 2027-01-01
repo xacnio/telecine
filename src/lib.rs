@@ -28,6 +28,9 @@ mod av1;
 // AV1 decoding on the CPU.
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod av1dec;
+// AV1 still pictures on the CPU, for AVIF.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod av1enc;
 mod bit_writer;
 mod bitstream;
 #[cfg_attr(windows, allow(dead_code))]

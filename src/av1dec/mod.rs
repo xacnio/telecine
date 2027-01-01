@@ -8,29 +8,29 @@
 
 #![allow(clippy::needless_range_loop)] // index loops mirror the spec
 
-mod cdf;
+pub(crate) mod cdf;
 mod cdf_tables;
-mod cdef;
-mod coef;
-mod common;
+pub(crate) mod cdef;
+pub(crate) mod coef;
+pub(crate) mod common;
 mod frame;
 mod grain;
 mod inter;
-mod intra;
-mod itx;
-mod lf;
+pub(crate) mod intra;
+pub(crate) mod itx;
+pub(crate) mod lf;
 mod lr;
 mod mask;
 mod mfmv;
-mod msac;
+pub(crate) mod msac;
 mod mvpred;
 mod output;
 mod recon;
 mod superres;
-mod tables;
+pub(crate) mod tables;
 #[cfg(test)]
 mod tests;
-mod tile;
+pub(crate) mod tile;
 mod warp;
 
 use std::collections::VecDeque;
@@ -58,7 +58,7 @@ unsafe impl<T: Send> Send for Shared<T> {}
 unsafe impl<T: Send> Sync for Shared<T> {}
 
 impl<T: Copy> Shared<T> {
-    fn new(v: &mut [T]) -> Self {
+    pub(crate) fn new(v: &mut [T]) -> Self {
         Self { ptr: v.as_mut_ptr(), len: v.len() }
     }
 
@@ -264,7 +264,7 @@ pub(crate) struct Av1Decoder {
     showing: Option<(Pic, av1::FilmGrain)>,
     /// Every picture shown, film grain added, for tests to check.
     #[cfg(test)]
-    shown: Vec<Pic>,
+    pub(crate) shown: Vec<Pic>,
 }
 
 impl Av1Decoder {
