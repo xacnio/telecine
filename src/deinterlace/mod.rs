@@ -3,6 +3,17 @@
 
 use crate::h264dec::Frame;
 
+mod simd;
+use simd::Vector;
+
+/// The byte vectors every CPU of the target has.
+#[cfg(target_arch = "x86_64")]
+type Base = simd::Sse2;
+#[cfg(target_arch = "aarch64")]
+type Base = simd::Neon;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+type Base = u8;
+
 /// Frame difference up to which a sample counts as still (noise).
 const STILL: u8 = 3;
 /// Comb height up to which a sample counts as clean, for a frame with no previous one.
@@ -25,6 +36,16 @@ pub(crate) trait Px: Copy + Ord + Default + Send + Sync {
     fn mean(self, o: Self) -> Self;
     /// `self` and `o` weighted `ramp - k` to `k`.
     fn blend(self, o: Self, k: u16, ramp: u16) -> Self;
+    /// [`LANES`] samples of [`interpolate`] from lines `a` and `b` that start three
+    /// samples of the same component left of the first, with vectors `V` for bytes.
+    #[inline(always)]
+    fn run<V: Vector>(a: &[Self], b: &[Self], step: usize, out: &mut [Self; LANES]) {
+        let a: [&[Self; LANES]; 7] = std::array::from_fn(|k| a[k * step..][..LANES].try_into().unwrap());
+        let b: [&[Self; LANES]; 7] = std::array::from_fn(|k| b[k * step..][..LANES].try_into().unwrap());
+        for (j, o) in out.iter_mut().enumerate() {
+            *o = ela(&a.map(|v| v[j]), &b.map(|v| v[j]));
+        }
+    }
 }
 
 impl Px for u8 {
@@ -51,6 +72,10 @@ impl Px for u8 {
     #[inline(always)]
     fn blend(self, o: Self, k: u16, ramp: u16) -> Self {
         ((u16::from(self) * (ramp - k) + u16::from(o) * k + ramp / 2) / ramp) as u8
+    }
+    #[inline(always)]
+    fn run<V: Vector>(a: &[Self], b: &[Self], step: usize, out: &mut [Self; LANES]) {
+        simd::run::<V>(a, b, step, out)
     }
 }
 
@@ -105,6 +130,24 @@ pub(crate) fn deinterlace<S: Px>(cur: &[S], prev: Option<&[S]>, width: usize, he
 /// [`deinterlace`] of the rows from `first` on, into `out`.
 #[allow(clippy::too_many_arguments)]
 fn rows<S: Px>(cur: &[S], prev: Option<&[S]>, width: usize, height: usize, step: usize, rebuilt: usize, first: usize, out: &mut [S]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: The CPU has AVX2.
+        return unsafe { rows_avx2(cur, prev, width, height, step, rebuilt, first, out) };
+    }
+    rows_any::<S, Base>(cur, prev, width, height, step, rebuilt, first, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows_avx2<S: Px>(cur: &[S], prev: Option<&[S]>, width: usize, height: usize, step: usize, rebuilt: usize, first: usize, out: &mut [S]) {
+    rows_any::<S, simd::Avx2>(cur, prev, width, height, step, rebuilt, first, out)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn rows_any<S: Px, V: Vector>(cur: &[S], prev: Option<&[S]>, width: usize, height: usize, step: usize, rebuilt: usize, first: usize, out: &mut [S]) {
     let (mut line, mut moved, mut spread) = (vec![S::default(); width], vec![S::default(); width], vec![S::default(); width]);
     for (y, o) in out.chunks_exact_mut(width).enumerate() {
         let y = first + y;
@@ -114,10 +157,12 @@ fn rows<S: Px>(cur: &[S], prev: Option<&[S]>, width: usize, height: usize, step:
             continue;
         };
         let (a, b) = (row(cur, width, above), row(cur, width, below));
-        interpolate(a, b, step, &mut line);
+        // All of one length, so the loops below vectorize.
+        let (a, b, woven, moved) = (&a[..width], &b[..width], &woven[..width], &mut moved[..width]);
         let floor = match prev {
             Some(prev) => {
                 let (pa, pw, pb) = (row(prev, width, above), row(prev, width, y), row(prev, width, below));
+                let (pa, pw, pb) = (&pa[..width], &pw[..width], &pb[..width]);
                 for (i, m) in moved.iter_mut().enumerate() {
                     *m = a[i].abs_diff(pa[i]).max(woven[i].abs_diff(pw[i])).max(b[i].abs_diff(pb[i]));
                 }
@@ -132,7 +177,10 @@ fn rows<S: Px>(cur: &[S], prev: Option<&[S]>, width: usize, height: usize, step:
                 S::steps(CLEAN)
             }
         };
-        widen(&moved, step, &mut spread);
+        widen(moved, step, &mut spread);
+        // Where nothing moves the rebuilt samples aren't used: the blend keeps the woven ones.
+        let moving = |at: usize| spread[at..at + LANES].iter().fold(S::default(), |x, &m| x.max(m)) > floor;
+        interpolate::<S, V>(a, b, step, &mut line, moving);
         let ramp = u16::from(RAMP);
         for (((o, &w), &s), &m) in o.iter_mut().zip(woven).zip(&line).zip(&spread) {
             let k = m.saturating_sub(floor).level().min(ramp);
@@ -149,14 +197,43 @@ pub(crate) fn fill_field<S: Px>(plane: &mut [S], width: usize, height: usize, st
         return;
     }
     let (plane, step) = (&mut plane[..size], step.max(1));
-    let mut line = vec![S::default(); width];
-    for y in (usize::from(!keep_bottom)..height).step_by(2) {
-        let Some((above, below)) = neighbours(y, height) else {
-            continue;
-        };
-        interpolate(row(plane, width, above), row(plane, width, below), step, &mut line);
-        plane[y * width..(y + 1) * width].copy_from_slice(&line);
+    let rebuilt: Vec<usize> = (usize::from(!keep_bottom)..height).step_by(2).filter(|&y| neighbours(y, height).is_some()).collect();
+    let mut lines = vec![S::default(); rebuilt.len() * width];
+    {
+        let (plane, band) = (&*plane, 16);
+        let tasks: Vec<Box<dyn FnOnce() + Send + '_>> = lines
+            .chunks_mut(width * band)
+            .zip(rebuilt.chunks(band))
+            .map(|(out, ys)| {
+                Box::new(move || {
+                    for (line, &y) in out.chunks_exact_mut(width).zip(ys) {
+                        let Some((above, below)) = neighbours(y, height) else { continue };
+                        fill(row(plane, width, above), row(plane, width, below), step, line);
+                    }
+                }) as Box<dyn FnOnce() + Send + '_>
+            })
+            .collect();
+        crate::pool::run_all(tasks);
     }
+    for (line, &y) in lines.chunks_exact(width).zip(&rebuilt) {
+        plane[y * width..(y + 1) * width].copy_from_slice(line);
+    }
+}
+
+/// [`interpolate`] of a whole line, with the same AVX2 choice as [`rows`].
+fn fill<S: Px>(a: &[S], b: &[S], step: usize, out: &mut [S]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: The CPU has AVX2.
+        return unsafe { fill_avx2(a, b, step, out) };
+    }
+    interpolate::<S, Base>(a, b, step, out, |_| true)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_avx2<S: Px>(a: &[S], b: &[S], step: usize, out: &mut [S]) {
+    interpolate::<S, simd::Avx2>(a, b, step, out, |_| true)
 }
 
 fn row<S>(plane: &[S], width: usize, y: usize) -> &[S] {
@@ -184,23 +261,30 @@ fn widen<S: Px>(src: &[S], step: usize, dst: &mut [S]) {
     }
 }
 
-/// The line between `a` and `b`, edge-directed: inside straight from shifted slices, near
-/// the left and right ends with the samples clamped to the line.
-fn interpolate<S: Px>(a: &[S], b: &[S], step: usize, out: &mut [S]) {
+/// Samples interpolated at once in the middle of a line.
+const LANES: usize = 32;
+
+/// The line between `a` and `b`, edge-directed: inside in runs of [`LANES`] samples from
+/// shifted slices, near the left and right ends with the samples clamped to the line. A
+/// run at `at` for which `wanted(at)` is false is left as it was.
+#[inline(always)]
+fn interpolate<S: Px, V: Vector>(a: &[S], b: &[S], step: usize, out: &mut [S], wanted: impl Fn(usize) -> bool) {
     let width = out.len();
+    let (a, b) = (&a[..width], &b[..width]);
     let margin = 3 * step;
     let inner = width.saturating_sub(2 * margin);
-    if inner > 0 {
-        let out = &mut out[margin..margin + inner];
-        let a: [&[S]; 7] = std::array::from_fn(|k| &a[k * step..][..out.len()]);
-        let b: [&[S]; 7] = std::array::from_fn(|k| &b[k * step..][..out.len()]);
-        for (j, o) in out.iter_mut().enumerate() {
-            // SAFETY: Every slice is `out.len()` long.
-            *o = unsafe { ela(&a.map(|v| *v.get_unchecked(j)), &b.map(|v| *v.get_unchecked(j))) };
+    // The last run overlaps the one before it rather than running past the end.
+    let (mut at, end) = (margin, margin + inner);
+    while inner >= LANES && at < end {
+        let start = at.min(end - LANES);
+        if wanted(start) {
+            let out: &mut [S; LANES] = (&mut out[start..start + LANES]).try_into().unwrap();
+            S::run::<V>(&a[start - margin..], &b[start - margin..], step, out);
         }
+        at += LANES;
     }
-    let left = width.min(margin);
-    for i in (0..left).chain((margin + inner).max(left)..width) {
+    let done = if inner >= LANES { margin..end } else { 0..0 };
+    for i in (0..done.start).chain(done.end..width) {
         let (component, at) = (i % step, i / step);
         let last = (width - 1 - component) / step;
         let near = |v: &[S]| std::array::from_fn(|k| v[component + (at + k).saturating_sub(3).min(last) * step]);
@@ -213,7 +297,7 @@ fn interpolate<S: Px>(a: &[S], b: &[S], step: usize, out: &mut [S]) {
 /// is used only when it matches clearly better than the vertical and than its mirror, the
 /// steeper one only when it also beats the shallower, and the result stays within the
 /// range of the six nearest samples so thin lines and noise can't make new extremes.
-/// Plain selects only, so the loop over a line vectorizes well.
+/// `simd::ela` is the same on byte vectors, the GPU's shader in `d3d11va` the same again.
 #[inline(always)]
 fn ela<S: Px>(a: &[S; 7], b: &[S; 7]) -> S {
     let mean = |x: S, y: S| x.mean(y);
@@ -591,32 +675,190 @@ mod tests {
         }
     }
 
+    /// [`deinterlace`] one sample at a time, with every sample clamped to the line.
+    fn reference<S: Px>(cur: &[S], prev: Option<&[S]>, width: usize, height: usize, step: usize, tff: bool) -> Vec<S> {
+        let mut out = cur[..width * height].to_vec();
+        for y in (usize::from(tff)..height).step_by(2) {
+            let Some((above, below)) = neighbours(y, height) else { continue };
+            for i in 0..width {
+                let (line, floor) = (near(cur, width, step, above, below, i), prev.map_or(S::steps(CLEAN), |_| S::steps(STILL)));
+                let (component, last) = (i % step, (width - 1 - i % step) / step);
+                let mut spread = S::default();
+                for at in [(i / step).saturating_sub(1), i / step, (i / step + 1).min(last)] {
+                    let x = component + at * step;
+                    let (a, w, b) = (cur[above * width + x], cur[y * width + x], cur[below * width + x]);
+                    let moved = match prev {
+                        Some(p) => a.abs_diff(p[above * width + x]).max(w.abs_diff(p[y * width + x])).max(b.abs_diff(p[below * width + x])),
+                        None => w.saturating_sub(a).min(w.saturating_sub(b)).max(a.saturating_sub(w).min(b.saturating_sub(w))),
+                    };
+                    spread = spread.max(moved);
+                }
+                let k = spread.saturating_sub(floor).level().min(u16::from(RAMP));
+                out[y * width + i] = cur[y * width + i].blend(line, k, u16::from(RAMP));
+            }
+        }
+        out
+    }
+
+    /// The edge-directed sample `i` between lines `above` and `below`, samples clamped to the line.
+    fn near<S: Px>(plane: &[S], width: usize, step: usize, above: usize, below: usize, i: usize) -> S {
+        let (component, at, last) = (i % step, i / step, (width - 1 - i % step) / step);
+        let take = |y: usize| std::array::from_fn(|k| plane[y * width + component + (at + k).saturating_sub(3).min(last) * step]);
+        ela(&take(above), &take(below))
+    }
+
+    fn reference_fill<S: Px>(plane: &[S], width: usize, height: usize, step: usize, keep_bottom: bool) -> Vec<S> {
+        let mut out = plane[..width * height].to_vec();
+        for y in (usize::from(!keep_bottom)..height).step_by(2) {
+            let Some((above, below)) = neighbours(y, height) else { continue };
+            for i in 0..width {
+                out[y * width + i] = near(plane, width, step, above, below, i);
+            }
+        }
+        out
+    }
+
+    /// A noise source that is the same on every run.
+    fn noise(seed: u64) -> impl FnMut() -> u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        }
+    }
+
+    /// Both woven frames of a picture with flat, textured and noisy parts, some moving.
+    fn mixed(w: usize, h: usize, seed: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut next = noise(seed);
+        let (shift, mut prev, mut cur) = (next() % 9, Vec::with_capacity(w * h), Vec::with_capacity(w * h));
+        for y in 0..h {
+            for x in 0..w {
+                let (region, r) = ((x / 24 + y / 10) % 4, next());
+                let texture = |x: usize| ((x * 13 + y * 7 + (x * y) % 17) % 200 + 20) as u8;
+                let (p, c) = match region {
+                    0 => (texture(x), texture(x)),
+                    1 => (texture(x), texture(x + shift as usize + (y % 2) * 3)),
+                    2 => (r as u8, (r >> 8) as u8),
+                    _ => (100 + (r % 5) as u8, 100 + ((r >> 8) % 5) as u8),
+                };
+                prev.push(p);
+                cur.push(c);
+            }
+        }
+        (prev, cur)
+    }
+
+    #[test]
+    fn matches_the_plain_algorithm() {
+        let wide = |p: &[u8], low: u8| -> Vec<u16> { p.iter().map(|&v| u16::from(v) << 8 | u16::from(low)).collect() };
+        for (seed, (w, h)) in [(1, 7), (5, 3), (31, 9), (38, 12), (40, 8), (41, 11), (64, 6), (96, 48), (131, 17), (390, 33)].into_iter().enumerate() {
+            let (prev, cur) = mixed(w, h, seed as u64);
+            for step in [1, 2] {
+                for tff in [true, false] {
+                    for with_prev in [true, false] {
+                        let p = with_prev.then_some(&prev[..]);
+                        assert!(run(&cur, p, w, h, step, tff) == reference(&cur, p, w, h, step, tff), "{w}x{h} step {step} tff {tff} prev {with_prev}");
+                        let (wp, wc) = (wide(&prev, (seed as u8).wrapping_mul(37)), wide(&cur, (seed as u8).wrapping_mul(11)));
+                        let mut out = vec![0u16; w * h];
+                        deinterlace(&wc, with_prev.then_some(&wp[..]), w, h, step, tff, &mut out);
+                        assert!(out == reference(&wc, with_prev.then_some(&wp[..]), w, h, step, tff), "16-bit {w}x{h} step {step} tff {tff} prev {with_prev}");
+                    }
+                    let mut plane = cur.clone();
+                    fill_field(&mut plane, w, h, step, tff);
+                    assert!(plane == reference_fill(&cur, w, h, step, tff), "fill {w}x{h} step {step} tff {tff}");
+                }
+            }
+        }
+    }
+
+    /// Every vector width the CPU runs gives the same lines.
+    #[test]
+    fn vector_widths_match() {
+        for (seed, (w, h)) in [(40, 6), (97, 9), (390, 12)].into_iter().enumerate() {
+            let (prev, cur) = mixed(w, h, seed as u64 + 50);
+            for step in [1, 2] {
+                for p in [Some(&prev[..]), None] {
+                    let expected = reference(&cur, p, w, h, step, true);
+                    let mut out = vec![0; w * h];
+                    rows_any::<u8, u8>(&cur, p, w, h, step, 1, 0, &mut out);
+                    assert!(out == expected, "one lane {w}x{h} step {step}");
+                    rows_any::<u8, Base>(&cur, p, w, h, step, 1, 0, &mut out);
+                    assert!(out == expected, "base vectors {w}x{h} step {step}");
+                }
+            }
+        }
+    }
+
+    /// Frames a real decoder wove, deinterlaced as by the plain algorithm.
+    #[test]
+    fn matches_the_plain_algorithm_on_decoded_frames() {
+        let frames = crate::h264dec::tests::decode_all(include_bytes!("../h264dec/testdata/mbaff.264")).unwrap();
+        let mut prev: Option<&Frame> = None;
+        for f in &frames {
+            let (w, h) = (f.width as usize, f.rows);
+            assert_eq!(f.stride, w);
+            let out = super::progressive(f, prev);
+            for (plane, (start, rows, step)) in [(0, h, 1), (w * h, h / 2, 2)].into_iter().enumerate() {
+                let size = w * rows;
+                let p = prev.map(|p| &p.data[start..start + size]);
+                let expected = reference(&f.data[start..start + size], p, w, rows, step, f.top_field_first);
+                assert!(out.data[start..start + size] == expected[..], "plane {plane}");
+            }
+            prev = Some(f);
+        }
+    }
+
+    // cargo test --release --lib deinterlace::tests::speed_1080 -- --ignored --nocapture
     #[test]
     #[ignore]
     fn speed_1080() {
         let (w, h) = (1920, 1080);
-        let texture = |x: usize, y: usize| ((x * 13 + y * 7 + (x * y) % 17) % 200 + 20) as u8;
-        let frame = |shift: usize| -> Vec<u8> {
-            let moved = move |x: usize, y: usize| if (x + y / 3) % 400 < 200 { texture(x + shift + (y % 2) * 3, y) } else { texture(x, y) };
-            (0..h).flat_map(|y| (0..w).map(move |x| moved(x, y))).collect()
+        let frame = |seed: u64| -> (Vec<u8>, Vec<u8>) {
+            let (mut prev, mut cur) = mixed(w, h * 3 / 2, seed);
+            // Half of it still, as in most video.
+            for (i, c) in cur.iter_mut().enumerate() {
+                if (i % w + i / w / 3) % 400 < 200 {
+                    *c = prev[i];
+                }
+            }
+            prev.truncate(w * h * 3 / 2);
+            (prev, cur)
         };
-        let (prev, cur) = (frame(0), frame(6));
-        let mut out = vec![0; w * h];
-        let mut time = |step: usize, rows: usize| {
-            let rounds = 30;
+        let (prev, cur) = frame(1);
+        let (other, _) = frame(2);
+        let mut out = vec![0; w * h * 3 / 2];
+        let mut time = |prev: Option<&[u8]>, threads: bool| {
+            let rounds = 40;
             let start = std::time::Instant::now();
             for _ in 0..rounds {
-                deinterlace(std::hint::black_box(&cur[..w * rows]), Some(&prev[..w * rows]), w, rows, step, true, &mut out[..w * rows]);
+                let (luma, chroma) = out.split_at_mut(w * h);
+                let cur = std::hint::black_box(&cur[..]);
+                if threads {
+                    deinterlace(&cur[..w * h], prev.map(|p| &p[..w * h]), w, h, 1, true, luma);
+                    deinterlace(&cur[w * h..], prev.map(|p| &p[w * h..]), w, h / 2, 2, true, chroma);
+                } else {
+                    rows(&cur[..w * h], prev.map(|p| &p[..w * h]), w, h, 1, 1, 0, luma);
+                    rows(&cur[w * h..], prev.map(|p| &p[w * h..]), w, h / 2, 2, 1, 0, chroma);
+                }
             }
             start.elapsed().as_secs_f64() * 1000. / f64::from(rounds)
         };
-        let (luma, chroma) = (time(1, h), time(2, h / 2));
-        let mut plane = cur.clone();
-        let start = std::time::Instant::now();
-        for _ in 0..30 {
-            fill_field(std::hint::black_box(&mut plane), w, h, 1, false);
+        for threads in [false, true] {
+            let (half, all, none) = (time(Some(&prev), threads), time(Some(&other), threads), time(None, threads));
+            let mut plane = cur.clone();
+            let start = std::time::Instant::now();
+            for _ in 0..40 {
+                fill_field(std::hint::black_box(&mut plane[..w * h]), w, h, 1, false);
+                fill_field(std::hint::black_box(&mut plane[w * h..]), w, h / 2, 2, false);
+            }
+            let fill = start.elapsed().as_secs_f64() * 1000. / 40.;
+            let threads = if threads { crate::pool::width() } else { 1 };
+            println!(
+                "1920x1080 NV12, {threads} threads: half moving {half:.2} ms, all moving {all:.2} ms, \
+                 no previous frame {none:.2} ms, one field {fill:.2} ms"
+            );
         }
-        let fill = start.elapsed().as_secs_f64() * 1000. / 30.;
-        println!("1920x1080: luma {luma:.2} ms, NV12 chroma {chroma:.2} ms, fill_field luma {fill:.2} ms");
     }
 }

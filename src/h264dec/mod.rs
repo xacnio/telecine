@@ -632,7 +632,7 @@ impl Accel for Cpu {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bitstream::nal_units;
 
@@ -712,7 +712,7 @@ mod tests {
     }
 
     /// The pictures of `data`, interlaced ones woven.
-    pub(super) fn decode_all(data: &[u8]) -> Result<Vec<Frame>> {
+    pub(crate) fn decode_all(data: &[u8]) -> Result<Vec<Frame>> {
         let mut d = H264Decoder::new()?;
         d.set_deinterlace(false);
         let mut frames = Vec::new();
