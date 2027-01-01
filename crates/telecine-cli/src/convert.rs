@@ -75,9 +75,10 @@ pub struct Args {
     /// Video decoder for encoding.
     #[arg(long, value_enum, default_value = "auto")]
     decoder: DecoderArg,
-    /// Keeps only this part of the picture: width:height:x:y in pixels.
+    /// Keeps only this part of the picture: width:height:x:y in pixels, or
+    /// auto to cut the black bars found in frames across the range.
     #[arg(long, value_parser = parse_crop)]
-    crop: Option<(u32, u32, u32, u32)>,
+    crop: Option<CropArg>,
     /// Turns the picture clockwise by 90, 180 or 270 degrees.
     #[arg(long, value_parser = ["90", "180", "270"])]
     rotate: Option<String>,
@@ -139,6 +140,41 @@ pub struct Args {
     /// Mirrors the picture, before --rotate turns it.
     #[arg(long, value_enum)]
     flip: Option<FlipArg>,
+    /// Makes the video exactly this size, such as 1080x1920 for a vertical
+    /// clip, after --crop, --flip and --rotate; --height scales it down.
+    #[arg(long, value_parser = parse_size)]
+    fit: Option<(u32, u32)>,
+    /// How --fit fills the size: pad shows the whole picture with bars
+    /// around it, crop fills it and cuts what overflows, as much on each side.
+    #[arg(long, value_enum, default_value = "pad")]
+    fit_mode: FitModeArg,
+    /// Colour of the bars --fit pads with: a name (black, white, grey, red,
+    /// green, blue) or RRGGBB.
+    #[arg(long, value_parser = parse_color, default_value = "black")]
+    pad_color: [u8; 3],
+    /// Lightens (up to 1) or darkens (down to -1) the picture.
+    #[arg(long, allow_negative_numbers = true, value_parser = parse_amount(-1.0, 1.0))]
+    brightness: Option<f32>,
+    /// Contrast as a factor: 1 leaves it, 0 is flat grey, 2 twice as strong.
+    #[arg(long, value_parser = parse_amount(0.0, 4.0))]
+    contrast: Option<f32>,
+    /// Colour strength as a factor, 0 (grey) to 3; 1 leaves it.
+    #[arg(long, value_parser = parse_amount(0.0, 3.0))]
+    saturation: Option<f32>,
+    /// Gamma correction, 0.1 to 10: above 1 lifts the shadows.
+    #[arg(long, value_parser = parse_amount(0.1, 10.0))]
+    gamma: Option<f32>,
+    /// Takes the colour out, as --saturation 0.
+    #[arg(long)]
+    grayscale: bool,
+    /// Plays the range backwards, picture and sound. The frames are decoded
+    /// in pieces of up to 1 GiB, each from the keyframe before it; the sound
+    /// is held whole, about 23 MB a minute a track.
+    #[arg(long)]
+    reverse: bool,
+    /// Plays the range this many times in a row; with --copy too.
+    #[arg(long = "loop", value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..=1000))]
+    loops: Option<u32>,
     /// Audio gain: decibels such as -6dB or 3dB, or a factor such as 0.5.
     /// Comes after --loudness; a limiter keeps a gain from clipping.
     #[arg(long, value_parser = parse_volume, allow_hyphen_values = true)]
@@ -263,13 +299,72 @@ enum CornerArg {
     BottomRight,
 }
 
-fn parse_crop(text: &str) -> std::result::Result<(u32, u32, u32, u32), String> {
+/// `--crop`: an area, or the black bars' inside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CropArg {
+    Auto,
+    /// Width, height, x and y.
+    Area(u32, u32, u32, u32),
+}
+
+fn parse_crop(text: &str) -> std::result::Result<CropArg, String> {
+    if text.trim().eq_ignore_ascii_case("auto") {
+        return Ok(CropArg::Auto);
+    }
     let parts: Vec<u32> = text.split(':').map(|p| p.trim().parse::<u32>()).collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())?;
     match parts[..] {
-        [w, h] => Ok((w, h, 0, 0)),
-        [w, h, x, y] => Ok((w, h, x, y)),
-        _ => Err("give width:height:x:y".into()),
+        [w, h] => Ok(CropArg::Area(w, h, 0, 0)),
+        [w, h, x, y] => Ok(CropArg::Area(w, h, x, y)),
+        _ => Err("give width:height:x:y or auto".into()),
     }
+}
+
+/// A size such as 1080x1920.
+fn parse_size(text: &str) -> std::result::Result<(u32, u32), String> {
+    let bad = || format!("not a size: {text} (give width x height, such as 1080x1920)");
+    let lower = text.trim().to_ascii_lowercase();
+    let (w, h) = lower.split_once('x').ok_or_else(bad)?;
+    match (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
+        (Ok(w), Ok(h)) if (2..=16_384).contains(&w) && (2..=16_384).contains(&h) => Ok((w, h)),
+        _ => Err(bad()),
+    }
+}
+
+/// A colour: a name, or red, green and blue as RRGGBB, with # or not.
+fn parse_color(text: &str) -> std::result::Result<[u8; 3], String> {
+    let text = text.trim().to_ascii_lowercase();
+    let named = match text.as_str() {
+        "black" => Some([0, 0, 0]),
+        "white" => Some([255, 255, 255]),
+        "grey" | "gray" => Some([128, 128, 128]),
+        "red" => Some([255, 0, 0]),
+        "green" => Some([0, 255, 0]),
+        "blue" => Some([0, 0, 255]),
+        _ => None,
+    };
+    if let Some(rgb) = named {
+        return Ok(rgb);
+    }
+    let hex = text.trim_start_matches('#').trim_start_matches("0x");
+    let channel = |i: usize| hex.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
+    match (hex.len(), channel(0), channel(2), channel(4)) {
+        (6, Some(r), Some(g), Some(b)) => Ok([r, g, b]),
+        _ => Err(format!("not a colour: {text} (give a name such as black, or RRGGBB)")),
+    }
+}
+
+/// A number from `low` to `high`.
+fn parse_amount(low: f32, high: f32) -> impl Fn(&str) -> std::result::Result<f32, String> + Clone {
+    move |text| match text.trim().parse::<f32>() {
+        Ok(v) if (low..=high).contains(&v) => Ok(v),
+        _ => Err(format!("give a number from {low} to {high}")),
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum FitModeArg {
+    Pad,
+    Crop,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -435,6 +530,19 @@ pub fn run(args: Args) -> Result<()> {
             let filters = "--crop, --rotate, --watermark, --loudness and --normalize";
             return Err(format!("{filters} need encoding: leave out --copy").into());
         }
+        let picture = args.fit.is_some()
+            || args.brightness.is_some()
+            || args.contrast.is_some()
+            || args.saturation.is_some()
+            || args.gamma.is_some()
+            || args.grayscale
+            || args.reverse;
+        if picture {
+            return Err("--fit, the colour options and --reverse need encoding: leave out --copy".into());
+        }
+        if args.loops.is_some_and(|n| n > 1) && (stream || crate::is_url(&args.input)) {
+            return Err("--loop copies files only: give a file, not an address or a stream".into());
+        }
         let effects = args.fps.is_some()
             || args.speed.is_some()
             || args.fade_in.is_some()
@@ -494,7 +602,10 @@ fn keeps_motion(path: &std::path::Path) -> bool {
 /// A GIF, WebP or APNG animation into another, cropped, turned and scaled on
 /// the way.
 fn save_animation(args: &Args, mut animation: telecine::Animation) -> Result<()> {
-    if let Some((w, h, x, y)) = args.crop {
+    if args.crop == Some(CropArg::Auto) {
+        return Err("--crop auto is for videos: give width:height:x:y".into());
+    }
+    if let Some(CropArg::Area(w, h, x, y)) = args.crop {
         animation = animation.cropped(x, y, w, h);
     }
     if let Some(degrees) = &args.rotate {
@@ -536,8 +647,11 @@ fn picture(args: &Args) -> Result<()> {
     if matches!(input.as_deref(), Some("mp4" | "m4v" | "mov" | "mkv" | "webm" | "ts" | "m2ts" | "mts" | "flv" | "avi")) {
         return Err("to save a frame of a video, use telecine thumbnail".into());
     }
+    if args.crop == Some(CropArg::Auto) {
+        return Err("--crop auto is for videos: give width:height:x:y".into());
+    }
     let mut picture = telecine::Picture::open(&args.input)?;
-    if let Some((w, h, x, y)) = args.crop {
+    if let Some(CropArg::Area(w, h, x, y)) = args.crop {
         picture = picture.cropped(x, y, w, h);
     }
     if let Some(degrees) = &args.rotate {
@@ -625,22 +739,19 @@ fn copy(args: Args, stream: bool) -> Result<()> {
     }
     let start = args.start.map(|d| (d.as_nanos() / 100) as i64);
     let end = args.end.map(|d| (d.as_nanos() / 100) as i64);
-    // Times count from the first packet, as players show them.
-    let mut origin = None;
+    let rounds = args.loops.unwrap_or(1).max(1);
     // Files that can seek go to the keyframe before the start, and regular MP4
-    // and MOV outputs hide what comes before the start with an edit list.
-    // Files that can't seek start at the first keyframe after it.
-    let mut started = start.is_none();
+    // and MOV outputs hide what comes before the start with an edit list; a
+    // loop plays each round from that keyframe. Files that can't seek start
+    // at the first keyframe after it.
+    let mut first_seek = None;
     if let Some(start) = start {
-        match demuxer.seek(start) {
-            Ok(key) => {
-                (origin, started) = (Some(0), true);
-                if edits {
-                    builder = builder.trim(start - key);
-                }
-            }
-            Err(telecine::Error::Unsupported(_)) => {}
-            Err(e) => return Err(e.into()),
+        first_seek = seek(&mut demuxer, start)?;
+        if let Some(key) = first_seek
+            && edits
+            && rounds == 1
+        {
+            builder = builder.trim(start - key);
         }
     }
     let mut recorder = builder.start()?;
@@ -652,37 +763,81 @@ fn copy(args: Args, stream: bool) -> Result<()> {
     let mut last_report = Instant::now();
     // The track that starts and ends the copy: the video, else any audio.
     let leads = |track: u32| video.as_ref().map_or(kept.contains(&track), |v| v.id == track);
-    while let Some(packet) = demuxer.read()? {
-        let origin = *origin.get_or_insert(packet.pts);
-        let at = packet.pts - origin;
-        if !started {
-            let key = packet.keyframe || video.is_none();
-            if leads(packet.track) && key && start.is_some_and(|s| at >= s) {
-                started = true;
-            } else {
-                continue;
+    // Each round's packets come this much later than the file has them, and
+    // no track's go back in time.
+    let mut shift = 0i64;
+    let mut last: std::collections::HashMap<u32, i64> = std::collections::HashMap::new();
+    let frame = HNS / fps.max(1) as i64;
+    for round in 0..rounds {
+        let mut sought = first_seek;
+        if round > 0 {
+            demuxer = crate::open_input(&args.input, args.hls_height)?.0;
+            sought = match start {
+                Some(start) => seek(&mut demuxer, start)?,
+                None => None,
+            };
+        }
+        // Times count from the first packet, as players show them.
+        let mut origin = sought.map(|_| 0);
+        let mut started = start.is_none() || sought.is_some();
+        // Where the round's leading track starts and ends, on the file's clock.
+        let mut span: Option<(i64, i64)> = None;
+        while let Some(mut packet) = demuxer.read()? {
+            let origin = *origin.get_or_insert(packet.pts);
+            let at = packet.pts - origin;
+            if !started {
+                let key = packet.keyframe || video.is_none();
+                if leads(packet.track) && key && start.is_some_and(|s| at >= s) {
+                    started = true;
+                } else {
+                    continue;
+                }
+            }
+            if end.is_some_and(|e| at >= e) && leads(packet.track) {
+                break;
+            }
+            if leads(packet.track) {
+                let ends = packet.pts + if packet.duration > 0 { packet.duration } else { frame };
+                span = Some(span.map_or((packet.pts, ends), |(from, to)| (from.min(packet.pts), to.max(ends))));
+            }
+            packet.pts += shift;
+            packet.dts += shift;
+            if rounds > 1 && !leads(packet.track) {
+                // Sound overlapping the round before is left out.
+                if last.get(&packet.track).is_some_and(|&t| packet.pts <= t) {
+                    continue;
+                }
+                last.insert(packet.track, packet.pts);
+            }
+            if realtime {
+                let first = *paced.get_or_insert(packet.pts);
+                let due = Duration::from_nanos(((packet.pts - first).max(0) * 100) as u64);
+                if let Some(wait) = due.checked_sub(began.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+            }
+            recorder.write(&packet)?;
+            written += kept.contains(&packet.track) as u64;
+            if last_report.elapsed() > Duration::from_secs(1) {
+                last_report = Instant::now();
+                eprint!("\r{} packets, {}", written, crate::clock(at + shift));
             }
         }
-        if end.is_some_and(|e| at >= e) && leads(packet.track) {
-            break;
-        }
-        if realtime {
-            let first = *paced.get_or_insert(packet.pts);
-            let due = Duration::from_nanos(((packet.pts - first).max(0) * 100) as u64);
-            if let Some(wait) = due.checked_sub(began.elapsed()) {
-                std::thread::sleep(wait);
-            }
-        }
-        recorder.write(&packet)?;
-        written += kept.contains(&packet.track) as u64;
-        if last_report.elapsed() > Duration::from_secs(1) {
-            last_report = Instant::now();
-            eprint!("\r{} packets, {}", written, crate::clock(at));
-        }
+        shift += span.map_or(0, |(from, to)| to - from);
     }
     recorder.finish()?;
     eprintln!("\rwrote {written} packets in {:.1} s", began.elapsed().as_secs_f64());
     Ok(())
+}
+
+/// Goes to the keyframe before `start`; where it is, or None when the file
+/// can't seek.
+fn seek(demuxer: &mut Demuxer<crate::Source>, start: i64) -> Result<Option<i64>> {
+    match demuxer.seek(start) {
+        Ok(key) => Ok(Some(key)),
+        Err(telecine::Error::Unsupported(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The video's frame rate rounded, for the file's time scale.
@@ -741,8 +896,22 @@ fn encode(args: Args) -> Result<()> {
     if let Some(height) = args.height {
         export = export.max_height(height);
     }
-    if let Some((w, h, x, y)) = args.crop {
-        export = export.crop(x, y, w, h);
+    match args.crop {
+        Some(CropArg::Area(w, h, x, y)) => export = export.crop(x, y, w, h),
+        Some(CropArg::Auto) => {
+            let range = (args.start.is_some() || args.end.is_some())
+                .then(|| args.start.unwrap_or_default()..args.end.unwrap_or(Duration::from_secs(1 << 40)));
+            let (x, y, w, h) = telecine::detect_crop(&args.input, range)?;
+            let size = telecine::media::probe(&args.input)?.video.map(|v| (v.width, v.height));
+            match size {
+                Some((width, height)) if (w, h) != (width & !1, height & !1) => {
+                    eprintln!("black bars: keeping {w}x{h} at {x},{y} of {width}x{height} (--crop {w}:{h}:{x}:{y})")
+                }
+                _ => eprintln!("no black bars found"),
+            }
+            export = export.crop(x, y, w, h);
+        }
+        None => {}
     }
     if let Some(degrees) = &args.rotate {
         export = export.rotate(match degrees.as_str() {
@@ -810,7 +979,8 @@ fn encode(args: Args) -> Result<()> {
     Ok(())
 }
 
-/// The frame rate, speed, fades, flip, audio and track options on `export`.
+/// The frame rate, speed, fades, flip, fit, colour, reverse, loop, audio and
+/// track options on `export`.
 fn effects(mut export: telecine::Export, args: &Args) -> telecine::Export {
     if let Some((num, den)) = args.fps {
         export = export.frame_rate(num, den);
@@ -829,6 +999,35 @@ fn effects(mut export: telecine::Export, args: &Args) -> telecine::Export {
         Some(FlipArg::Horizontal) => export = export.flip(telecine::Flip::Horizontal),
         Some(FlipArg::Vertical) => export = export.flip(telecine::Flip::Vertical),
         None => {}
+    }
+    if let Some((width, height)) = args.fit {
+        let mode = match args.fit_mode {
+            FitModeArg::Pad => telecine::FitMode::Pad,
+            FitModeArg::Crop => telecine::FitMode::Crop,
+        };
+        let [r, g, b] = args.pad_color;
+        export = export.fit(width, height, mode).pad_color(r, g, b);
+    }
+    if let Some(amount) = args.brightness {
+        export = export.brightness(amount);
+    }
+    if let Some(factor) = args.contrast {
+        export = export.contrast(factor);
+    }
+    if let Some(factor) = args.saturation {
+        export = export.saturation(factor);
+    }
+    if let Some(gamma) = args.gamma {
+        export = export.gamma(gamma);
+    }
+    if args.grayscale {
+        export = export.grayscale();
+    }
+    if args.reverse {
+        export = export.reverse();
+    }
+    if let Some(count) = args.loops {
+        export = export.loops(count);
     }
     if let Some(gain) = args.volume {
         export = export.volume(gain);
@@ -1134,5 +1333,18 @@ mod tests {
         assert!((parse_volume("3 db").unwrap() - 1.413).abs() < 1e-3);
         assert_eq!(parse_volume("0.5"), Ok(0.5));
         assert!(parse_volume("-1").is_err());
+    }
+
+    #[test]
+    fn reads_crops_sizes_and_colours() {
+        assert_eq!(parse_crop("auto"), Ok(CropArg::Auto));
+        assert_eq!(parse_crop("640:360:10:20"), Ok(CropArg::Area(640, 360, 10, 20)));
+        assert_eq!(parse_size("1080x1920"), Ok((1080, 1920)));
+        assert!(parse_size("1080").is_err() && parse_size("0x5").is_err());
+        assert_eq!(parse_color("white"), Ok([255, 255, 255]));
+        assert_eq!(parse_color("#FF8000"), Ok([255, 128, 0]));
+        assert!(parse_color("12345").is_err());
+        assert_eq!(parse_amount(-1.0, 1.0)("-0.5"), Ok(-0.5));
+        assert!(parse_amount(0.0, 3.0)("4").is_err());
     }
 }
