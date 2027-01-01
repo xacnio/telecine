@@ -225,8 +225,8 @@ fn speaker_order(channels: usize) -> &'static [usize] {
         5 => &[1, 2, 0, 3, 4],
         // C L R Ls Rs LFE -> L R C LFE Ls Rs.
         6 => &[1, 2, 0, 5, 3, 4],
-        // C L R Ls Rs Cs LFE -> L R C LFE Cs Ls Rs.
-        7 => &[1, 2, 0, 6, 5, 3, 4],
+        // C L R Ls Rs Cs LFE -> L R C LFE Ls Rs Cs.
+        7 => &[1, 2, 0, 6, 3, 4, 5],
         // C Lc Rc L R Ls Rs LFE -> L R C LFE Ls Rs Lc Rc.
         _ => &[3, 4, 0, 7, 5, 6, 1, 2],
     }
