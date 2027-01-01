@@ -17,7 +17,7 @@ RTMP streaming and export, in one Rust crate, on Windows, macOS and Linux.
 - **Files**: MP4, MOV, Matroska, WebM and MPEG-TS that stay playable after a crash.
 - **Replay buffer**: keep the last N seconds and save them at any time.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
-- **Editing and export**: cut, crop, scale, watermark, join, repair, thumbnails, GIFs.
+- **Editing and export**: cut, crop, scale, watermark, join, split, tags, repair, thumbnails, GIFs.
 - **Video decoding**: on the GPU (D3D11, NVDEC, VA-API, VideoToolbox) and on the CPU with decoders
   of its own: H.264, HEVC, VP8, VP9, AV1, MPEG-1, MPEG-2, ProRes and Motion JPEG.
 - **Pictures**: open and save JPEG, PNG, WebP, JPEG XL, HEIC, AVIF, TIFF and more, with codecs of its own
@@ -136,6 +136,9 @@ none.
   VP8 or VP9 with Opus or Vorbis. Other pairs fail before anything is
   written. Big-endian PCM from MOV comes out little endian, 20-bit SMPTE 302M
   as 24-bit.
+- Chapters aren't kept, and MPEG-TS gets no file tags. A copied join fills a
+  file's missing sound with silence only for AAC and Opus; with other codecs
+  the sound after it plays early by that much.
 
 ## Features in detail
 
@@ -208,7 +211,15 @@ every system.
 
 - Export: cut, crop, turn, scale, watermark, EBU R128 loudness, re-encode.
 - Cuts copied without encoding that still start on the exact frame.
-- Join, repair and probe.
+- Join files: copied when their tracks match, with times running on from one
+  file to the next; otherwise encoded again into one size, with black bars
+  and silence where a file has no sound.
+- Split at keyframes without encoding, every N seconds, at given times or by
+  size.
+- File tags (title and the rest) are kept, changed or stripped in MP4, MOV,
+  Matroska and WebM; MP4 and MOV files put their index first, ready for the
+  web.
+- Repair and probe.
 - Thumbnails, contact sheets, animated GIFs or WebPs and audio waveforms.
 
 Files are read with the crate's own demuxers and decoders, pictures with
@@ -411,7 +422,7 @@ cargo run --release --example record -- 10 hevc 60 20000 out.mp4 --window game -
 ## Command line
 
 [`telecine-cli`](crates/telecine-cli) builds a `telecine` program on the
-library, to probe, convert, join, repair, record and play files.
+library, to probe, convert, join, split, repair, record and play files.
 [Releases](https://github.com/xacnio/telecine/releases) have it built for
 Windows, Linux and macOS (x86_64 and Arm), also with x264 and x265 (`-gpl`,
 x86_64 only, under the GPL); `cargo binstall telecine-cli` fetches those, and
@@ -428,7 +439,9 @@ telecine convert talk.mp4 small.mp4 --bitrate 800 --audio he-aac-v2 --audio-bitr
 telecine convert clip.mp4 short.mp4 --crop 1080:1080:420:0 --watermark logo.png --loudness -14
 telecine convert film.mkv sound.flac --audio-track 2   # or .wav, .aac or .mp3; the same codec is copied
 telecine convert clip.mp4 rtmp://live.example.com/app/key   # streams it in real time
-telecine join part1.mp4 part2.mp4 -o whole.mp4
+telecine join part1.mp4 part2.mkv -o whole.mp4   # --encode --width 1280 for files that differ
+telecine split long.mp4 --every 10:00       # long-001.mp4, ...; or --at 5:00,12:30, --size 500
+telecine convert clip.mp4 tagged.mp4 --copy --title "Trip" --metadata artist=Me
 telecine thumbnail clip.mp4 cover.jpg -t 1:05     # or --sheet 4x4 for a contact sheet
 telecine convert photo.heic photo.jpg --quality 85 --height 1080
 telecine gif clip.mp4 moment.gif -s 12 -e 16 --width 480 --fps 15   # or moment.webp
@@ -447,7 +460,7 @@ telecine probe https://example.com/live/master.m3u8 -t 30
 an HLS playlist's address: live streams start at the live edge, Amazon IVS
 low-latency HLS included.
 
-Probing, copying, joining, repairing and converting pictures and animations
+Probing, copying, joining, splitting, repairing and converting pictures and animations
 work everywhere, and so do encoding video again, `thumbnail` and `gif`.
 `play` opens a window on every system, and recording works where the library records.
 `--features x264,x265` builds the CPU encoders in, which puts the program
