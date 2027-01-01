@@ -54,6 +54,7 @@ pub(super) struct FrameView<'a> {
     pub prev: Option<&'a [Mi]>,
     pub mi_rows: usize,
     pub mi_cols: usize,
+    pub lossless: bool,
 }
 
 /// Columns of tile `tile` in 8x8 units.
@@ -125,6 +126,35 @@ impl Around {
         }
     }
 
+    /// Context of `single_ref_p2`, GOLDEN or ALTREF, when no block uses
+    /// compound prediction.
+    pub fn ref_ctx2(&self) -> usize {
+        let golden = |m: &Mi| (m.ref_frame == GOLDEN_FRAME) as usize;
+        match (self.above, self.left) {
+            (Some(a), Some(l)) => match (a.is_inter(), l.is_inter()) {
+                (false, false) => 2,
+                (true, false) | (false, true) => {
+                    let m = if a.is_inter() { a } else { l };
+                    if m.ref_frame == LAST_FRAME { 3 } else { 4 * golden(&m) }
+                }
+                (true, true) => match (a.ref_frame == LAST_FRAME, l.ref_frame == LAST_FRAME) {
+                    (true, true) => 3,
+                    (true, false) => 4 * golden(&l),
+                    (false, true) => 4 * golden(&a),
+                    (false, false) => 2 * golden(&a) + 2 * golden(&l),
+                },
+            },
+            (Some(m), None) | (None, Some(m)) => {
+                if !m.is_inter() || m.ref_frame == LAST_FRAME {
+                    2
+                } else {
+                    4 * golden(&m)
+                }
+            }
+            (None, None) => 2,
+        }
+    }
+
     /// Above and left modes of intra frames.
     pub fn kf_modes(&self) -> (usize, usize) {
         (self.above.map_or(0, |m| m.y_mode as usize), self.left.map_or(0, |m| m.y_mode as usize))
@@ -188,7 +218,15 @@ impl<'a, S: Sink> TileWriter<'a, S> {
         let n8 = 1usize << bsl;
         let half = n8 >> 1;
         let bsize = square(bsl);
-        let split = f.grid[r * f.mi_cols + c].bsize < bsize;
+        let coded = f.grid[r * f.mi_cols + c].bsize;
+        // NONE, HORZ (two wide halves), VERT (two tall halves) or SPLIT.
+        let value = match bsize - coded.min(bsize) {
+            0 => 0,
+            1 if bsl > 0 => 1,
+            2 if bsl > 0 => 2,
+            _ => 3,
+        };
+        let split = value == 3;
         // 8x8 blocks code theirs too (always PARTITION_NONE here).
         {
             let has_rows = r + half < f.mi_rows;
@@ -202,7 +240,6 @@ impl<'a, S: Sink> TileWriter<'a, S> {
             let boffset = 3 - bsl;
             let ctx = bsl * 4 + (((left >> boffset) & 1) as usize) * 2 + ((above >> boffset) & 1) as usize;
             let probs: &[u8] = if f.key { &KF_PARTITION_PROBS[ctx] } else { &f.probs.0[probs::PARTITION + ctx * 3..] };
-            let value = if split { 3 } else { 0 };
             let put = |s: &mut S, bit: bool, node: usize| {
                 if f.key {
                     s.put(bit, probs[node]);
@@ -227,11 +264,16 @@ impl<'a, S: Sink> TileWriter<'a, S> {
                 self.partition(r + dr, c + dc, bsl - 1, levels, pos);
             }
         } else {
-            self.block(r, c, bsize, levels, pos);
-            let v = 15u8 >> (bsl + 1);
+            self.block(r, c, coded, levels, pos);
+            if value == 1 && r + half < f.mi_rows {
+                self.block(r + half, c, coded, levels, pos);
+            } else if value == 2 && c + half < f.mi_cols {
+                self.block(r, c + half, coded, levels, pos);
+            }
+            let (w8, h8) = dims8(coded);
             for i in 0..n8 {
-                self.above_part[c + i] = v;
-                self.left_part[(r + i) & 7] = v;
+                self.above_part[c + i] = 15u8 >> (w8.trailing_zeros() + 1);
+                self.left_part[(r + i) & 7] = 15u8 >> (h8.trailing_zeros() + 1);
             }
         }
     }
@@ -246,7 +288,8 @@ impl<'a, S: Sink> TileWriter<'a, S> {
         if !f.key {
             self.s.put_ctx(mi.is_inter(), &p.0, probs::IS_INTER + around.is_inter_ctx());
         }
-        if !mi.skip || !mi.is_inter() {
+        // Lossless frames use 4x4 transforms only, and say nothing of them.
+        if !f.lossless && (!mi.skip || !mi.is_inter()) {
             write_tree(self.s, TX_TREES[max as usize - 1], mi.tx, p, probs::tx(max as usize, around.tx_ctx(max)));
         }
         if f.key {
@@ -258,7 +301,10 @@ impl<'a, S: Sink> TileWriter<'a, S> {
             write_tree(self.s, &INTRA_MODE_TREE, mi.y_mode, p, probs::Y_MODE + SIZE_GROUP[bsize as usize] * 9);
             write_tree(self.s, &INTRA_MODE_TREE, mi.uv_mode, p, probs::UV_MODE + mi.y_mode as usize * 9);
         } else {
-            self.s.put_ctx(false, &p.0, probs::SINGLE_REF + around.ref_ctx() * 2);
+            self.s.put_ctx(mi.ref_frame != LAST_FRAME, &p.0, probs::SINGLE_REF + around.ref_ctx() * 2);
+            if mi.ref_frame != LAST_FRAME {
+                self.s.put_ctx(mi.ref_frame == ALTREF_FRAME, &p.0, probs::SINGLE_REF + around.ref_ctx2() * 2 + 1);
+            }
             let n = Neighbours {
                 grid: f.grid,
                 prev: f.prev,
@@ -267,7 +313,7 @@ impl<'a, S: Sink> TileWriter<'a, S> {
                 col_start: self.col_start,
                 col_end: self.col_end,
             };
-            let cand = n.candidates(r, c, bsize, 1 << bsl(bsize), mi.ref_frame);
+            let cand = n.candidates(r, c, bsize, mi.ref_frame);
             write_tree(self.s, &INTER_MODE_TREE, mi.y_mode - NEARESTMV, p, probs::INTER_MODE + cand.mode_ctx as usize * 3);
             debug_assert!(mi.y_mode != NEARESTMV || mi.mv == cand.nearest);
             debug_assert!(mi.y_mode != NEARMV || mi.mv == cand.near);
@@ -280,16 +326,16 @@ impl<'a, S: Sink> TileWriter<'a, S> {
 
     fn residual(&mut self, r: usize, c: usize, bsize: u8, mi: &Mi, levels: &[i16], pos: &mut usize) {
         let f = self.f;
-        let n4 = 2usize << bsl(bsize);
+        let (w8, h8) = dims8(bsize);
         for plane in 0..3 {
             let ss = (plane > 0) as usize;
             let tx = if plane > 0 { uv_tx(bsize, mi.tx) } else { mi.tx } as usize;
             let step = 1usize << tx;
-            let (pw, ph) = (n4 >> ss, n4 >> ss);
+            let (pw, ph) = ((w8 * 2) >> ss, (h8 * 2) >> ss);
             let (bx, by) = ((c * 2) >> ss, (r * 2) >> ss);
             let (max_x, max_y) = ((f.mi_cols * 2) >> ss, (f.mi_rows * 2) >> ss);
-            let tx_type =
-                if plane == 0 && !mi.is_inter() && tx < 3 { MODE_TX_TYPE[mi.y_mode as usize] } else { 0 };
+            let intra = !mi.is_inter() && !f.lossless;
+            let tx_type = if plane == 0 && intra && tx < 3 { MODE_TX_TYPE[mi.y_mode as usize] } else { 0 };
             let scan = tokens::scan(tx, tx_type);
             let at = probs::coef(tx, ss, mi.is_inter() as usize, 0, 0);
             for y in (0..ph).step_by(step) {

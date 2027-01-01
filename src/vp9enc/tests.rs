@@ -3,7 +3,7 @@ use super::*;
 impl Vp9Encoder {
     /// The last reconstructed frame, cropped, as NV12.
     fn recon_nv12(&self) -> Vec<u8> {
-        let [y, u, v] = &self.last.as_ref().expect("a frame").pic.planes;
+        let [y, u, v] = &self.pool[self.slots.expect("a frame")[0]].pic.planes;
         let (cw, ch) = (self.width.div_ceil(2), self.height.div_ceil(2));
         let mut out = Vec::with_capacity(self.width * self.height + cw * ch * 2);
         for r in 0..self.height {
@@ -58,14 +58,18 @@ fn settings(width: u32, height: u32, rate: RateControl, threads: usize) -> Setti
 fn encode(s: Settings, count: usize) -> Vec<(Frame, Vec<u8>)> {
     let (w, h) = (s.width as usize, s.height as usize);
     let mut encoder = Vp9Encoder::new(s).unwrap();
-    (0..count)
-        .map(|t| {
-            let nv12 = picture(w, h, t);
-            let (y, uv) = nv12.split_at(w * h);
-            let frame = encoder.encode(y, w, uv, w.div_ceil(2) * 2, false);
-            (frame, encoder.recon_nv12())
-        })
-        .collect()
+    let mut out = Vec::with_capacity(count);
+    for t in 0..count {
+        let nv12 = picture(w, h, t);
+        let (y, uv) = nv12.split_at(w * h);
+        if let Some(frame) = encoder.encode(y, w, uv, w.div_ceil(2) * 2, false) {
+            out.push((frame, encoder.recon_nv12()));
+        }
+    }
+    while let Some(frame) = encoder.flush() {
+        out.push((frame, encoder.recon_nv12()));
+    }
+    out
 }
 
 fn psnr(a: &[u8], b: &[u8]) -> f64 {
@@ -134,12 +138,21 @@ fn quantizer_trades_size_for_quality() {
     assert!(last.1 > 40.0, "{:.2} dB", last.1);
 }
 
-/// This crate's VP9 decoder gives back the encoder's own reconstruction.
+/// This crate's VP9 decoder gives back the encoder's own reconstruction,
+/// hidden alternate reference frames and golden frames included.
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[test]
 fn decodes_to_the_reconstruction() {
-    for (w, h, rate) in [(528, 96, RateControl::Cbr { kbps: 600 }), (200, 120, RateControl::ConstantQp(40))] {
-        let frames = encode(settings(w, h, rate, 2), 9);
+    let good = |s: Settings| Settings { speed: Speed::Good, keyint: 30, ..s };
+    for (s, count) in [
+        (settings(528, 96, RateControl::Cbr { kbps: 600 }, 2), 9),
+        (settings(200, 120, RateControl::ConstantQp(40), 2), 9),
+        (good(settings(200, 120, RateControl::Cbr { kbps: 400 }, 3)), 40),
+        (good(settings(70, 46, RateControl::ConstantQp(90), 2)), 24),
+    ] {
+        let (w, h) = (s.width, s.height);
+        let frames = encode(s, count);
+        assert_eq!(frames.len(), count);
         let mut decoder = crate::vp9dec::Vp9Decoder::new();
         for (i, (frame, recon)) in frames.iter().enumerate() {
             decoder.decode(&frame.data, i as i64).unwrap();
@@ -147,6 +160,23 @@ fn decodes_to_the_reconstruction() {
             assert_eq!((f.width, f.height, f.stride()), (w, h, w as usize));
             assert!(f.luma() == &recon[..(w * h) as usize], "frame {i}");
             assert!(f.chroma() == &recon[(w * h) as usize..], "frame {i}");
+        }
+    }
+}
+
+/// Lossless frames come back exactly as they went in, through the decoder too.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn lossless_keeps_every_sample() {
+    let (w, h) = (200, 120);
+    for speed in [Speed::Fast, Speed::Good] {
+        let frames = encode(Settings { speed, ..settings(w, h, RateControl::Lossless, 2) }, 6);
+        let mut decoder = crate::vp9dec::Vp9Decoder::new();
+        for (i, (frame, recon)) in frames.iter().enumerate() {
+            assert!(*recon == picture(w as usize, h as usize, i), "frame {i}");
+            decoder.decode(&frame.data, i as i64).unwrap();
+            let f = decoder.receive().unwrap();
+            assert!(f.luma() == &recon[..(w * h) as usize] && f.chroma() == &recon[(w * h) as usize..]);
         }
     }
 }

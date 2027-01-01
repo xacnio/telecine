@@ -197,7 +197,8 @@ pub(crate) struct SoftCodec {
 enum Inner {
     #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
     Native(NativeCodec),
-    Own { encoder: Own, height: usize, key: bool },
+    /// `pts`: of the frames the encoder holds, oldest first.
+    Own { encoder: Own, height: usize, key: bool, pts: std::collections::VecDeque<i64> },
 }
 
 /// The crate's own encoders.
@@ -280,7 +281,8 @@ impl SoftCodec {
             } else {
                 Own::Vp9(Box::new(crate::vp9enc::Vp9Encoder::new(settings)?))
             };
-            return Ok(Self { inner: Inner::Own { encoder, height: height as usize, key: false } });
+            let pts = std::collections::VecDeque::new();
+            return Ok(Self { inner: Inner::Own { encoder, height: height as usize, key: false, pts } });
         }
         Self::native(library, (width, height, fps, keyint), preset, rate)
     }
@@ -317,7 +319,7 @@ impl SoftCodec {
             // SAFETY: The caller's promise.
             #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             Inner::Native(codec) => unsafe { codec.encode(y, y_stride, uv, uv_stride, pts, out) },
-            Inner::Own { encoder, height, key } => {
+            Inner::Own { encoder, height, key, pts: held } => {
                 // SAFETY: The caller's promise: every row of both planes is readable.
                 let (y, uv) = unsafe {
                     (
@@ -326,11 +328,16 @@ impl SoftCodec {
                     )
                 };
                 let key = std::mem::take(key);
+                held.push_back(pts);
                 let frame = match encoder {
-                    Own::Vp8(e) => e.encode(y, y_stride, uv, uv_stride, key),
+                    Own::Vp8(e) => Some(e.encode(y, y_stride, uv, uv_stride, key)),
                     Own::Vp9(e) => e.encode(y, y_stride, uv, uv_stride, key),
                 };
-                out.push(Packet { pts, dts: pts, key: frame.key, data: frame.data });
+                // Frames come out in the order they went in.
+                if let Some(frame) = frame {
+                    let pts = held.pop_front().expect("a frame held");
+                    out.push(Packet { pts, dts: pts, key: frame.key, data: frame.data });
+                }
                 Ok(())
             }
         }
@@ -350,6 +357,10 @@ impl SoftCodec {
         match &mut self.inner {
             #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             Inner::Native(codec) => codec.drain(),
+            Inner::Own { encoder: Own::Vp9(e), pts, .. } => Ok(e.flush().map(|frame| {
+                let pts = pts.pop_front().expect("a frame held");
+                Packet { pts, dts: pts, key: frame.key, data: frame.data }
+            })),
             Inner::Own { .. } => Ok(None),
         }
     }

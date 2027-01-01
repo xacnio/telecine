@@ -1,4 +1,5 @@
-//! Forward and inverse DCT and ADST, 4x4 to 32x32. The one-dimensional
+//! Forward and inverse DCT and ADST, 4x4 to 32x32, and the Walsh-Hadamard
+//! transform of lossless blocks. The one-dimensional
 //! transforms are libvpx's, Copyright (c) the WebM Project authors,
 //! BSD-3-Clause (see NOTICE); the inverse ones give the
 //! bitstream specification's results for coefficients in its range.
@@ -90,6 +91,60 @@ pub(crate) fn forward(tx: usize, ty: u8, residual: &[i32], out: &mut [i32]) {
                 2 => b[j],
                 _ => (b[j] + 1 + (b[j] < 0) as i64) >> 2,
             } as i32;
+        }
+    }
+}
+
+/// One step of the Walsh-Hadamard transform; its own inverse up to the
+/// order of the outputs.
+fn wht4(a: i32, b: i32, c: i32, d: i32) -> [i32; 4] {
+    let (a, d) = (a + b, d - c);
+    let e = (a - d) >> 1;
+    let (b, c) = (e - b, e - c);
+    [a - c, c, d + b, b]
+}
+
+/// Forward Walsh-Hadamard transform of a 4x4 residual, as lossless blocks
+/// code it: four times the transform, which the quantizer of 4 divides out.
+pub(crate) fn forward_wht(residual: &[i32], out: &mut [i32]) {
+    let mut mid = [0i32; 16];
+    for i in 0..4 {
+        let t = wht4(residual[i], residual[4 + i], residual[8 + i], residual[12 + i]);
+        for (k, v) in t.into_iter().enumerate() {
+            mid[k * 4 + i] = v;
+        }
+    }
+    for i in 0..4 {
+        let t = wht4(mid[i * 4], mid[i * 4 + 1], mid[i * 4 + 2], mid[i * 4 + 3]);
+        for (k, v) in t.into_iter().enumerate() {
+            out[i * 4 + k] = v * 4;
+        }
+    }
+}
+
+/// Adds the inverse Walsh-Hadamard transform of dequantized coefficients
+/// (rows first) to the 4x4 block at `dst`.
+pub(crate) fn inverse_wht_add(coef: &[i32], dst: &mut [u8], stride: usize) {
+    let inv = |t: [i32; 4], shift: u32| {
+        let (mut a, mut c, mut d, mut b) = (t[0] >> shift, t[1] >> shift, t[2] >> shift, t[3] >> shift);
+        a += c;
+        d -= b;
+        let e = (a - d) >> 1;
+        b = e - b;
+        c = e - c;
+        a -= b;
+        d += c;
+        [a, b, c, d]
+    };
+    let mut mid = [[0i32; 4]; 4];
+    for (i, row) in mid.iter_mut().enumerate() {
+        *row = inv([coef[i * 4], coef[i * 4 + 1], coef[i * 4 + 2], coef[i * 4 + 3]], 2);
+    }
+    for j in 0..4 {
+        let col = inv([mid[0][j], mid[1][j], mid[2][j], mid[3][j]], 0);
+        for (i, v) in col.into_iter().enumerate() {
+            let p = &mut dst[i * stride + j];
+            *p = (*p as i32 + v).clamp(0, 255) as u8;
         }
     }
 }
@@ -1607,4 +1662,33 @@ fn iadst16(input: &[i64], output: &mut [i64]) {
     output[13] = -x13;
     output[14] = x9;
     output[15] = -x1;
+}
+
+#[cfg(test)]
+mod tests {
+    /// The Walsh-Hadamard pair gives every residual back exactly.
+    #[test]
+    fn wht_is_lossless() {
+        let mut seed = 0x2545_f491u32;
+        for _ in 0..20_000 {
+            let mut res = [0i32; 16];
+            let mut pred = [0u8; 16];
+            for (r, p) in res.iter_mut().zip(&mut pred) {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *p = seed as u8;
+                let src = (seed >> 8) as u8;
+                *r = src as i32 - *p as i32;
+            }
+            let mut coef = [0i32; 16];
+            super::forward_wht(&res, &mut coef);
+            assert!(coef.iter().all(|&c| c % 4 == 0));
+            let mut out = pred;
+            super::inverse_wht_add(&coef, &mut out, 4);
+            for i in 0..16 {
+                assert_eq!(out[i] as i32, pred[i] as i32 + res[i]);
+            }
+        }
+    }
 }

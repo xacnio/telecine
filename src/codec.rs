@@ -88,8 +88,8 @@ pub enum RateControl {
     /// The same quantizer for every frame: 0 (best) to 51,
     /// for AV1 and VP9 to 255, for VP8 to 127.
     ConstantQp(u8),
-    /// Every pixel kept. Exact on NVIDIA for H.264 and HEVC and with x264;
-    /// elsewhere, and for AV1, VP8 and VP9, the finest quantizer. Very large files.
+    /// Every pixel kept. Exact on NVIDIA for H.264 and HEVC, with x264 and
+    /// for VP9; elsewhere, and for AV1 and VP8, the finest quantizer. Very large files.
     Lossless,
 }
 

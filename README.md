@@ -115,13 +115,14 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   the CPU only, 8-bit 4:2:0 and 4:2:2 (no scalable streams, no 4:4:4), and
   are not encoded, nor copied into files by `PacketRecorder`: they are
   re-encoded.
-- The VP9 encoder writes profile 0 only (8-bit 4:2:0): no 10-bit, 4:4:4 or
-  true lossless (`Lossless` is its finest quantizer). It predicts from the
-  previous frame alone (no golden or alternate reference frames, no
-  lookahead), uses square blocks from 64x64 down to 8x8 (no 4x4 or
-  rectangular partitions) and no segmentation. At realtime speed it is close
-  to libvpx's realtime mode, well behind libvpx's slower modes on busy
-  content. FLV and RTMP don't carry VP9; MPEG-TS doesn't either.
+- The VP9 encoder writes profile 0 only (8-bit 4:2:0): no 10-bit or 4:4:4
+  (no recording or export pipeline hands it 10-bit pictures). Blocks go from
+  64x64 down to 8x8 (no 4x4 or other sub-8x8 blocks), without compound
+  prediction, segmentation or temporal filtering of the alternate reference.
+  At realtime speed it predicts from the previous frame alone and uses
+  square blocks; golden and hidden alternate reference frames, the 15-frame
+  lookahead and rectangular blocks come at the slower speed. MPEG-TS doesn't
+  carry VP9.
 - The VP8 encoder uses no segmentation and no hidden alternate reference
   frames: the alternate reference holds the previous golden frame, at the
   slower speed only. VP8 in MP4 (`vp08`) and over RTMP (`vp08`, not in the
@@ -183,9 +184,12 @@ VP9 is encoded on the CPU on every system by an encoder of the crate's own
 (profile 0, 8-bit 4:2:0), picked with `Encoder::Hardware` and
 `VideoCodec::Vp9`. Tile columns and superblock rows are coded on all cores:
 on a 16-thread CPU the realtime speed (tuning preset 1 to 4) encodes 720p at
-50 to 65 fps and 1080p at 32 to 39 fps; presets 5 to 7 are slower and
-better. It goes into WebM, Matroska and MP4 (`vp09`). Rate control: CBR, VBR,
-constant quality and constant QP (0 to 255).
+50 to 65 fps and 1080p at 32 to 39 fps. Presets 5 to 7 add golden and hidden
+alternate reference frames from a 15-frame lookahead (sent as superframes),
+rectangular blocks and a wider motion search: about 0.5 dB better at the same
+bitrate, encoding 720p at 13 to 20 fps and 1080p at 8 to 13 fps. It goes into
+WebM, Matroska and MP4 (`vp09`). Rate control: CBR, VBR, constant quality,
+constant QP (0 to 255) and lossless (exact, with the Walsh-Hadamard transform).
 
 VP8 has an encoder of the crate's own too, picked the same way with
 `VideoCodec::Vp8`: key and inter frames from the last and golden frames,
@@ -232,7 +236,7 @@ core, whose frames hold the rest, as players expect.
 - The replay buffer lives in memory or on disk; its last N seconds can be
   saved at any time.
 - Live streaming goes out over RTMP and RTMPS, with reconnects and a choice of
-  audio tracks.
+  audio tracks. HEVC, AV1, VP8 and VP9 go out as Enhanced RTMP.
 
 ### Editing and export
 

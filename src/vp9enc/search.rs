@@ -26,6 +26,15 @@ pub(crate) enum Speed {
 pub(super) struct Reference {
     pub pic: Picture,
     pub half: [Plane; 3],
+    /// Whether `half` is made from `pic` yet.
+    pub half_ready: bool,
+}
+
+impl Reference {
+    pub fn new(pic: Picture) -> Self {
+        let half = [pic.planes[0].clone(), pic.planes[0].clone(), pic.planes[0].clone()];
+        Self { pic, half, half_ready: false }
+    }
 }
 
 /// Largest vector difference the cost tables cover, in 1/8 samples.
@@ -37,7 +46,8 @@ pub(super) struct ModeCosts {
     is_inter: [[u32; 2]; 4],
     /// By largest size, context and size.
     tx: [[[u32; 4]; 2]; 4],
-    last_ref: [u32; 5],
+    /// By context, LAST or not then GOLDEN or ALTREF, and the bit.
+    single_ref: [[[u32; 2]; 2]; 5],
     inter_mode: [[u32; 4]; 7],
     y_mode: [[u32; 10]; 4],
     uv_mode: [[u32; 10]; 10],
@@ -55,7 +65,7 @@ impl ModeCosts {
             skip: [[0; 2]; 3],
             is_inter: [[0; 2]; 4],
             tx: [[[0; 4]; 2]; 4],
-            last_ref: [0; 5],
+            single_ref: [[[0; 2]; 2]; 5],
             inter_mode: [[0; 4]; 7],
             y_mode: [[0; 10]; 4],
             uv_mode: [[0; 10]; 10],
@@ -79,7 +89,10 @@ impl ModeCosts {
             }
         }
         for ctx in 0..5 {
-            c.last_ref[ctx] = cost(false, p.0[probs::SINGLE_REF + ctx * 2]);
+            for k in 0..2 {
+                let prob = p.0[probs::SINGLE_REF + ctx * 2 + k];
+                c.single_ref[ctx][k] = [cost(false, prob), cost(true, prob)];
+            }
         }
         for ctx in 0..7 {
             for m in 0..4 {
@@ -120,6 +133,16 @@ impl ModeCosts {
         c
     }
 
+    /// Cost of saying a block predicts from `ref_frame`.
+    fn reference(&self, around: &Around, ref_frame: i8) -> u32 {
+        let first = self.single_ref[around.ref_ctx()][0][(ref_frame != LAST_FRAME) as usize];
+        if ref_frame == LAST_FRAME {
+            first
+        } else {
+            first + self.single_ref[around.ref_ctx2()][1][(ref_frame == ALTREF_FRAME) as usize]
+        }
+    }
+
     /// Cost of coding `mv` as NEWMV against `best`.
     fn mv(&self, mv: Mv, best: Mv) -> u32 {
         let (dr, dc) = (mv.row as i32 - best.row as i32, mv.col as i32 - best.col as i32);
@@ -149,7 +172,8 @@ pub(super) struct Quant {
 pub(super) struct FrameState<'a> {
     pub key: bool,
     pub src: &'a Picture,
-    pub last: Option<&'a Reference>,
+    /// LAST, GOLDEN and ALTREF, where the frame predicts from them.
+    pub refs: [Option<&'a Reference>; 3],
     pub recon: [SharedPlane; 3],
     pub grid: Cells<Mi>,
     /// Whether each 4x4 unit of each plane ended up with coefficients.
@@ -164,9 +188,16 @@ pub(super) struct FrameState<'a> {
     pub rdmult: i64,
     pub sad_per_bit: u32,
     pub speed: Speed,
+    /// Quantizer index 0: 4x4 Walsh-Hadamard transforms and nothing lost.
+    pub lossless: bool,
 }
 
 impl FrameState<'_> {
+    /// The transform size blocks of `bsize` use, or may use at most.
+    fn max_tx(&self, bsize: u8) -> u8 {
+        if self.lossless { 0 } else { max_tx(bsize) }
+    }
+
     #[inline]
     fn rd(&self, rate: u32, dist: u64) -> i64 {
         ((rate as i64 * self.rdmult + 256) >> 9) + ((dist as i64) << 11)
@@ -187,6 +218,8 @@ struct Outcome {
     nz: [[u8; 256]; 3],
     mi: Mi,
     cost: i64,
+    /// Where the block is, in 8x8 units (row, column).
+    at: (usize, usize),
 }
 
 impl Outcome {
@@ -197,17 +230,46 @@ impl Outcome {
             nz: [[0; 256]; 3],
             mi: Mi::default(),
             cost: i64::MAX,
+            at: (0, 0),
         }
     }
+}
+
+/// The samples, flags, mode info and levels of a square, kept aside.
+#[derive(Default)]
+struct Snapshot {
+    levels: Vec<i16>,
+    planes: [Vec<u8>; 3],
+    nz: [Vec<u8>; 3],
+    grid: Vec<Mi>,
+}
+
+/// A square coded whole or as two halves, across or down.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    None = 0,
+    Horz = 1,
+    Vert = 2,
+}
+
+/// Where the outcomes of a block go: those of a square coded whole, or
+/// those of one of the halves.
+#[derive(Clone, Copy)]
+enum Slot {
+    Whole,
+    Half(usize),
 }
 
 /// Where a block is and what it sees.
 struct Block {
     r: usize,
     c: usize,
+    /// The square it is or is half of, and its own size.
     bsl: usize,
     bsize: u8,
-    n: usize,
+    /// Width and height in samples.
+    w: usize,
+    h: usize,
     around: Around,
     have_above: bool,
     have_left: bool,
@@ -233,8 +295,10 @@ pub(super) struct Worker<'a> {
     col_end: usize,
     /// Levels of the superblock row so far, as the tile writer reads them.
     pub levels: Vec<i16>,
-    /// Per block size: the best outcome and a trial.
+    /// Per square size: the best outcome and a trial.
     outs: Vec<[Outcome; 2]>,
+    /// Per square size: the best halves across, the best halves down, and a trial.
+    halves: Vec<[Outcome; 5]>,
     s: Box<Scratch>,
 }
 
@@ -246,6 +310,7 @@ impl<'a> Worker<'a> {
             col_end,
             levels: Vec::new(),
             outs: (0..4).map(|b| [Outcome::new(8 << b), Outcome::new(8 << b)]).collect(),
+            halves: (0..4).map(|b| std::array::from_fn(|_| Outcome::new(8 << b))).collect(),
             s: Box::new(Scratch {
                 res: [0; 1024],
                 coef: [0; 1024],
@@ -266,21 +331,21 @@ impl<'a> Worker<'a> {
         self.search(r, c, 3, None);
     }
 
-    fn search(&mut self, r: usize, c: usize, bsl: usize, hint: Option<Mv>) -> i64 {
+    fn search(&mut self, r: usize, c: usize, bsl: usize, hint: Option<(i8, Mv)>) -> i64 {
         let f = self.f;
         if r >= f.mi_rows || c >= f.mi_cols {
             return 0;
         }
         let half = (1usize << bsl) >> 1;
         let forced = bsl > 0 && !(r + half < f.mi_rows && c + half < f.mi_cols);
-        let bsize = square(bsl);
-        let (none_rate, split_rate) = if !forced {
-            let above = r > 0 && f.grid.get((r - 1) * f.mi_cols + c).bsize < bsize;
-            let left = c > self.col_start && f.grid.get(r * f.mi_cols + c - 1).bsize < bsize;
+        let rates = if !forced {
+            let n8 = 1usize << bsl;
+            let above = r > 0 && dims8(f.grid.get((r - 1) * f.mi_cols + c).bsize).0 < n8;
+            let left = c > self.col_start && dims8(f.grid.get(r * f.mi_cols + c - 1).bsize).1 < n8;
             let ctx = bsl * 4 + (left as usize) * 2 + above as usize;
-            (f.modes.partition[ctx][0], f.modes.partition[ctx][3])
+            f.modes.partition[ctx]
         } else {
-            (0, 0)
+            [0; 4]
         };
         let start = self.levels.len();
         let mut best = i64::MAX;
@@ -288,9 +353,9 @@ impl<'a> Worker<'a> {
         if !forced && !(f.key && bsl == 3) {
             self.none(r, c, bsl, hint);
             let o = &self.outs[bsl][0];
-            best = o.cost.saturating_add(f.rd(none_rate, 0));
+            best = o.cost.saturating_add(f.rd(rates[0], 0));
             if o.mi.is_inter() {
-                next_hint = Some(o.mi.mv);
+                next_hint = Some((o.mi.ref_frame, o.mi.mv));
             }
             if bsl == 0 || self.good_enough(bsl) {
                 return best;
@@ -298,19 +363,124 @@ impl<'a> Worker<'a> {
         }
         // The children's levels replace the whole block's.
         self.levels.truncate(start);
-        let mut total = f.rd(split_rate, 0);
+        let mut total = f.rd(rates[3], 0);
         for (dr, dc) in [(0, 0), (0, half), (half, 0), (half, half)] {
             total = total.saturating_add(self.search(r + dr, c + dc, bsl - 1, next_hint));
             if total >= best {
                 break;
             }
         }
-        if total < best {
+        if total >= best {
+            self.recommit(start, bsl, Part::None);
+            return best;
+        }
+        // Where splitting beats the whole, the halves across and down may
+        // beat both, inter coded, at the slower speed.
+        if f.speed == Speed::Fast || f.key || best == i64::MAX {
             return total;
         }
-        self.levels.truncate(start);
-        self.commit(r, c, bsl);
+        let split = self.save(r, c, bsl, start);
+        let (mut best, mut winner) = (total, None);
+        for part in [Part::Horz, Part::Vert] {
+            let rate = f.rd(rates[part as usize], 0);
+            self.levels.truncate(start);
+            let cost = self.halves(r, c, bsl, part, next_hint, best.saturating_sub(rate));
+            if cost.saturating_add(rate) < best {
+                (best, winner) = (cost + rate, Some(part));
+            } else if let Some(part) = winner {
+                self.recommit(start, bsl, part);
+            } else {
+                self.restore(r, c, bsl, start, &split);
+            }
+        }
         best
+    }
+
+    /// What the frame holds of the square: to put back after trials.
+    fn save(&self, r: usize, c: usize, bsl: usize, start: usize) -> Snapshot {
+        let f = self.f;
+        let n8 = 1usize << bsl;
+        let mut snap = Snapshot { levels: self.levels[start..].to_vec(), ..Snapshot::default() };
+        for p in 0..3 {
+            let ss = (p > 0) as usize;
+            let (x, y, n) = ((c * 8) >> ss, (r * 8) >> ss, (n8 * 8) >> ss);
+            for row in 0..n {
+                snap.planes[p].extend_from_slice(f.recon[p].row(x as isize, (y + row) as isize, n));
+            }
+            let (x4, y4, n4, stride) = (x / 4, y / 4, n / 4, f.nz_stride[p]);
+            for row in 0..n4 {
+                snap.nz[p].extend_from_slice(f.nz[p].slice((y4 + row) * stride + x4, n4));
+            }
+        }
+        for rr in r..(r + n8).min(f.mi_rows) {
+            for cc in c..(c + n8).min(f.mi_cols) {
+                snap.grid.push(f.grid.get(rr * f.mi_cols + cc));
+            }
+        }
+        snap
+    }
+
+    fn restore(&mut self, r: usize, c: usize, bsl: usize, start: usize, snap: &Snapshot) {
+        let f = self.f;
+        let n8 = 1usize << bsl;
+        self.levels.truncate(start);
+        self.levels.extend_from_slice(&snap.levels);
+        for p in 0..3 {
+            let ss = (p > 0) as usize;
+            let (x, y, n) = ((c * 8) >> ss, (r * 8) >> ss, (n8 * 8) >> ss);
+            for row in 0..n {
+                f.recon[p].row_mut(x as isize, (y + row) as isize, n).copy_from_slice(&snap.planes[p][row * n..row * n + n]);
+            }
+            let (x4, y4, n4, stride) = (x / 4, y / 4, n / 4, f.nz_stride[p]);
+            for row in 0..n4 {
+                f.nz[p].slice_mut((y4 + row) * stride + x4, n4).copy_from_slice(&snap.nz[p][row * n4..row * n4 + n4]);
+            }
+        }
+        let mut k = 0;
+        for rr in r..(r + n8).min(f.mi_rows) {
+            for cc in c..(c + n8).min(f.mi_cols) {
+                f.grid.set(rr * f.mi_cols + cc, snap.grid[k]);
+                k += 1;
+            }
+        }
+    }
+
+    /// Puts the best way found for the square back into the frame, after a
+    /// trial that lost.
+    fn recommit(&mut self, start: usize, bsl: usize, winner: Part) {
+        self.levels.truncate(start);
+        let f = self.f;
+        match winner {
+            Part::None => commit(f, &mut self.levels, &self.outs[bsl][0]),
+            Part::Horz | Part::Vert => {
+                let k = if winner == Part::Horz { 0 } else { 2 };
+                commit(f, &mut self.levels, &self.halves[bsl][k]);
+                commit(f, &mut self.levels, &self.halves[bsl][k + 1]);
+            }
+        }
+    }
+
+    /// Codes the square at (`r`, `c`) as two halves and commits them;
+    /// gives their cost, or `i64::MAX` once it reaches `limit`.
+    fn halves(&mut self, r: usize, c: usize, bsl: usize, part: Part, hint: Option<(i8, Mv)>, limit: i64) -> i64 {
+        let f = self.f;
+        let half = 1usize << (bsl - 1);
+        let (bsize, second, k) = match part {
+            Part::Horz => (square(bsl) - 1, (r + half, c), 0),
+            _ => (square(bsl) - 2, (r, c + half), 2),
+        };
+        let mut total = 0i64;
+        for (i, (rr, cc)) in [(r, c), second].into_iter().enumerate() {
+            let b = self.block(rr, cc, bsl, bsize);
+            self.halves[bsl][k + i].cost = i64::MAX;
+            self.inter(&b, hint, Slot::Half(k + i));
+            total = total.saturating_add(self.halves[bsl][k + i].cost);
+            if total >= limit {
+                return i64::MAX;
+            }
+            commit(f, &mut self.levels, &self.halves[bsl][k + i]);
+        }
+        total
     }
 
     /// Whether the block coded whole is good enough to skip splitting it.
@@ -323,14 +493,16 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn block(&self, r: usize, c: usize, bsl: usize) -> Block {
+    fn block(&self, r: usize, c: usize, bsl: usize, bsize: u8) -> Block {
         let f = self.f;
+        let (w8, h8) = dims8(bsize);
         let mut b = Block {
             r,
             c,
             bsl,
-            bsize: square(bsl),
-            n: 8 << bsl,
+            bsize,
+            w: w8 * 8,
+            h: h8 * 8,
             around: Around::new(&f.grid, f.mi_cols, r, c, self.col_start),
             have_above: r > 0,
             have_left: c > self.col_start,
@@ -339,14 +511,14 @@ impl<'a> Worker<'a> {
         };
         for p in 0..3 {
             let ss = (p > 0) as usize;
-            let n4 = (2 << bsl) >> ss;
+            let (w4, h4) = ((w8 * 2) >> ss, (h8 * 2) >> ss);
             let (x4, y4) = ((c * 2) >> ss, (r * 2) >> ss);
             let stride = f.nz_stride[p];
             if b.have_above {
-                b.above[p][..n4].copy_from_slice(f.nz[p].slice((y4 - 1) * stride + x4, n4));
+                b.above[p][..w4].copy_from_slice(f.nz[p].slice((y4 - 1) * stride + x4, w4));
             }
             if b.have_left {
-                for i in 0..n4 {
+                for i in 0..h4 {
                     b.left[p][i] = f.nz[p].get((y4 + i) * stride + x4 - 1);
                 }
             }
@@ -354,47 +526,95 @@ impl<'a> Worker<'a> {
         b
     }
 
-    /// Codes the block at (`r`, `c`) whole, the best way found, and commits it.
-    fn none(&mut self, r: usize, c: usize, bsl: usize, hint: Option<Mv>) {
+    /// Codes the square at (`r`, `c`) whole, the best way found, and commits it.
+    fn none(&mut self, r: usize, c: usize, bsl: usize, hint: Option<(i8, Mv)>) {
         let f = self.f;
-        let b = self.block(r, c, bsl);
+        let b = self.block(r, c, bsl, square(bsl));
         self.outs[bsl][0].cost = i64::MAX;
-        let mut inter_sad = u32::MAX;
-        if let Some(last) = f.last {
-            let n = Neighbours {
-                grid: &f.grid,
-                prev: f.prev,
-                mi_cols: f.mi_cols,
-                mi_rows: f.mi_rows,
-                col_start: self.col_start,
-                col_end: self.col_end,
-            };
-            let cand = n.candidates(r, c, b.bsize, 1 << bsl, LAST_FRAME);
-            let mut list = self.inter_candidates(&b, last, &cand, hint);
-            list.sort_by_key(|m| m.0);
-            let tries = if f.speed == Speed::Fast { 1 } else { 2 };
-            for &(sad, mode, mv) in list.iter().take(tries) {
-                inter_sad = inter_sad.min(sad);
-                let [best, trial] = &mut self.outs[bsl];
-                encode_inter(f, &mut self.s, trial, &b, last, &cand, mode, mv);
-                if trial.cost < best.cost {
-                    std::mem::swap(best, trial);
-                }
-            }
-        }
+        let inter_sad = if f.key { u32::MAX } else { self.inter(&b, hint, Slot::Whole) };
         if bsl < 3 {
             self.intra(&b, inter_sad);
         }
-        self.commit(r, c, bsl);
+        commit(f, &mut self.levels, &self.outs[bsl][0]);
+    }
+
+    /// Tries the best inter modes by SAD on the block, keeping the best in
+    /// `slot`; gives the lowest SAD seen. `hint`: the reference and vector
+    /// the square around it took.
+    fn inter(&mut self, b: &Block, hint: Option<(i8, Mv)>, slot: Slot) -> u32 {
+        let f = self.f;
+        let n = Neighbours {
+            grid: &f.grid,
+            prev: f.prev,
+            mi_cols: f.mi_cols,
+            mi_rows: f.mi_rows,
+            col_start: self.col_start,
+            col_end: self.col_end,
+        };
+        let several = f.refs.iter().flatten().count() > 1;
+        let mut list: Vec<(u32, u8, Mv, i8, Candidates)> = Vec::with_capacity(12);
+        for (i, reference) in f.refs.iter().enumerate() {
+            let Some(reference) = reference else { continue };
+            let ref_frame = i as i8 + 1;
+            let cand = n.candidates(b.r, b.c, b.bsize, ref_frame);
+            // With one reference its cost is the same for every mode.
+            let ref_cost = if several { f.sad_cost(f.modes.reference(&b.around, ref_frame)) } else { 0 };
+            // Vectors are searched for in LAST, in the others from 16x16 up,
+            // and for halves near the square's own only.
+            let own = hint.filter(|h| h.0 == ref_frame).map(|h| h.1);
+            let steps: Option<&[i32]> = match slot {
+                Slot::Whole if ref_frame == LAST_FRAME || b.bsl > 0 => {
+                    Some(if f.speed == Speed::Fast { &[4, 2, 1] } else { &[16, 8, 4, 2, 1] })
+                }
+                Slot::Half(_) if own.is_some() || (hint.is_none() && ref_frame == LAST_FRAME) => Some(&[2, 1]),
+                _ => None,
+            };
+            for (sad, mode, mv) in self.inter_candidates(b, reference, &cand, own, steps) {
+                list.push((sad.saturating_add(ref_cost), mode, mv, ref_frame, cand));
+            }
+        }
+        list.sort_by_key(|m| m.0);
+        let tries = if f.speed == Speed::Fast { 1 } else { 2 };
+        let mut inter_sad = u32::MAX;
+        for &(sad, mode, mv, ref_frame, cand) in list.iter().take(tries) {
+            inter_sad = inter_sad.min(sad);
+            let reference = f.refs[ref_frame as usize - 1].expect("a reference");
+            let (best, trial) = match slot {
+                Slot::Whole => {
+                    let [best, trial] = &mut self.outs[b.bsl];
+                    (best, trial)
+                }
+                Slot::Half(k) => {
+                    let (kept, rest) = self.halves[b.bsl].split_at_mut(4);
+                    (&mut kept[k], &mut rest[0])
+                }
+            };
+            encode_inter(f, &mut self.s, trial, b, (reference, ref_frame), &cand, mode, mv);
+            if trial.cost < best.cost {
+                std::mem::swap(best, trial);
+            }
+        }
+        inter_sad
     }
 
     /// Candidate inter modes with their approximate costs, by luma SAD.
-    fn inter_candidates(&mut self, b: &Block, last: &Reference, cand: &Candidates, hint: Option<Mv>) -> Vec<(u32, u8, Mv)> {
+    /// `steps`: of the motion search for NEWMV, none to leave it out.
+    fn inter_candidates(
+        &mut self,
+        b: &Block,
+        last: &Reference,
+        cand: &Candidates,
+        hint: Option<Mv>,
+        steps: Option<&[i32]>,
+    ) -> Vec<(u32, u8, Mv)> {
         let f = self.f;
         let ctx = cand.mode_ctx as usize;
         let mut out: Vec<(u32, u8, Mv)> = Vec::with_capacity(4);
-        let (new_mv, _) = self.motion_search(b, last, cand, hint);
-        for (mode, mv) in [(NEARESTMV, cand.nearest), (NEARMV, cand.near), (ZEROMV, Mv::ZERO), (NEWMV, new_mv)] {
+        let mut modes = vec![(NEARESTMV, cand.nearest), (NEARMV, cand.near), (ZEROMV, Mv::ZERO)];
+        if let Some(steps) = steps {
+            modes.push((NEWMV, self.motion_search(b, last, cand, hint, steps).0));
+        }
+        for (mode, mv) in modes {
             let mut rate = f.modes.inter_mode[ctx][(mode - NEARESTMV) as usize];
             if mode == NEWMV {
                 rate += f.modes.mv(mv, cand.nearest);
@@ -422,7 +642,7 @@ impl<'a> Worker<'a> {
     /// averaging the half-sample planes.
     fn sub_sad(&mut self, b: &Block, last: &Reference, q: (i32, i32), _limit: u32) -> u32 {
         let f = self.f;
-        let n = b.n;
+        let (w, h) = (b.w, b.h);
         let (x0, y0) = (b.c as i32 * 8, b.r as i32 * 8);
         let src = &f.src.planes[0];
         let s_at = src.at(x0 as isize, y0 as isize);
@@ -438,7 +658,7 @@ impl<'a> Worker<'a> {
         };
         if qx & 1 == 0 && qy & 1 == 0 {
             let (p, at) = half(qx >> 1, qy >> 1);
-            return predict::sad(&src.data[s_at..], src.stride, &p.data[at..], p.stride, n, n);
+            return predict::sad(&src.data[s_at..], src.stride, &p.data[at..], p.stride, w, h);
         }
         let (hx0, hx1) = (qx >> 1, (qx + 1) >> 1);
         let (hy0, hy1) = (qy >> 1, (qy + 1) >> 1);
@@ -448,37 +668,44 @@ impl<'a> Worker<'a> {
         if hx0 != hx1 && hy0 != hy1 {
             let (bp, b_at) = half(hx1, hy0);
             let (cp, c_at) = half(hx0, hy1);
-            for y in 0..n {
+            for y in 0..h {
                 let (ra, rb) = (&a.data[a_at + y * a.stride..], &bp.data[b_at + y * bp.stride..]);
                 let (rc, rd) = (&cp.data[c_at + y * cp.stride..], &d.data[d_at + y * d.stride..]);
-                for x in 0..n {
-                    tmp[y * n + x] = ((ra[x] as u16 + rb[x] as u16 + rc[x] as u16 + rd[x] as u16 + 2) >> 2) as u8;
+                for x in 0..w {
+                    tmp[y * w + x] = ((ra[x] as u16 + rb[x] as u16 + rc[x] as u16 + rd[x] as u16 + 2) >> 2) as u8;
                 }
             }
         } else {
-            for y in 0..n {
+            for y in 0..h {
                 let (ra, rd) = (&a.data[a_at + y * a.stride..], &d.data[d_at + y * d.stride..]);
-                for x in 0..n {
-                    tmp[y * n + x] = ((ra[x] as u16 + rd[x] as u16 + 1) >> 1) as u8;
+                for x in 0..w {
+                    tmp[y * w + x] = ((ra[x] as u16 + rd[x] as u16 + 1) >> 1) as u8;
                 }
             }
         }
-        predict::sad(&src.data[s_at..], src.stride, &tmp[..], n, n, n)
+        predict::sad(&src.data[s_at..], src.stride, &tmp[..], w, w, h)
     }
 
     /// Integer diamond search, then half and quarter sample refinement.
     /// Returns the vector (1/8 units, quarter precision) and its cost.
-    fn motion_search(&mut self, b: &Block, last: &Reference, cand: &Candidates, hint: Option<Mv>) -> (Mv, u32) {
+    fn motion_search(
+        &mut self,
+        b: &Block,
+        last: &Reference,
+        cand: &Candidates,
+        hint: Option<Mv>,
+        steps: &[i32],
+    ) -> (Mv, u32) {
         let f = self.f;
-        let n = b.n as i32;
+        let (w, h) = (b.w as i32, b.h as i32);
         let (x0, y0) = (b.c as i32 * 8, b.r as i32 * 8);
         // Keep the block where the decoder would not clamp its vector,
         // within reach of the cost tables.
         let near = |v: i16| v as i32 / 8;
         let reach = MV_MAX / 8 - 2;
-        let lo_c = (-(x0 + n + 2)).max(near(cand.nearest.col) - reach);
+        let lo_c = (-(x0 + w + 2)).max(near(cand.nearest.col) - reach);
         let hi_c = (f.mi_cols as i32 * 8 - x0 + 1).min(near(cand.nearest.col) + reach);
-        let lo_r = (-(y0 + n + 2)).max(near(cand.nearest.row) - reach);
+        let lo_r = (-(y0 + h + 2)).max(near(cand.nearest.row) - reach);
         let hi_r = (f.mi_rows as i32 * 8 - y0 + 1).min(near(cand.nearest.row) + reach);
         let src = &f.src.planes[0];
         let refp = &last.pic.planes[0];
@@ -486,7 +713,7 @@ impl<'a> Worker<'a> {
         let cost_of = |mv: Mv| f.sad_cost(f.modes.mv(mv, cand.nearest));
         let int_cost = |mx: i32, my: i32| -> u32 {
             let at = refp.at((x0 + mx) as isize, (y0 + my) as isize);
-            predict::sad(&src.data[s_at..], src.stride, &refp.data[at..], refp.stride, n as usize, n as usize)
+            predict::sad(&src.data[s_at..], src.stride, &refp.data[at..], refp.stride, w as usize, h as usize)
                 + cost_of(Mv::new(my * 8, mx * 8))
         };
         let mut starts = vec![Mv::ZERO, cand.nearest, cand.near];
@@ -500,7 +727,6 @@ impl<'a> Worker<'a> {
                 (bx, by, best) = (mx, my, c);
             }
         }
-        let steps: &[i32] = if f.speed == Speed::Fast { &[4, 2, 1] } else { &[16, 8, 4, 2, 1] };
         for &step in steps {
             for _ in 0..16 {
                 let (cx, cy) = (bx, by);
@@ -541,7 +767,7 @@ impl<'a> Worker<'a> {
     fn intra(&mut self, b: &Block, inter_sad: u32) {
         let f = self.f;
         let bsl = b.bsl;
-        let n = b.n;
+        let n = b.w;
         let trial = &mut self.outs[bsl][1];
         fill_apron(f, b, trial);
         let max_x = f.mi_cols * 8 - 1 - b.c * 8;
@@ -561,7 +787,7 @@ impl<'a> Worker<'a> {
             ranked.push((satd.saturating_add(f.sad_cost(y_mode_rate(f, b, mode))), mode));
         }
         ranked.sort_by_key(|m| m.0);
-        if f.last.is_some() && ranked[0].0 > inter_sad.saturating_add(inter_sad / 4) {
+        if !f.key && ranked[0].0 > inter_sad.saturating_add(inter_sad / 4) {
             return;
         }
         // Chroma mode by SATD over both planes.
@@ -587,10 +813,10 @@ impl<'a> Worker<'a> {
             }
         }
         let tries = if f.speed == Speed::Fast { 1 } else { 2 };
-        let max = max_tx(b.bsize);
+        let max = f.max_tx(b.bsize);
         for &(_, mode) in ranked.iter().take(tries) {
             let mut sizes = vec![max];
-            if f.speed == Speed::Good && b.bsl == 0 {
+            if f.speed == Speed::Good && b.bsl == 0 && max > 0 {
                 sizes.push(0);
             }
             for tx in sizes {
@@ -602,35 +828,34 @@ impl<'a> Worker<'a> {
             }
         }
     }
+}
 
-    /// Writes the best outcome of the block into the frame.
-    fn commit(&mut self, r: usize, c: usize, bsl: usize) {
-        let f = self.f;
-        let o = &self.outs[bsl][0];
-        let n = 8 << bsl;
-        for (p, plane) in o.planes.iter().enumerate() {
-            let ss = (p > 0) as usize;
-            let np = n >> ss;
-            let (x, y) = ((c * 8) >> ss, (r * 8) >> ss);
-            for row in 0..np {
-                let at = plane.at(0, row as isize);
-                f.recon[p].row_mut(x as isize, (y + row) as isize, np).copy_from_slice(&plane.data[at..at + np]);
-            }
-            let n4 = np / 4;
-            let (x4, y4) = (x / 4, y / 4);
-            let stride = f.nz_stride[p];
-            for row in 0..n4 {
-                f.nz[p].slice_mut((y4 + row) * stride + x4, n4).copy_from_slice(&o.nz[p][row * 16..row * 16 + n4]);
-            }
+/// Writes an outcome into the frame: samples, coefficient flags, mode info
+/// and levels.
+fn commit(f: &FrameState, levels: &mut Vec<i16>, o: &Outcome) {
+    let (r, c) = o.at;
+    let (w8, h8) = dims8(o.mi.bsize);
+    for (p, plane) in o.planes.iter().enumerate() {
+        let ss = (p > 0) as usize;
+        let (pw, ph) = ((w8 * 8) >> ss, (h8 * 8) >> ss);
+        let (x, y) = ((c * 8) >> ss, (r * 8) >> ss);
+        for row in 0..ph {
+            let at = plane.at(0, row as isize);
+            f.recon[p].row_mut(x as isize, (y + row) as isize, pw).copy_from_slice(&plane.data[at..at + pw]);
         }
-        let n8 = 1 << bsl;
-        for rr in r..(r + n8).min(f.mi_rows) {
-            for cc in c..(c + n8).min(f.mi_cols) {
-                f.grid.set(rr * f.mi_cols + cc, o.mi);
-            }
+        let (w4, h4) = (pw / 4, ph / 4);
+        let (x4, y4) = (x / 4, y / 4);
+        let stride = f.nz_stride[p];
+        for row in 0..h4 {
+            f.nz[p].slice_mut((y4 + row) * stride + x4, w4).copy_from_slice(&o.nz[p][row * 16..row * 16 + w4]);
         }
-        self.levels.extend_from_slice(&o.levels);
     }
+    for rr in r..(r + h8).min(f.mi_rows) {
+        for cc in c..(c + w8).min(f.mi_cols) {
+            f.grid.set(rr * f.mi_cols + cc, o.mi);
+        }
+    }
+    levels.extend_from_slice(&o.levels);
 }
 
 /// Copies the reconstructed samples above and to the left of the block into
@@ -638,14 +863,14 @@ impl<'a> Worker<'a> {
 fn fill_apron(f: &FrameState, b: &Block, o: &mut Outcome) {
     for (p, plane) in o.planes.iter_mut().enumerate() {
         let ss = (p > 0) as usize;
-        let np = b.n >> ss;
+        let (pw, ph) = (b.w >> ss, b.h >> ss);
         let (x, y) = (((b.c * 8) >> ss) as isize, ((b.r * 8) >> ss) as isize);
         if b.have_above {
             let at = plane.at(-1, -1);
-            plane.data[at..at + np + 1].copy_from_slice(f.recon[p].row(x - 1, y - 1, np + 1));
+            plane.data[at..at + pw + 1].copy_from_slice(f.recon[p].row(x - 1, y - 1, pw + 1));
         }
         if b.have_left {
-            for i in 0..np {
+            for i in 0..ph {
                 let at = plane.at(-1, i as isize);
                 plane.data[at] = f.recon[p].cells.get(f.recon[p].at(x - 1, y + i as isize));
             }
@@ -675,15 +900,17 @@ fn uv_mode_rate(f: &FrameState, y_mode: u8, mode: u8) -> u32 {
 /// plane (row, column).
 fn clamp_mv(f: &FrameState, b: &Block, mv: Mv, p: usize) -> (i32, i32) {
     let ss = (p > 0) as i32;
-    let n8 = 1i32 << b.bsl;
+    let (w8, h8) = (b.w as i32 / 8, b.h as i32 / 8);
     let (r, c) = (b.r as i32, b.c as i32);
     let to_top = -((r * 8) * 16) >> ss;
-    let to_bottom = (((f.mi_rows as i32 - n8 - r) * 8) * 16) >> ss;
+    let to_bottom = (((f.mi_rows as i32 - h8 - r) * 8) * 16) >> ss;
     let to_left = -((c * 8) * 16) >> ss;
-    let to_right = (((f.mi_cols as i32 - n8 - c) * 8) * 16) >> ss;
-    let spel_left = (4 + ((n8 * 8) >> ss)) << 4;
+    let to_right = (((f.mi_cols as i32 - w8 - c) * 8) * 16) >> ss;
+    let spel_left = (4 + ((w8 * 8) >> ss)) << 4;
     let spel_right = spel_left - 16;
-    let row = ((2 * mv.row as i32) >> ss).clamp(to_top - spel_left, to_bottom + spel_right);
+    let spel_top = (4 + ((h8 * 8) >> ss)) << 4;
+    let spel_bottom = spel_top - 16;
+    let row = ((2 * mv.row as i32) >> ss).clamp(to_top - spel_top, to_bottom + spel_bottom);
     let col = ((2 * mv.col as i32) >> ss).clamp(to_left - spel_left, to_right + spel_right);
     (row, col)
 }
@@ -691,9 +918,9 @@ fn clamp_mv(f: &FrameState, b: &Block, mv: Mv, p: usize) -> (i32, i32) {
 /// Number of visible 4x4 columns and rows of plane `p` of the block.
 fn visible(f: &FrameState, b: &Block, p: usize) -> (usize, usize) {
     let ss = (p > 0) as usize;
-    let n4 = (2 << b.bsl) >> ss;
+    let (w4, h4) = ((b.w / 4) >> ss, (b.h / 4) >> ss);
     let (x4, y4) = ((b.c * 2) >> ss, (b.r * 2) >> ss);
-    (n4.min(((f.mi_cols * 2) >> ss) - x4), n4.min(((f.mi_rows * 2) >> ss) - y4))
+    (w4.min(((f.mi_cols * 2) >> ss) - x4), h4.min(((f.mi_rows * 2) >> ss) - y4))
 }
 
 /// Sum of squared errors of the visible part of the outcome.
@@ -739,7 +966,11 @@ fn code_tx(
             s.res[i * size + j] = sr[j] as i32 - pr[j] as i32;
         }
     }
-    txfm::forward(tx, ty, &s.res[..size * size], &mut s.coef[..size * size]);
+    if f.lossless {
+        txfm::forward_wht(&s.res[..16], &mut s.coef[..16]);
+    } else {
+        txfm::forward(tx, ty, &s.res[..size * size], &mut s.coef[..size * size]);
+    }
     let scan = tokens::scan(tx, ty);
     let [dcq, acq] = if p == 0 { f.q.y } else { f.q.uv };
     let inter = o.mi.is_inter();
@@ -771,7 +1002,11 @@ fn code_tx(
             let v = (l.unsigned_abs() as i32 * q) >> shift;
             s.dq[idx] = if l < 0 { -v } else { v };
         }
-        txfm::inverse_add(tx, ty, &s.dq[..size * size], eob, &mut plane.data[d_at..], plane.stride);
+        if f.lossless {
+            txfm::inverse_wht_add(&s.dq[..16], &mut plane.data[d_at..], plane.stride);
+        } else {
+            txfm::inverse_add(tx, ty, &s.dq[..size * size], eob, &mut plane.data[d_at..], plane.stride);
+        }
     }
     let rate = f.tokens.block(tx, ss, inter as usize, scan, levels, ctx0);
     (eob > 0, rate)
@@ -790,24 +1025,24 @@ fn code_residual(f: &FrameState, s: &mut Scratch, o: &mut Outcome, b: &Block) ->
         let ss = (p > 0) as usize;
         let tx = if p > 0 { uv_tx(b.bsize, mi.tx) } else { mi.tx } as usize;
         let step = 1usize << tx;
-        let n4 = (2 << b.bsl) >> ss;
+        let (n4w, n4h) = ((b.w / 4) >> ss, (b.h / 4) >> ss);
         let (w4, h4) = visible(f, b, p);
         let intra = !mi.is_inter();
         let mode = if p == 0 { mi.y_mode } else { mi.uv_mode };
-        let ty = if p == 0 && intra && tx < 3 { MODE_TX_TYPE[mode as usize] } else { 0 };
+        let ty = if p == 0 && intra && tx < 3 && !f.lossless { MODE_TX_TYPE[mode as usize] } else { 0 };
         let (max_x, max_y) = (
             ((f.mi_cols * 8) >> ss) - 1 - ((b.c * 8) >> ss),
             ((f.mi_rows * 8) >> ss) - 1 - ((b.r * 8) >> ss),
         );
-        for y4 in (0..n4).step_by(step) {
-            for x4 in (0..n4).step_by(step) {
+        for y4 in (0..n4h).step_by(step) {
+            for x4 in (0..n4w).step_by(step) {
                 let mut nonzero = 0u8;
                 if x4 < w4 && y4 < h4 {
                     if intra {
                         let plane = &mut o.planes[p];
                         let have_left = x4 > 0 || b.have_left;
                         let have_above = y4 > 0 || b.have_above;
-                        let right = x4 + step < n4;
+                        let right = x4 + step < n4w;
                         let e = predict::edges(plane, x4 * 4, y4 * 4, 4 << tx, max_x, max_y, have_left, have_above, right);
                         let at = plane.at(x4 as isize * 4, y4 as isize * 4);
                         let stride = plane.stride;
@@ -835,9 +1070,10 @@ fn code_residual(f: &FrameState, s: &mut Scratch, o: &mut Outcome, b: &Block) ->
 #[allow(clippy::too_many_arguments)]
 fn encode_intra(f: &FrameState, s: &mut Scratch, o: &mut Outcome, b: &Block, y_mode: u8, uv_mode: u8, tx: u8) {
     o.mi = Mi { bsize: b.bsize, skip: false, tx, y_mode, uv_mode, ref_frame: INTRA_FRAME, mv: Mv::ZERO };
+    o.at = (b.r, b.c);
     fill_apron(f, b, o);
     let (tokens, any) = code_residual(f, s, o, b);
-    let max = max_tx(b.bsize);
+    let max = f.max_tx(b.bsize);
     let skip_ctx = b.around.skip_ctx();
     let mut rate = y_mode_rate(f, b, y_mode)
         + uv_mode_rate(f, y_mode, uv_mode)
@@ -861,37 +1097,39 @@ fn encode_inter(
     s: &mut Scratch,
     o: &mut Outcome,
     b: &Block,
-    last: &Reference,
+    (reference, ref_frame): (&Reference, i8),
     cand: &Candidates,
     mode: u8,
     mv: Mv,
 ) {
-    let max = max_tx(b.bsize);
-    o.mi = Mi { bsize: b.bsize, skip: false, tx: max, y_mode: mode, uv_mode: DC_PRED, ref_frame: LAST_FRAME, mv };
+    let max = f.max_tx(b.bsize);
+    o.mi = Mi { bsize: b.bsize, skip: false, tx: max, y_mode: mode, uv_mode: DC_PRED, ref_frame, mv };
+    o.at = (b.r, b.c);
     for p in 0..3 {
         let ss = (p > 0) as usize;
-        let np = b.n >> ss;
+        let (pw, ph) = (b.w >> ss, b.h >> ss);
         let (x, y) = ((b.c * 8) >> ss, (b.r * 8) >> ss);
         let m = clamp_mv(f, b, mv, p);
         let plane = &mut o.planes[p];
         let at = plane.at(0, 0);
         let stride = plane.stride;
-        predict::inter(&last.pic.planes[p], x, y, np, np, m, &mut plane.data[at..], stride);
+        predict::inter(&reference.pic.planes[p], x, y, pw, ph, m, &mut plane.data[at..], stride);
         let pred = &mut s.pred[p];
-        for row in 0..np {
-            let from = &plane.data[at + row * stride..at + row * stride + np];
-            pred.data[row * pred.stride..row * pred.stride + np].copy_from_slice(from);
+        for row in 0..ph {
+            let from = &plane.data[at + row * stride..at + row * stride + pw];
+            pred.data[row * pred.stride..row * pred.stride + pw].copy_from_slice(from);
         }
     }
     let skip_dist = distortion(f, b, o);
     let mut rate = f.modes.is_inter[b.around.is_inter_ctx()][1]
-        + f.modes.last_ref[b.around.ref_ctx()]
+        + f.modes.reference(&b.around, ref_frame)
         + f.modes.inter_mode[cand.mode_ctx as usize][(mode - NEARESTMV) as usize];
     if mode == NEWMV {
         rate += f.modes.mv(mv, cand.nearest);
     }
     let skip_ctx = b.around.skip_ctx();
-    let skip_cost = f.rd(rate + f.modes.skip[skip_ctx][1], skip_dist);
+    // Lossless frames skip the residual only where there is none.
+    let skip_cost = if f.lossless && skip_dist > 0 { i64::MAX } else { f.rd(rate + f.modes.skip[skip_ctx][1], skip_dist) };
     let (tokens, any) = code_residual(f, s, o, b);
     let coded_cost = if any {
         let tx_rate = f.modes.tx[max as usize][b.around.tx_ctx(max)][max as usize];
@@ -910,13 +1148,14 @@ fn encode_inter(
         nz.fill(0);
     }
     for p in 0..3 {
-        let np = b.n >> (p > 0) as usize;
+        let ss = (p > 0) as usize;
+        let (pw, ph) = (b.w >> ss, b.h >> ss);
         let plane = &mut o.planes[p];
         let at = plane.at(0, 0);
         let pred = &s.pred[p];
-        for row in 0..np {
+        for row in 0..ph {
             let to = at + row * plane.stride;
-            plane.data[to..to + np].copy_from_slice(&pred.data[row * pred.stride..row * pred.stride + np]);
+            plane.data[to..to + pw].copy_from_slice(&pred.data[row * pred.stride..row * pred.stride + pw]);
         }
     }
     o.cost = skip_cost;

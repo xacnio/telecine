@@ -1,6 +1,7 @@
 //! Pictures, the mode info grid and the constants they use.
 
-/// Block sizes used here, as the bitstream numbers them (square only).
+/// Block sizes used here, as the bitstream numbers them: 8x8, then up to
+/// 64x64 with the two halves of each square in between.
 pub(super) const BLOCK_8X8: u8 = 3;
 
 /// Intra modes, then the inter modes.
@@ -15,14 +16,27 @@ pub(super) const NEWMV: u8 = 13;
 /// Reference frames.
 pub(super) const INTRA_FRAME: i8 = 0;
 pub(super) const LAST_FRAME: i8 = 1;
+pub(super) const GOLDEN_FRAME: i8 = 2;
+pub(super) const ALTREF_FRAME: i8 = 3;
 
 /// The transform type each intra mode uses for 4x4 to 16x16 luma.
 pub(super) const MODE_TX_TYPE: [u8; 10] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3];
 
-/// Side of a square block size in 8x8 units, log2.
+/// The shorter side of a block size in 8x8 units, log2.
 #[inline]
 pub(super) fn bsl(bsize: u8) -> usize {
     ((bsize - BLOCK_8X8) / 3) as usize
+}
+
+/// Width and height of a block size in 8x8 units.
+#[inline]
+pub(super) fn dims8(bsize: u8) -> (usize, usize) {
+    let s = 1 << bsl(bsize);
+    match (bsize - BLOCK_8X8) % 3 {
+        0 => (s, s),
+        1 => (s, s * 2),
+        _ => (s * 2, s),
+    }
 }
 
 /// The square block size of `1 << bsl` 8x8 units.

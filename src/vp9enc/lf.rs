@@ -1,6 +1,6 @@
 //! The loop filter, as the decoder applies it after the last block.
 
-use super::frame::{bsl, Mi, SharedPlane};
+use super::frame::{dims8, Mi, SharedPlane};
 use super::write::uv_tx;
 
 /// Filter strength of one level.
@@ -76,8 +76,9 @@ fn superblock(
             let loop_row = ((y >> 3) >> ss) << ss;
             let mi = &grid[loop_row * mi_cols + loop_col];
             let tx = if plane > 0 { uv_tx(mi.bsize, mi.tx) } else { mi.tx } as usize;
-            // Square blocks only: the size in 8x8 units.
-            let mut n8 = 1usize << bsl(mi.bsize);
+            // The block's side across the edge, in 8x8 units.
+            let (w8, h8) = dims8(mi.bsize);
+            let mut n8 = if pass == 0 { w8 } else { h8 };
             if ss == 1 {
                 n8 = n8.max(2);
             }

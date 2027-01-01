@@ -600,7 +600,7 @@ impl VideoOut {
         }
         let _ = (size, rate);
         Err(Error::Unsupported(format!(
-            "no encoder for {:?}: VideoToolbox encodes H.264 and HEVC, the svt-av1 feature AV1, the CPU VP9",
+            "no encoder for {:?}: VideoToolbox encodes H.264 and HEVC, the svt-av1 feature AV1, the CPU VP8 and VP9",
             export.codec
         )))
     }

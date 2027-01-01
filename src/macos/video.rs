@@ -135,6 +135,10 @@ impl Cpu {
                             mux.send(MuxMsg::Video(packet)).map_err(|_| Error::Stopped("the file writer"))?;
                         }
                     }
+                    // The frames the lookahead still holds.
+                    while let Some(packet) = codec.drain()? {
+                        mux.send(MuxMsg::Video(packet)).map_err(|_| Error::Stopped("the file writer"))?;
+                    }
                     Ok(())
                 })();
                 let _ = mux.send(MuxMsg::VideoEnd);

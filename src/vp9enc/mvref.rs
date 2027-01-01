@@ -1,7 +1,7 @@
 //! Motion vector prediction: the candidate list both sides build from the
 //! neighbours, and the mode context it yields.
 
-use super::frame::{Grid, Mi, Mv, INTRA_FRAME};
+use super::frame::{dims8, Grid, Mi, Mv, INTRA_FRAME};
 use super::tables::MV_REF_BLOCKS;
 
 const MV_BORDER: i32 = 128;
@@ -49,9 +49,10 @@ fn clamp(v: i32, lo: i32, hi: i32) -> i32 {
 }
 
 impl<G: Grid + ?Sized> Neighbours<'_, G> {
-    /// `find_mv_refs` then `find_best_ref_mvs` for a block of `bw8` x `bh8`
-    /// 8x8 units without high precision vectors.
-    pub fn candidates(&self, mi_row: usize, mi_col: usize, bsize: u8, bw8: usize, ref_frame: i8) -> Candidates {
+    /// `find_mv_refs` then `find_best_ref_mvs` for a block without high
+    /// precision vectors.
+    pub fn candidates(&self, mi_row: usize, mi_col: usize, bsize: u8, ref_frame: i8) -> Candidates {
+        let (bw8, bh8) = dims8(bsize);
         let mut list = List { mvs: [Mv::ZERO; 2], count: 0 };
         let mut different_ref_found = false;
         let mut counter = 0usize;
@@ -96,7 +97,6 @@ impl<G: Grid + ?Sized> Neighbours<'_, G> {
         if let Some(mi) = prev.filter(|mi| mi.ref_frame > INTRA_FRAME && mi.ref_frame != ref_frame) {
             list.add(mi.mv);
         }
-        let bh8 = bw8;
         let top = -((mi_row as i32 * 8) * 8);
         let bottom = ((self.mi_rows as i32 - bh8 as i32 - mi_row as i32) * 8) * 8;
         let left = -((mi_col as i32 * 8) * 8);

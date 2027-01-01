@@ -23,6 +23,9 @@ pub(crate) struct Rc {
     debt: f64,
     last_q: u8,
     target: f64,
+    /// Bits of a hidden frame still to pay for, and the frames paying.
+    reserve: f64,
+    reserve_frames: usize,
 }
 
 impl Rc {
@@ -48,7 +51,8 @@ impl Rc {
             // Quality 100 is the finest quantizer, 1 the coarsest.
             RateControl::Quality(q) => Mode::Fixed((max * (100 - q.clamp(1, 100) as u32) / 100).max(1) as u8),
             RateControl::ConstantQp(q) => Mode::Fixed((q as u32).clamp(1, max) as u8),
-            RateControl::Lossless => Mode::Fixed(1),
+            // Index 0: lossless for VP9, the finest quantizer for VP8.
+            RateControl::Lossless => Mode::Fixed(0),
         };
         Self {
             mode,
@@ -60,6 +64,8 @@ impl Rc {
             debt: 0.0,
             last_q: 0,
             target: 0.0,
+            reserve: 0.0,
+            reserve_frames: 0,
         }
     }
 
@@ -67,6 +73,14 @@ impl Rc {
     fn qindex_for(&self, step: f64) -> u8 {
         let max = self.steps.len() - 1;
         self.steps.iter().position(|&q| q >= step).unwrap_or(max).clamp(1, max) as u8
+    }
+
+    /// Bits a frame may take on average; none when the quantizer is fixed.
+    pub fn frame_bits(&self) -> f64 {
+        match self.mode {
+            Mode::Rate { avg, .. } => avg,
+            Mode::Fixed(_) => 0.0,
+        }
     }
 
     /// Whether the quantizer follows a bitrate.
@@ -77,6 +91,7 @@ impl Rc {
     /// The quantizer index of the next frame.
     pub fn pick(&mut self, key: bool) -> u8 {
         let (avg, max, window, floor) = match self.mode {
+            Mode::Fixed(0) => return 0,
             Mode::Fixed(q) => {
                 return if key { q - q / 8 } else { q }.max(1);
             }
@@ -86,7 +101,7 @@ impl Rc {
             let boost = (self.keyint / 4.0).clamp(2.0, 8.0);
             (avg * boost - self.debt.max(0.0) / 2.0).clamp(avg, (avg * window / 2.0).max(avg))
         } else {
-            (avg - self.debt / window).clamp(avg * 0.3, (avg * 3.0).min(max))
+            (avg - self.debt / window - self.share()).clamp(avg * 0.3, (avg * 3.0).min(max))
         };
         self.target = target;
         let c = if key { self.key_c } else { self.inter_c };
@@ -108,6 +123,18 @@ impl Rc {
         bits > self.target * 1.6 || bits < self.target * 0.5
     }
 
+    /// Counts the bits of a hidden frame, which takes no time of its own:
+    /// the next `frames` frames pay for them.
+    pub fn spend(&mut self, bits: f64, frames: usize) {
+        self.debt += self.reserve;
+        (self.reserve, self.reserve_frames) = (bits, frames.max(1));
+    }
+
+    /// The part of the hidden frame's bits the next frame pays.
+    fn share(&self) -> f64 {
+        self.reserve / self.reserve_frames.max(1) as f64
+    }
+
     /// Learns from a frame coded at `q` in `bits`.
     pub fn update(&mut self, key: bool, q: u8, bits: f64) {
         let c = bits * self.steps[q as usize];
@@ -122,9 +149,11 @@ impl Rc {
             self.seen_inter = true;
             self.last_q = q;
         }
+        let share = if key { self.reserve } else { self.share() };
+        (self.reserve, self.reserve_frames) = (self.reserve - share, self.reserve_frames.saturating_sub(1));
         if let Mode::Rate { avg, window, .. } = self.mode {
             // Savings past half the buffer are lost, as in a full buffer.
-            self.debt = (self.debt + bits - avg).max(-avg * window / 2.0);
+            self.debt = (self.debt + bits + share - avg).max(-avg * window / 2.0);
         }
     }
 }

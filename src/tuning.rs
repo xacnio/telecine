@@ -25,8 +25,10 @@ pub enum Encoder {
 }
 
 /// Encoder settings beyond the rate. NVENC uses them all; the other encoders
-/// only the CBR buffer, and VP9 the preset too: 5 and up encode it slower
-/// and better. The default is preset 4 with nothing else turned on.
+/// only the CBR buffer, and VP8 and VP9 the preset too: 5 and up encode them
+/// slower and better, VP9 with golden and hidden alternate reference frames
+/// from 15 frames of lookahead. The default is preset 4 with nothing else
+/// turned on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tuning {
     /// Speed against quality, 1 (fastest) to 7 (best), NVENC's P1 to P7.

@@ -48,7 +48,8 @@ pub struct Args {
     /// Encoder: the GPU's, or x264, x265 or SVT-AV1 on the CPU when built in.
     #[arg(long, value_enum, default_value = "gpu")]
     encoder: EncoderArg,
-    /// Preset of the CPU encoders.
+    /// Preset of the CPU encoders; VP8 and VP9 take fast and slower as
+    /// their slower, better speed.
     #[arg(long, value_enum, default_value = "veryfast")]
     preset: PresetArg,
     /// Bitrate in kbit/s: constant, or the average with --max-bitrate.
@@ -505,6 +506,10 @@ fn encode(args: Args) -> Result<()> {
         .container(container)
         .audio_codec(args.audio.into())
         .audio_bitrate_kbps(args.audio_bitrate);
+    if matches!(codec, VideoCodec::Vp8 | VideoCodec::Vp9) {
+        let slow = matches!(args.preset, PresetArg::Fast | PresetArg::Medium | PresetArg::Slow);
+        export = export.tuning(telecine::Tuning { preset: if slow { 5 } else { 4 }, ..Default::default() });
+    }
     if let Some(height) = args.height {
         export = export.max_height(height);
     }

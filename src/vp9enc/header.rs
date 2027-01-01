@@ -10,6 +10,7 @@ use super::probs::{self, Probs};
 /// What the uncompressed header says about a frame.
 pub(super) struct Header {
     pub key: bool,
+    pub show: bool,
     pub width: u32,
     pub height: u32,
     /// Slots the frame is stored in.
@@ -41,7 +42,7 @@ pub(super) fn uncompressed(h: &Header, compressed_len: usize) -> Vec<u8> {
     w.put(0, 2); // profile 0
     w.bit(false); // show_existing_frame
     w.bit(!h.key); // frame_type
-    w.bit(true); // show_frame
+    w.bit(h.show); // show_frame
     w.bit(false); // error_resilient_mode
     if h.key {
         w.put(0x49_83_42, 24);
@@ -51,6 +52,9 @@ pub(super) fn uncompressed(h: &Header, compressed_len: usize) -> Vec<u8> {
         w.put(h.height - 1, 16);
         w.bit(false); // render size as the frame's
     } else {
+        if !h.show {
+            w.bit(false); // intra_only
+        }
         w.put(0, 2); // reset_frame_context
         w.put(h.refresh as u32, 8);
         for &slot in &h.refs {
@@ -88,12 +92,14 @@ pub(super) fn uncompressed(h: &Header, compressed_len: usize) -> Vec<u8> {
 
 /// Writes the compressed header: probability updates that pay for
 /// themselves given `counts`. Returns it and the probabilities after it.
-pub(super) fn compressed(key: bool, counts: &[[u32; 2]], old: &Probs) -> (Vec<u8>, Probs) {
+pub(super) fn compressed(key: bool, lossless: bool, counts: &[[u32; 2]], old: &Probs) -> (Vec<u8>, Probs) {
     let mut w = BoolWriter::new();
     let mut new = old.clone();
-    // TX_MODE_SELECT.
-    w.literal(3, 2);
-    w.literal(1, 1);
+    if !lossless {
+        // TX_MODE_SELECT.
+        w.literal(3, 2);
+        w.literal(1, 1);
+    }
     let mut diff = |w: &mut BoolWriter, range: std::ops::Range<usize>| {
         for i in range {
             match best_update(counts[i], new.0[i]) {
@@ -106,8 +112,10 @@ pub(super) fn compressed(key: bool, counts: &[[u32; 2]], old: &Probs) -> (Vec<u8
             }
         }
     };
-    diff(&mut w, probs::TX8..probs::COEF);
-    for tx in 0..4 {
+    if !lossless {
+        diff(&mut w, probs::TX8..probs::COEF);
+    }
+    for tx in 0..if lossless { 1 } else { 4 } {
         let mut saving = 0i64;
         let mut ids = Vec::with_capacity(432);
         for plane in 0..2 {
