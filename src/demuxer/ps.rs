@@ -6,7 +6,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 
-use super::{Content, Input, Keys, Packet, Stream, Track, TrackKind, Ts};
+use super::lossless::pcm_config;
+use super::{to_hns, Content, Input, Keys, Packet, Stream, Track, TrackKind, Ts};
+use crate::clock::HNS_PER_SEC;
 use crate::codec::AudioCodec;
 use crate::error::Result;
 use crate::subtitle::SubtitleCodec;
@@ -33,6 +35,8 @@ pub(super) struct Ps {
     /// DVD subpicture units being gathered: their bytes, time and where
     /// they started.
     units: HashMap<u16, (Vec<u8>, Option<i64>, u64)>,
+    /// DVD LPCM substreams.
+    lpcm: HashMap<u16, Lpcm>,
     clock: Option<i64>,
     pub changed: bool,
     pub keys: Keys,
@@ -49,6 +53,7 @@ impl Ps {
             bare,
             streams: HashMap::new(),
             units: HashMap::new(),
+            lpcm: HashMap::new(),
             clock: None,
             changed: false,
             keys: Keys::default(),
@@ -63,6 +68,7 @@ impl Ps {
             stream.reset();
         }
         self.units.clear();
+        self.lpcm.clear();
     }
 
     /// Whether enough was read to know the tracks: every stream of a DVD
@@ -172,8 +178,13 @@ impl Ps {
             _ => {
                 let Some(&sub) = payload.first() else { return };
                 match sub {
-                    // AC-3 and its frame count and pointer.
+                    // AC-3 and DTS after their frame count and pointer.
                     0x80..=0x87 => (0xbd00 | sub as u16, Content::Ac3, payload.get(4..).unwrap_or_default()),
+                    0x88..=0x8f => (0xbd00 | sub as u16, Content::Dts, payload.get(4..).unwrap_or_default()),
+                    0xa0..=0xa7 => {
+                        self.lpcm(0xbd00 | sub as u16, payload, pts, at, tracks, queue);
+                        return;
+                    }
                     0x20..=0x3f => (0xbd00 | sub as u16, Content::Subtitles(SubtitleCodec::VobSub), &payload[1..]),
                     // AC-3 with no substream header, as some files keep it.
                     0x0b if payload.get(1) == Some(&0x77) => (0xbd00, Content::Ac3, payload),
@@ -218,12 +229,97 @@ impl Ps {
         self.deliver(id, data, at, tracks, queue);
     }
 
+    /// Takes a DVD LPCM PES payload: a substream header giving the format,
+    /// then big-endian samples, which come out little-endian, 20-bit ones
+    /// as 24-bit.
+    fn lpcm(
+        &mut self,
+        id: u16,
+        payload: &[u8],
+        pts: Option<i64>,
+        at: u64,
+        tracks: &mut Vec<Track>,
+        queue: &mut VecDeque<Packet>,
+    ) {
+        let Some(head) = payload.get(..7) else { return };
+        let bits = [16, 20, 24, 0][(head[5] >> 6) as usize];
+        let rate = [48_000, 96_000, 44_100, 32_000][(head[5] >> 4 & 3) as usize];
+        let channels = (head[5] & 7) as u16 + 1;
+        if bits == 0 {
+            return;
+        }
+        let kept = if bits == 16 { 16 } else { 24 };
+        let kind = TrackKind::Audio { codec: AudioCodec::Pcm, sample_rate: rate, channels };
+        match tracks.iter_mut().find(|t| t.id == id as u32) {
+            Some(track) if track.kind == kind => {}
+            Some(track) => {
+                (track.kind, track.config) = (kind, pcm_config(kept, false));
+                self.changed = true;
+                self.lpcm.remove(&id);
+            }
+            None => {
+                let track = Track {
+                    id: id as u32,
+                    kind,
+                    config: pcm_config(kept, false),
+                    language: None,
+                    audio_start: None,
+                    audio_end: None,
+                };
+                let place = tracks.iter().position(|t| t.id > id as u32).unwrap_or(tracks.len());
+                tracks.insert(place, track);
+                self.changed = true;
+            }
+        }
+        let lpcm = self.lpcm.entry(id).or_default();
+        // 20- and 24-bit samples come in pairs per channel.
+        let group = if bits == 16 { 2 * channels as usize } else { bits as usize * channels as usize * 2 / 8 };
+        let frames = if bits == 16 { 1 } else { 2 };
+        // The time of the first byte: the PES time is the first frame's the
+        // pointer shows, counted from the pointer field's last byte.
+        let first = (u16::from_be_bytes([head[2], head[3]]) as usize + 3).saturating_sub(7);
+        let time = pts.map(|t| {
+            let t = to_hns(Ts::unwrap(&mut self.clock, t), 90_000);
+            t - to_hns(((lpcm.carry.len() + first) / group * frames) as i64, rate)
+        });
+        // Counted on from the samples before unless the PES time drifts off.
+        let next = lpcm.next.filter(|&(base, done)| time.is_none_or(|t| (base + to_hns(done, rate) - t).abs() < HNS_PER_SEC / 50));
+        let (base, done) = match (next, time) {
+            (Some(next), _) => next,
+            (None, Some(t)) => (t, 0),
+            (None, None) => return,
+        };
+        let mut bytes = std::mem::take(&mut lpcm.carry);
+        bytes.extend_from_slice(&payload[7..]);
+        let whole = bytes.len() / group * group;
+        lpcm.carry = bytes.split_off(whole);
+        if whole == 0 {
+            lpcm.next = Some((base, done));
+            return;
+        }
+        let count = (whole / group * frames) as i64;
+        let data = lpcm_samples(&bytes, bits, channels as usize);
+        lpcm.next = Some((base, done + count));
+        let pts = base + to_hns(done, rate);
+        self.keys.note(id as u32, pts, at);
+        queue.push_back(Packet {
+            track: id as u32,
+            data,
+            pts,
+            dts: pts,
+            duration: to_hns(count, rate),
+            keyframe: true,
+            discontinuity: false,
+        });
+    }
+
     /// The stream of track `id`, and its track, made when first seen.
     fn stream(&mut self, id: u16, content: Content, tracks: &mut Vec<Track>) -> &mut Stream {
         if !tracks.iter().any(|t| t.id == id as u32) {
             let kind = match content {
                 Content::Mpeg2Video => TrackKind::Video { codec: VideoCodec::Mpeg2, width: 0, height: 0 },
                 Content::Ac3 => TrackKind::Audio { codec: AudioCodec::Ac3, sample_rate: 0, channels: 0 },
+                Content::Dts => TrackKind::Audio { codec: AudioCodec::Dts, sample_rate: 0, channels: 0 },
                 Content::Subtitles(codec) => TrackKind::Subtitle { codec },
                 _ => TrackKind::Audio { codec: AudioCodec::Mp3, sample_rate: 0, channels: 0 },
             };
@@ -264,6 +360,41 @@ impl Ps {
         }
         let _ = tracks;
     }
+}
+
+/// A DVD LPCM substream being read.
+#[derive(Default)]
+struct Lpcm {
+    /// Bytes of a sample group the last PES cut off.
+    carry: Vec<u8>,
+    /// The time samples are counted from, 100 ns, and how many came since.
+    next: Option<(i64, i64)>,
+}
+
+/// Whole groups of big-endian DVD LPCM samples as little-endian ones: 16-bit
+/// samples one after another, 20- and 24-bit ones in pairs per channel, the
+/// top 16 bits of each sample of the pair first, then their low bits.
+fn lpcm_samples(data: &[u8], bits: u32, channels: usize) -> Vec<u8> {
+    if bits == 16 {
+        return data.as_chunks::<2>().0.iter().flat_map(|&[a, b]| [b, a]).collect();
+    }
+    let count = 2 * channels;
+    let group = count * bits as usize / 8;
+    let mut out = Vec::with_capacity(data.len() / group * count * 3);
+    for g in data.chunks_exact(group) {
+        let (high, low) = g.split_at(count * 2);
+        for i in 0..count {
+            let low = if bits == 24 {
+                low[i]
+            } else {
+                // Two 4-bit parts a byte, the first high.
+                let shift = if i % 2 == 0 { 4 } else { 0 };
+                ((low[i / 2] >> shift) & 0x0f) << 4
+            };
+            out.extend_from_slice(&[low, high[2 * i + 1], high[2 * i]]);
+        }
+    }
+    out
 }
 
 /// The times and payload of a PES packet's body, in either syntax.
@@ -326,4 +457,21 @@ fn mpeg_frames(stream: &mut Stream, data: Vec<u8>) -> Option<Vec<u8>> {
         stream.pts = stream.pts.map(|t| t - ticks);
     }
     (whole > 0).then_some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lpcm_samples;
+
+    #[test]
+    fn lpcm_grouping() {
+        assert_eq!(lpcm_samples(&[1, 2, 3, 4], 16, 2), [2, 1, 4, 3]);
+        let high = [0x11, 0x12, 0x21, 0x22, 0x31, 0x32, 0x41, 0x42];
+        let wide = [&high[..], &[0xa, 0xb, 0xc, 0xd]].concat();
+        let want = [0xa, 0x12, 0x11, 0xb, 0x22, 0x21, 0xc, 0x32, 0x31, 0xd, 0x42, 0x41];
+        assert_eq!(lpcm_samples(&wide, 24, 2), want);
+        let packed = [&high[..], &[0x12, 0x34]].concat();
+        let want = [0x10, 0x12, 0x11, 0x20, 0x22, 0x21, 0x30, 0x32, 0x31, 0x40, 0x42, 0x41];
+        assert_eq!(lpcm_samples(&packed, 20, 2), want);
+    }
 }
