@@ -31,7 +31,7 @@ enum Command {
     /// Shows a file's tracks, length and packets.
     Probe(probe::Args),
     /// Copies a file into another container or streams it, or encodes it again.
-    Convert(convert::Args),
+    Convert(Box<convert::Args>),
     /// Joins files one after another: copied when their tracks match, else
     /// encoded into one size.
     Join(convert::JoinArgs),
@@ -55,7 +55,7 @@ enum Command {
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Probe(args) => probe::run(args),
-        Command::Convert(args) => convert::run(args),
+        Command::Convert(args) => convert::run(*args),
         Command::Join(args) => convert::join(args),
         Command::Split(args) => convert::split(args),
         Command::Repair(args) => convert::repair(args),
@@ -299,7 +299,7 @@ mod tests {
         for (from, to) in [(&gif, &webp), (&webp, &back)] {
             let cli = Cli::try_parse_from(["telecine", "convert", from.to_str().unwrap(), to.to_str().unwrap(), "--quality", "100"]).unwrap();
             let Command::Convert(args) = cli.command else { unreachable!() };
-            convert::run(args).unwrap();
+            convert::run(*args).unwrap();
         }
         assert_eq!(telecine::Animation::open(&webp).unwrap(), animation);
         assert_eq!(telecine::Animation::open(&back).unwrap(), animation);

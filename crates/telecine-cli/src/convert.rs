@@ -96,9 +96,60 @@ pub struct Args {
     /// Brings the audio to this loudness in LUFS, such as -14 or -23.
     #[arg(long, allow_negative_numbers = true)]
     loudness: Option<f64>,
-    /// For a .wav, .flac, .aac or .mp3 output: which audio track to save, from 1.
-    #[arg(long, default_value_t = 1)]
-    audio_track: usize,
+    /// Audio tracks to keep, from 1, such as 2 or 1,3; all by default. For a
+    /// .wav, .flac, .aac or .mp3 output: the one to save, the first by default.
+    #[arg(long, value_delimiter = ',', value_parser = parse_track)]
+    audio_track: Vec<usize>,
+    /// Leaves the audio out.
+    #[arg(long)]
+    no_audio: bool,
+    /// Leaves the video out: the audio alone in .mp4, .mov, .mkv or .webm.
+    #[arg(long)]
+    no_video: bool,
+    /// Frame rate, such as 30 or 30000/1001: frames are dropped or repeated
+    /// by their time.
+    #[arg(long, value_parser = parse_rate)]
+    fps: Option<(u32, u32)>,
+    /// Seconds from one keyframe to the next.
+    #[arg(long, default_value_t = 2.0)]
+    keyframe_interval: f64,
+    /// Plays this many times as fast, 0.25 to 4; the sound keeps its pitch.
+    #[arg(long)]
+    speed: Option<f64>,
+    /// Fades in from black and silence over this many seconds.
+    #[arg(long)]
+    fade_in: Option<f64>,
+    /// Fades out to black and silence over this many seconds at the end.
+    #[arg(long)]
+    fade_out: Option<f64>,
+    /// Mirrors the picture, before --rotate turns it.
+    #[arg(long, value_enum)]
+    flip: Option<FlipArg>,
+    /// Audio gain: decibels such as -6dB or 3dB, or a factor such as 0.5.
+    /// Comes after --loudness; a limiter keeps a gain from clipping.
+    #[arg(long, value_parser = parse_volume, allow_hyphen_values = true)]
+    volume: Option<f32>,
+    /// Mixes the audio down to 1 (mono) or 2 (stereo) channels.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=2))]
+    channels: Option<u16>,
+    /// Resamples the audio to this rate in Hz, such as 44100.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(8_000..=192_000))]
+    sample_rate: Option<u32>,
+    /// Mixes all audio tracks into one, each in its place in time, such as
+    /// a game's sound and a microphone.
+    #[arg(long)]
+    mix_audio: bool,
+    /// Adds the first audio track of this file as one more track, cut to
+    /// the video's length.
+    #[arg(long, conflicts_with = "replace_audio")]
+    add_audio: Option<PathBuf>,
+    /// Uses the first audio track of this file instead of the source's.
+    #[arg(long)]
+    replace_audio: Option<PathBuf>,
+    /// Seconds into the output the added audio starts at; below zero, how
+    /// far into its file the output starts.
+    #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
+    audio_offset: f64,
     #[command(flatten)]
     tags: TagArgs,
 }
@@ -144,6 +195,50 @@ fn parse_tag(text: &str) -> std::result::Result<(String, String), String> {
         Some((key, value)) if !key.trim().is_empty() => Ok((key.trim().to_string(), value.to_string())),
         _ => Err(format!("not a tag: {text} (give key=value)")),
     }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum FlipArg {
+    Horizontal,
+    Vertical,
+}
+
+/// A track number, from 1.
+fn parse_track(text: &str) -> std::result::Result<usize, String> {
+    match text.trim().parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err("give track numbers from 1".into()),
+    }
+}
+
+/// A frame rate: a number or a fraction such as 30000/1001.
+fn parse_rate(text: &str) -> std::result::Result<(u32, u32), String> {
+    let number = |text: &str| text.trim().parse::<u32>().map_err(|e| e.to_string());
+    let (num, den) = match text.split_once('/') {
+        Some((num, den)) => (number(num)?, number(den)?),
+        None => {
+            let fps = text.trim().parse::<f64>().map_err(|e| e.to_string())?;
+            ((fps * 1000.0).round() as u32, 1000)
+        }
+    };
+    if num == 0 || den == 0 || num as f64 / den as f64 > 1000.0 {
+        return Err("give a rate such as 30 or 30000/1001".into());
+    }
+    Ok((num, den))
+}
+
+/// A gain: decibels with dB after them, else a factor.
+fn parse_volume(text: &str) -> std::result::Result<f32, String> {
+    let text = text.trim();
+    let lower = text.to_ascii_lowercase();
+    let gain = match lower.strip_suffix("db") {
+        Some(db) => 10f32.powf(db.trim().parse::<f32>().map_err(|e| e.to_string())? / 20.0),
+        None => text.parse::<f32>().map_err(|e| e.to_string())?,
+    };
+    if !gain.is_finite() || gain < 0.0 {
+        return Err("give decibels such as -6dB, or a factor such as 0.5".into());
+    }
+    Ok(gain)
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -299,7 +394,8 @@ pub fn run(args: Args) -> Result<()> {
     }
     let extension = std::path::Path::new(&args.output).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     if matches!(extension.as_deref(), Some("wav" | "flac" | "aac" | "mp3")) {
-        let stats = telecine::save_audio(&args.input, args.audio_track.max(1) - 1, &args.output)?;
+        let track = args.audio_track.first().copied().unwrap_or(1);
+        let stats = telecine::save_audio(&args.input, track - 1, &args.output)?;
         eprintln!(
             "wrote {:.3} s, {} Hz, {}{}",
             stats.samples as f64 / stats.sample_rate.max(1) as f64,
@@ -316,6 +412,25 @@ pub fn run(args: Args) -> Result<()> {
         let filters = args.crop.is_some() || args.rotate.is_some() || args.watermark.is_some() || args.loudness.is_some();
         if filters {
             return Err("--crop, --rotate, --watermark and --loudness need encoding: leave out --copy".into());
+        }
+        let effects = args.fps.is_some()
+            || args.speed.is_some()
+            || args.fade_in.is_some()
+            || args.fade_out.is_some()
+            || args.flip.is_some()
+            || args.volume.is_some()
+            || args.channels.is_some()
+            || args.sample_rate.is_some()
+            || args.mix_audio
+            || args.add_audio.is_some()
+            || args.replace_audio.is_some();
+        if effects {
+            return Err("--fps, --speed, the fades, --flip, --volume, --channels, --sample-rate and mixing or adding \
+                        audio need encoding: leave out --copy"
+                .into());
+        }
+        if args.no_audio && args.no_video {
+            return Err("--no-audio and --no-video leave nothing".into());
         }
         copy(args, stream)
     } else {
@@ -418,20 +533,44 @@ fn picture(args: &Args) -> Result<()> {
 fn copy(args: Args, stream: bool) -> Result<()> {
     let (mut demuxer, _) = crate::open_input(&args.input, args.hls_height)?;
     let tracks = demuxer.tracks().to_vec();
-    let video = tracks.iter().find(|t| matches!(t.kind, TrackKind::Video { .. }));
-    let video = video.ok_or("copying needs a video track")?.clone();
+    let video = match args.no_video {
+        true => None,
+        false => {
+            let video = tracks.iter().find(|t| matches!(t.kind, TrackKind::Video { .. }));
+            Some(video.ok_or("copying needs a video track; --no-video copies the audio alone")?.clone())
+        }
+    };
+    let sources: Vec<&telecine::Track> = tracks.iter().filter(|t| matches!(t.kind, TrackKind::Audio { .. })).collect();
+    let picked: Vec<&telecine::Track> = match (args.no_audio, args.audio_track.is_empty()) {
+        (true, _) => Vec::new(),
+        (false, true) => sources.clone(),
+        (false, false) => args
+            .audio_track
+            .iter()
+            .map(|&n| {
+                let missing = || format!("no audio track {n}: the input has {}", sources.len());
+                sources.get(n - 1).copied().ok_or_else(missing)
+            })
+            .collect::<std::result::Result<_, _>>()?,
+    };
     let mut audio = Vec::new();
-    for track in tracks.iter().filter(|t| matches!(t.kind, TrackKind::Audio { .. })) {
+    for track in picked {
         match track.kind {
             TrackKind::Audio { sample_rate, .. } if sample_rate > 0 => audio.push(track.clone()),
             _ => eprintln!("leaving out track {} ({}): its format isn't known", track.id, describe(track)),
         }
     }
     let fps = if crate::is_url(&args.input) { None } else { demuxer_fps(&args.input) }.unwrap_or(60);
-    let mut builder = PacketRecorder::builder(&video, audio).fps(fps);
+    let kept: Vec<u32> = video.iter().chain(&audio).map(|t| t.id).collect();
+    let mut builder = match &video {
+        Some(video) => PacketRecorder::builder(video, audio),
+        None => PacketRecorder::audio_builder(audio),
+    }
+    .fps(fps);
     for (key, value) in args.tags.over(demuxer.metadata()) {
         builder = builder.metadata(&key, &value);
     }
+
     let mut edits = false;
     if stream {
         builder = builder.stream(&args.output);
@@ -468,17 +607,20 @@ fn copy(args: Args, stream: bool) -> Result<()> {
     let mut paced: Option<i64> = None;
     let mut written = 0u64;
     let mut last_report = Instant::now();
+    // The track that starts and ends the copy: the video, else any audio.
+    let leads = |track: u32| video.as_ref().map_or(kept.contains(&track), |v| v.id == track);
     while let Some(packet) = demuxer.read()? {
         let origin = *origin.get_or_insert(packet.pts);
         let at = packet.pts - origin;
         if !started {
-            if packet.track == video.id && packet.keyframe && start.is_some_and(|s| at >= s) {
+            let key = packet.keyframe || video.is_none();
+            if leads(packet.track) && key && start.is_some_and(|s| at >= s) {
                 started = true;
             } else {
                 continue;
             }
         }
-        if end.is_some_and(|e| at >= e) && packet.track == video.id {
+        if end.is_some_and(|e| at >= e) && leads(packet.track) {
             break;
         }
         if realtime {
@@ -489,7 +631,7 @@ fn copy(args: Args, stream: bool) -> Result<()> {
             }
         }
         recorder.write(&packet)?;
-        written += 1;
+        written += kept.contains(&packet.track) as u64;
         if last_report.elapsed() > Duration::from_secs(1) {
             last_report = Instant::now();
             eprint!("\r{} packets, {}", written, crate::clock(at));
@@ -588,10 +730,12 @@ fn encode(args: Args) -> Result<()> {
     for (key, value) in args.tags.given() {
         export = export.metadata(&key, &value);
     }
+    export = effects(export, &args);
     if args.start.is_some() || args.end.is_some() {
         export = export.range(args.start.unwrap_or_default()..args.end.unwrap_or(Duration::from_secs(1 << 40)));
     }
     let mut shown = -1;
+    let audio_alone = args.no_video;
     let stats = export.run(|done| {
         let percent = (done * 100.0) as i32;
         if percent != shown {
@@ -600,6 +744,11 @@ fn encode(args: Args) -> Result<()> {
         }
         true
     })?;
+    if audio_alone {
+        let (seconds, megabytes) = (stats.duration.as_secs_f64(), stats.bytes as f64 / 1e6);
+        eprintln!("\rwrote {seconds:.1} s of audio, {megabytes:.1} MB, {:.1}x speed", stats.speed);
+        return Ok(());
+    }
     eprintln!(
         "\rwrote {} frames, {}x{}, {:.1} s, {:.1} MB, {:.1}x speed",
         stats.frames,
@@ -610,6 +759,56 @@ fn encode(args: Args) -> Result<()> {
         stats.speed
     );
     Ok(())
+}
+
+/// The frame rate, speed, fades, flip, audio and track options on `export`.
+fn effects(mut export: telecine::Export, args: &Args) -> telecine::Export {
+    if let Some((num, den)) = args.fps {
+        export = export.frame_rate(num, den);
+    }
+    export = export.keyframe_interval(args.keyframe_interval);
+    if let Some(speed) = args.speed {
+        export = export.speed(speed);
+    }
+    if let Some(secs) = args.fade_in {
+        export = export.fade_in(Duration::from_secs_f64(secs.max(0.0)));
+    }
+    if let Some(secs) = args.fade_out {
+        export = export.fade_out(Duration::from_secs_f64(secs.max(0.0)));
+    }
+    match args.flip {
+        Some(FlipArg::Horizontal) => export = export.flip(telecine::Flip::Horizontal),
+        Some(FlipArg::Vertical) => export = export.flip(telecine::Flip::Vertical),
+        None => {}
+    }
+    if let Some(gain) = args.volume {
+        export = export.volume(gain);
+    }
+    if let Some(channels) = args.channels {
+        export = export.channels(channels);
+    }
+    if let Some(hz) = args.sample_rate {
+        export = export.sample_rate(hz);
+    }
+    if !args.audio_track.is_empty() {
+        export = export.audio_tracks(args.audio_track.iter().map(|n| n - 1));
+    }
+    if args.no_audio {
+        export = export.no_audio();
+    }
+    if args.no_video {
+        export = export.no_video();
+    }
+    if args.mix_audio {
+        export = export.mix_audio();
+    }
+    if let Some(path) = &args.add_audio {
+        export = export.add_audio(path);
+    }
+    if let Some(path) = &args.replace_audio {
+        export = export.replace_audio(path);
+    }
+    export.audio_offset(args.audio_offset)
 }
 
 #[derive(clap::Args)]
@@ -667,6 +866,9 @@ pub struct JoinArgs {
     /// Video decoder for encoding.
     #[arg(long, value_enum, default_value = "auto")]
     decoder: DecoderArg,
+    /// When encoding: seconds from one keyframe to the next.
+    #[arg(long, default_value_t = 2.0)]
+    keyframe_interval: f64,
     #[command(flatten)]
     tags: TagArgs,
 }
@@ -712,7 +914,8 @@ pub fn join(args: JoinArgs) -> Result<()> {
         .decoder(telecine::Decoder::from(args.decoder))
         .rate(rate(args.bitrate, args.max_bitrate, args.quality))
         .audio_codec(args.audio.into())
-        .audio_bitrate_kbps(args.audio_bitrate);
+        .audio_bitrate_kbps(args.audio_bitrate)
+        .keyframe_interval(args.keyframe_interval);
     if matches!(codec, VideoCodec::Vp8 | VideoCodec::Vp9) {
         let slow = matches!(args.preset, PresetArg::Fast | PresetArg::Medium | PresetArg::Slow);
         join = join.tuning(telecine::Tuning { preset: if slow { 5 } else { 4 }, ..Default::default() });
@@ -849,4 +1052,21 @@ pub fn repair(args: RepairArgs) -> Result<()> {
         Repair::Repaired => eprintln!("finished {}", args.file.display()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_rates_and_gains() {
+        assert_eq!(parse_rate("30000/1001"), Ok((30_000, 1001)));
+        assert_eq!(parse_rate("25"), Ok((25_000, 1000)));
+        assert_eq!(parse_rate("23.976"), Ok((23_976, 1000)));
+        assert!(parse_rate("0").is_err() && parse_rate("30/0").is_err());
+        assert!((parse_volume("-6dB").unwrap() - 0.501).abs() < 1e-3);
+        assert!((parse_volume("3 db").unwrap() - 1.413).abs() < 1e-3);
+        assert_eq!(parse_volume("0.5"), Ok(0.5));
+        assert!(parse_volume("-1").is_err());
+    }
 }
