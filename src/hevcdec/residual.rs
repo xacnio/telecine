@@ -10,7 +10,8 @@ use super::tables::*;
 use super::transform;
 
 impl Dec<'_> {
-    /// transform_tree().
+    /// transform_tree(). `parent` holds the chroma cbf flags of the tree
+    /// above, by component and, in 4:2:2, by half.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn transform_tree(
         &mut self,
@@ -23,7 +24,7 @@ impl Dec<'_> {
         log2: u32,
         depth: u32,
         blk: usize,
-        parent: [bool; 2],
+        parent: [[bool; 2]; 2],
     ) -> Result<(), ()> {
         let max_tb = self.sps.log2_min_tb + self.sps.log2_diff_max_min_tb;
         let intra_split = cu.intra && cu.part == Part::NxN;
@@ -33,11 +34,21 @@ impl Dec<'_> {
             let inter_split = self.sps.max_transform_depth_inter == 0 && !cu.intra && cu.part != Part::P2Nx2N && depth == 0;
             log2 > max_tb || (intra_split && depth == 0) || inter_split
         };
-        let mut cbf = parent;
-        if log2 > 2 {
+        let cat = self.cat;
+        let mut cbf = [[false; 2]; 2];
+        if (log2 > 2 && cat != 0) || cat == 3 {
+            let ctx = if depth < 4 { CBF_CHROMA + depth as usize } else { CBF_CHROMA_4 };
             for (k, f) in cbf.iter_mut().enumerate() {
-                *f = (depth == 0 || parent[k]) && c.decision(CBF_CHROMA + (depth as usize).min(3)) == 1;
+                if depth == 0 || parent[k][0] {
+                    f[0] = c.decision(ctx) == 1;
+                    if cat == 2 && (!split || log2 == 3) {
+                        f[1] = c.decision(ctx) == 1;
+                    }
+                }
             }
+        } else if cat != 0 {
+            // Chroma of four 4x4 luma blocks goes with the last of them.
+            cbf = parent;
         }
         if split && log2 > 2 {
             let half = 1usize << (log2 - 1);
@@ -46,7 +57,8 @@ impl Dec<'_> {
             }
             return Ok(());
         }
-        let luma = if cu.intra || depth != 0 || cbf[0] || cbf[1] { c.decision(CBF_LUMA + (depth == 0) as usize) == 1 } else { true };
+        let chroma = cbf.iter().flatten().any(|&f| f);
+        let luma = !(cu.intra || depth != 0 || chroma) || c.decision(CBF_LUMA + (depth == 0) as usize) == 1;
         self.transform_unit(c, cu, x0, y0, xb, yb, log2, blk, luma, cbf)
     }
 
@@ -63,14 +75,22 @@ impl Dec<'_> {
         log2: u32,
         blk: usize,
         luma: bool,
-        cbf: [bool; 2],
+        cbf: [[bool; 2]; 2],
     ) -> Result<(), ()> {
         let size = 1usize << log2;
         let mode = self.block(x0, y0).mode as u32;
+        let cat = self.cat;
+        // The prediction block, for the chroma modes of 4:4:4.
+        let half = cu.size / 2;
+        let part = match cu.part {
+            Part::NxN => ((y0 - cu.y0 >= half) as usize) * 2 + (x0 - cu.x0 >= half) as usize,
+            _ => 0,
+        };
         if cu.intra {
             self.predict(x0, y0, log2, 0, mode);
         }
-        if luma || cbf[0] || cbf[1] {
+        let cbf_chroma = cbf.iter().flatten().any(|&f| f);
+        if luma || cbf_chroma {
             if self.pps.cu_qp_delta && !self.qp_delta_coded {
                 let mut abs = 0;
                 while abs < 5 && c.decision(QP_DELTA + (abs > 0) as usize) == 1 {
@@ -89,25 +109,50 @@ impl Dec<'_> {
                 self.qp_delta_coded = true;
                 self.update_qp();
             }
+            if self.h.cu_chroma_qp_offset && cbf_chroma && !self.bypass && !self.cu_qp_offset_coded {
+                let list = self.pps.rext.chroma_qp_offsets.as_ref().map_or(&[][..], |o| &o.1[..]);
+                let on = c.decision(CHROMA_QP_OFFSET) == 1;
+                let mut idx = 0;
+                if on && list.len() > 1 {
+                    while idx < list.len() - 1 && c.decision(CHROMA_QP_OFFSET_IDX) == 1 {
+                        idx += 1;
+                    }
+                }
+                self.cu_qp_offset = match list.get(idx) {
+                    Some(&(cb, cr)) if on => [cb, cr],
+                    _ => [0, 0],
+                };
+                self.cu_qp_offset_coded = true;
+            }
             if luma {
-                self.residual(c, x0, y0, log2, 0, cu.intra, mode)?;
+                self.residual(c, x0, y0, log2, 0, cu.intra, mode, true, 0)?;
             }
         }
         self.tu_edges(cu, x0, y0, size, luma);
-        let chroma = if log2 > 2 {
-            Some((x0 / 2, y0 / 2, log2 - 1))
+        let (sx, sy) = (self.sx, self.sy);
+        let chroma = if cat == 0 {
+            None
+        } else if log2 > 2 || cat == 3 {
+            Some((x0 >> sx, y0 >> sy, log2 - (cat != 3) as u32))
         } else if blk == 3 {
-            Some((xb / 2, yb / 2, 2))
+            Some((xb >> sx, yb >> sy, 2))
         } else {
             None
         };
         if let Some((xc, yc, log2c)) = chroma {
-            for (k, &coded) in cbf.iter().enumerate() {
-                if cu.intra {
-                    self.predict(xc, yc, log2c, 1 + k, self.chroma_mode);
-                }
-                if coded {
-                    self.residual(c, xc, yc, log2c, 1 + k, cu.intra, self.chroma_mode)?;
+            let chroma_mode = self.chroma_modes[part];
+            let ccp = self.pps.rext.cross_component && luma && (!cu.intra || self.chroma_dm[part]);
+            let halves = if cat == 2 { 2 } else { 1 };
+            for (k, coded) in cbf.iter().enumerate() {
+                let scale = if ccp { cross_component(c, k) } else { 0 };
+                for (t, &coded) in coded.iter().enumerate().take(halves) {
+                    let yt = yc + (t << log2c);
+                    if cu.intra {
+                        self.predict(xc, yt, log2c, 1 + k, chroma_mode);
+                    }
+                    if coded || scale != 0 {
+                        self.residual(c, xc, yt, log2c, 1 + k, cu.intra, chroma_mode, coded, scale)?;
+                    }
                 }
             }
         }
@@ -118,29 +163,29 @@ impl Dec<'_> {
     fn plane(&self, ci: usize) -> (&super::picture::Shared<u16>, usize, usize) {
         match ci {
             0 => (&self.pic.luma, self.pic.width, self.pic.height),
-            1 => (&self.pic.cb, self.pic.width / 2, self.pic.height / 2),
-            _ => (&self.pic.cr, self.pic.width / 2, self.pic.height / 2),
+            1 => (&self.pic.cb, self.pic.cw, self.pic.ch),
+            _ => (&self.pic.cr, self.pic.cw, self.pic.ch),
         }
     }
 
     /// Intra prediction of the `ci` block at `xc`, `yc` in its plane.
     pub(super) fn predict(&mut self, xc: usize, yc: usize, log2: u32, ci: usize, mode: u32) {
         let n = 1usize << log2;
-        let scale = if ci == 0 { 1 } else { 2 };
-        let (xl, yl) = (xc * scale, yc * scale);
-        let unit = 4 / scale;
+        let (sx, sy) = if ci == 0 { (0, 0) } else { (self.sx, self.sy) };
+        let (xl, yl) = (xc << sx, yc << sy);
+        // Availability goes by 4x4 luma blocks.
+        let (ux, uy) = (4 >> sx, 4 >> sy);
         let (buf, stride, height) = self.plane(ci);
         let width = stride;
         let depth = if ci == 0 { self.depth_y } else { self.depth_c };
         let constrained = self.pps.constrained_intra_pred;
         let mut p = [0u16; 4 * 32 + 1];
         let p = &mut p[..4 * n + 1];
-        let mut avail = [false; 4 * 32 / 2 + 1];
-        let units = 4 * n / unit + 1;
-        let avail = &mut avail[..units];
+        let mut avail = [false; 4 * 32 + 1];
+        let avail = &mut avail[..4 * n + 1];
         let ok = |this: &Self, x: isize, y: isize| -> bool {
-            this.available(xl, yl, x * scale as isize, y * scale as isize)
-                && (!constrained || this.block((x * scale as isize) as usize, (y * scale as isize) as usize).flags & INTRA != 0)
+            let (x, y) = (x << sx, y << sy);
+            this.available(xl, yl, x, y) && (!constrained || this.block(x as usize, y as usize).flags & INTRA != 0)
         };
         let read = |at: usize| -> u16 {
             // SAFETY: Samples of this picture's unpublished rows; only this
@@ -148,48 +193,114 @@ impl Dec<'_> {
             unsafe { buf.read(at..at + 1)[0] }
         };
         // Left column, bottom up.
-        let left_units = 2 * n / unit;
-        for k in 0..left_units {
-            let y_top = yc as isize + (2 * n - (k + 1) * unit) as isize;
+        for k in 0..2 * n / uy {
+            let y_top = yc as isize + (2 * n - (k + 1) * uy) as isize;
             if ok(self, xc as isize - 1, y_top) {
-                avail[k] = true;
-                for j in 0..unit {
-                    let y = y_top as usize + unit - 1 - j;
+                for j in 0..uy {
+                    let y = y_top as usize + uy - 1 - j;
+                    avail[k * uy + j] = true;
                     if y < height {
-                        p[k * unit + j] = read(y * stride + xc - 1);
+                        p[k * uy + j] = read(y * stride + xc - 1);
                     }
                 }
             }
         }
         if ok(self, xc as isize - 1, yc as isize - 1) {
-            avail[left_units] = true;
+            avail[2 * n] = true;
             p[2 * n] = read((yc - 1) * stride + xc - 1);
         }
-        for k in 0..left_units {
-            let x0 = xc + k * unit;
+        for k in 0..2 * n / ux {
+            let x0 = xc + k * ux;
             if ok(self, x0 as isize, yc as isize - 1) {
-                avail[left_units + 1 + k] = true;
-                for j in 0..unit {
+                for j in 0..ux {
+                    avail[2 * n + 1 + k * ux + j] = true;
                     if x0 + j < width {
-                        p[2 * n + 1 + k * unit + j] = read((yc - 1) * stride + x0 + j);
+                        p[2 * n + 1 + k * ux + j] = read((yc - 1) * stride + x0 + j);
                     }
                 }
             }
         }
-        intra::substitute(p, avail, unit, depth);
+        intra::substitute(p, avail, depth);
         let end = (yc + n - 1) * stride + xc + n;
         // SAFETY: The block's rows aren't published and no other slice of them lives.
         let out = unsafe { buf.write(yc * stride + xc..end) };
-        intra::predict(p, n, mode, ci == 0, self.sps.strong_intra_smoothing, depth, out, stride);
+        let rext = &self.sps.rext;
+        let tools = intra::Tools {
+            filter: (ci == 0 || self.cat == 3) && !rext.intra_smoothing_disabled,
+            strong: ci == 0 && self.sps.strong_intra_smoothing,
+            edges: ci == 0,
+            angular_edges: ci == 0 && !(rext.implicit_rdpcm && self.bypass),
+        };
+        intra::predict(p, n, mode, tools, depth, out, stride);
     }
 
-    /// residual_coding() of a block at `xc`, `yc` in the plane of `ci`, then
-    /// its reconstruction on the prediction there.
+    /// residual_coding() of a block at `xc`, `yc` in the plane of `ci`
+    /// when `coded`, then its reconstruction on the prediction there, with
+    /// `res_scale` times the luma residual added in cross-component
+    /// prediction.
     #[allow(clippy::too_many_arguments)]
-    fn residual(&mut self, c: &mut Cabac, xc: usize, yc: usize, log2: u32, ci: usize, intra: bool, mode: u32) -> Result<(), ()> {
+    fn residual(
+        &mut self,
+        c: &mut Cabac,
+        xc: usize,
+        yc: usize,
+        log2: u32,
+        ci: usize,
+        intra: bool,
+        mode: u32,
+        coded: bool,
+        res_scale: i32,
+    ) -> Result<(), ()> {
+        let n = 1usize << log2;
+        let depth = if ci > 0 { self.depth_c } else { self.depth_y };
+        if coded {
+            self.coefficients(c, log2, ci, intra, mode)?;
+        } else {
+            self.t.coeffs[..n * n].fill(0);
+        }
+        let res = &mut self.t.coeffs[..n * n];
+        if res_scale != 0 {
+            let (dy, dc) = (self.depth_y, self.depth_c);
+            for (r, &l) in res.iter_mut().zip(&self.t.res_y[..n * n]) {
+                *r += ((res_scale as i64 * (((l as i64) << dc) >> dy)) >> 3) as i32;
+            }
+        }
+        if ci == 0 && self.pps.rext.cross_component {
+            self.t.res_y[..n * n].copy_from_slice(res);
+        }
+        let (buf, stride, _) = self.plane(ci);
+        let max = (1i32 << depth) - 1;
+        for y in 0..n {
+            let at = (yc + y) * stride + xc;
+            // SAFETY: The block's rows aren't published and no other slice of them lives.
+            let row = unsafe { buf.write(at..at + n) };
+            for (o, &r) in row.iter_mut().zip(&self.t.coeffs[y * n..y * n + n]) {
+                *o = (*o as i32 + r).clamp(0, max) as u16;
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses the coefficients of a block and turns them into residuals
+    /// in `t.coeffs` (7.3.8.11, 8.6.2 to 8.6.4, 8.6.8).
+    fn coefficients(&mut self, c: &mut Cabac, log2: u32, ci: usize, intra: bool, mode: u32) -> Result<(), ()> {
         let n = 1usize << log2;
         let chroma = ci > 0;
-        let skip = self.pps.transform_skip && !self.bypass && log2 == 2 && c.decision(TRANSFORM_SKIP + chroma as usize) == 1;
+        let rext = self.sps.rext;
+        let bypass = self.bypass;
+        let skip = self.pps.transform_skip
+            && !bypass
+            && log2 <= self.pps.rext.log2_max_transform_skip_size
+            && c.decision(TRANSFORM_SKIP + chroma as usize) == 1;
+        // Residual DPCM: false horizontal, true vertical.
+        let mut rdpcm = None;
+        if !intra && rext.explicit_rdpcm && (skip || bypass) && c.decision(RDPCM + chroma as usize) == 1 {
+            rdpcm = Some(c.decision(RDPCM_DIR + chroma as usize) == 1);
+        }
+        let explicit = rdpcm.is_some();
+        if intra && rext.implicit_rdpcm && (skip || bypass) && (mode == 10 || mode == 26) {
+            rdpcm = Some(mode == 26);
+        }
         // last_sig_coeff_x/y_prefix and suffix.
         let (offset, shift) = if chroma { (15, log2 - 2) } else { (3 * (log2 as usize - 2) + ((log2 as usize - 1) >> 2), (log2 + 1) >> 2) };
         let max = (log2 << 1) - 1;
@@ -209,7 +320,7 @@ impl Dec<'_> {
                 p as usize
             };
         }
-        let scan = if intra && (log2 == 2 || (log2 == 3 && !chroma)) {
+        let scan = if intra && (log2 == 2 || (log2 == 3 && (!chroma || self.cat == 3))) {
             match mode {
                 6..=14 => 2,
                 22..=30 => 1,
@@ -238,13 +349,17 @@ impl Dec<'_> {
 
         // Dequantisation (8.6.2, 8.6.3).
         let depth = if chroma { self.depth_c } else { self.depth_y };
+        let range = if rext.extended_precision { 15.max(depth + 6) } else { 15 };
+        let (coeff_min, coeff_max) = (-(1i64 << range), (1i64 << range) - 1);
         let qp = self.qp_for(ci);
-        let bd_shift = depth as i32 + log2 as i32 - 5;
+        let bd_shift = depth as i32 + log2 as i32 + 10 - range as i32;
         let lists = self.g.scales.as_ref().filter(|_| self.g.scaling && !(skip && n > 4)).map(|(_, s)| &s.m[log2 as usize - 2][3 * (!intra) as usize + ci]);
         let scale = (LEVEL_SCALE[(qp % 6) as usize] as i64) << (qp / 6);
         let round = 1i64 << (bd_shift - 1);
-        let bypass = self.bypass;
-        let hiding = self.pps.sign_data_hiding && !bypass;
+        let hiding = self.pps.sign_data_hiding && !bypass && !(skip && rdpcm.is_some()) && !explicit;
+        let skip_ctx = rext.transform_skip_context && (skip || bypass);
+        let sb_type = 2 * (!chroma) as usize + (skip || bypass) as usize;
+        let limited = rext.extended_precision.then_some(range);
 
         let coeffs = &mut self.t.coeffs;
         coeffs[..n * n].fill(0);
@@ -279,40 +394,45 @@ impl Dec<'_> {
                     let (xp, yp) = (pos_scan[pos].0 as usize, pos_scan[pos].1 as usize);
                     let (x, y) = (xs * 4 + xp, ys * 4 + yp);
                     if pos > 0 || !infer_dc {
-                        let ctx = if log2 == 2 {
-                            SIG_4X4[(y << 2) + x] as usize
-                        } else if x + y == 0 {
-                            0
+                        let ctx = if skip_ctx {
+                            SIG_SKIP + chroma as usize
                         } else {
-                            let mut s = match prev {
-                                0 => match xp + yp {
-                                    0 => 2,
-                                    1 | 2 => 1,
-                                    _ => 0,
-                                },
-                                1 => match yp {
-                                    0 => 2,
-                                    1 => 1,
-                                    _ => 0,
-                                },
-                                2 => match xp {
-                                    0 => 2,
-                                    1 => 1,
-                                    _ => 0,
-                                },
-                                _ => 2,
-                            };
-                            if !chroma {
-                                if xs + ys > 0 {
-                                    s += 3;
-                                }
-                                s += if log2 == 3 { if scan == 0 { 9 } else { 15 } } else { 21 };
+                            let ctx = if log2 == 2 {
+                                SIG_4X4[(y << 2) + x] as usize
+                            } else if x + y == 0 {
+                                0
                             } else {
-                                s += if log2 == 3 { 9 } else { 12 };
-                            }
-                            s
+                                let mut s = match prev {
+                                    0 => match xp + yp {
+                                        0 => 2,
+                                        1 | 2 => 1,
+                                        _ => 0,
+                                    },
+                                    1 => match yp {
+                                        0 => 2,
+                                        1 => 1,
+                                        _ => 0,
+                                    },
+                                    2 => match xp {
+                                        0 => 2,
+                                        1 => 1,
+                                        _ => 0,
+                                    },
+                                    _ => 2,
+                                };
+                                if !chroma {
+                                    if xs + ys > 0 {
+                                        s += 3;
+                                    }
+                                    s += if log2 == 3 { if scan == 0 { 9 } else { 15 } } else { 21 };
+                                } else {
+                                    s += if log2 == 3 { 9 } else { 12 };
+                                }
+                                s
+                            };
+                            SIG + ctx + if chroma { 27 } else { 0 }
                         };
-                        if c.decision(SIG + ctx + if chroma { 27 } else { 0 }) == 1 {
+                        if c.decision(ctx) == 1 {
                             sig[count] = pos as u8;
                             count += 1;
                             infer_dc = false;
@@ -334,12 +454,16 @@ impl Dec<'_> {
             greater1_ctx = 1;
             let mut level = [1i64; 16];
             let mut first_g1 = None;
+            let mut escape = count > 8;
             let gt1_base = GT1 + if chroma { 16 } else { 0 };
             for (k, lv) in level.iter_mut().enumerate().take(count.min(8)) {
                 let g = c.decision(gt1_base + set * 4 + greater1_ctx as usize) == 1;
                 if g {
                     *lv = 2;
                     greater1_ctx = 0;
+                    if first_g1.is_some() {
+                        escape = true;
+                    }
                     first_g1.get_or_insert(k);
                 } else if greater1_ctx > 0 && greater1_ctx < 3 {
                     greater1_ctx += 1;
@@ -349,22 +473,36 @@ impl Dec<'_> {
                 && c.decision(GT2 + set + if chroma { 4 } else { 0 }) == 1
             {
                 level[k] = 3;
+                escape = true;
             }
             let (first_pos, last_pos_sig) = (sig[count - 1] as isize, sig[0] as isize);
             let hidden = hiding && last_pos_sig - first_pos > 3;
             let sign_count = if hidden { count - 1 } else { count };
+            if escape && rext.cabac_bypass_alignment {
+                c.align();
+            }
             let signs = c.bypass_bits(sign_count as u32);
-            let mut rice = 0u32;
+            let mut rice = if rext.persistent_rice { c.ctx[STAT_COEFF + sb_type] as u32 / 4 } else { 0 };
+            let mut first_remaining = true;
             let mut sum = 0i64;
             for k in 0..count {
                 let base = level[k];
                 let threshold = if k < 8 { if Some(k) == first_g1 { 3 } else { 2 } } else { 1 };
                 let mut abs = base;
                 if base == threshold {
-                    let rem = remaining(c, rice);
+                    let rem = remaining(c, rice, limited);
+                    if rext.persistent_rice && first_remaining {
+                        let stat = &mut c.ctx[STAT_COEFF + sb_type];
+                        if rem >= 3 << (*stat / 4) {
+                            *stat = (*stat + 1).min(64);
+                        } else if 2 * rem < 1 << (*stat / 4) && *stat > 0 {
+                            *stat -= 1;
+                        }
+                    }
+                    first_remaining = false;
                     abs = base + rem;
                     if abs > 3 * (1i64 << rice) {
-                        rice = (rice + 1).min(4);
+                        rice = (rice + 1).min(if rext.persistent_rice { 24 } else { 4 });
                     }
                 }
                 sum += abs;
@@ -379,10 +517,10 @@ impl Dec<'_> {
                 let pos = sig[k] as usize;
                 let (x, y) = (xs * 4 + pos_scan[pos].0 as usize, ys * 4 + pos_scan[pos].1 as usize);
                 let d = if bypass {
-                    v.clamp(-32768, 32767)
+                    v.clamp(coeff_min, coeff_max)
                 } else {
                     let m = lists.map_or(16, |l| l[y * n + x] as i64);
-                    ((v.clamp(-(1 << 24), 1 << 24) * m * scale + round) >> bd_shift).clamp(-32768, 32767)
+                    ((v.clamp(coeff_min, coeff_max) * m * scale + round) >> bd_shift).clamp(coeff_min, coeff_max)
                 };
                 coeffs[y * n + x] = d as i32;
                 max_x = max_x.max(x);
@@ -390,23 +528,40 @@ impl Dec<'_> {
             }
         }
         let res = &mut self.t.coeffs[..n * n];
+        let rotate = rext.transform_skip_rotation && n == 4 && intra && (skip || bypass);
+        if rotate {
+            res.reverse();
+        }
         if !bypass {
+            let shift = (20 - depth as i32).max(if rext.extended_precision { 11 } else { 0 }) as u32;
             if skip {
-                transform::skip(res, log2, depth);
+                transform::skip(res, log2, shift);
             } else {
                 let dst = intra && !chroma && n == 4;
-                transform::inverse(res, log2, dst, depth, max_x + 1, max_y + 1);
+                let clip = (coeff_min as i32, coeff_max as i32);
+                if range > 15 {
+                    transform::inverse_wide(res, log2, dst, shift, clip);
+                } else {
+                    transform::inverse(res, log2, dst, shift, clip, max_x + 1, max_y + 1);
+                }
             }
         }
-        let (buf, stride, _) = self.plane(ci);
-        let max = (1i32 << depth) - 1;
-        for y in 0..n {
-            let at = (yc + y) * stride + xc;
-            // SAFETY: The block's rows aren't published and no other slice of them lives.
-            let row = unsafe { buf.write(at..at + n) };
-            for (o, &r) in row.iter_mut().zip(&self.t.coeffs[y * n..y * n + n]) {
-                *o = (*o as i32 + r).clamp(0, max) as u16;
+        match rdpcm {
+            Some(false) => {
+                for row in res.chunks_exact_mut(n) {
+                    for x in 1..n {
+                        row[x] += row[x - 1];
+                    }
+                }
             }
+            Some(true) => {
+                for y in 1..n {
+                    for x in 0..n {
+                        res[y * n + x] += res[(y - 1) * n + x];
+                    }
+                }
+            }
+            None => {}
         }
         Ok(())
     }
@@ -419,8 +574,9 @@ impl Dec<'_> {
         }
         let offset_c = 6 * (self.depth_c as i32 - 8);
         let extra = if ci == 1 { self.pps.cb_qp_offset + self.h.cb_qp_offset } else { self.pps.cr_qp_offset + self.h.cr_qp_offset };
-        let qpi = (self.qp_y + extra).clamp(-offset_c, 57);
-        chroma_qp(qpi) + offset_c
+        let qpi = (self.qp_y + extra + self.cu_qp_offset[ci - 1]).clamp(-offset_c, 57);
+        let qpc = if self.cat == 1 { chroma_qp(qpi) } else { qpi.min(51) };
+        qpc + offset_c
     }
 
     /// Whether the deblocking filter may cross the edge left of or above `x`, `y` (8.7.2.3).
@@ -455,14 +611,18 @@ impl Dec<'_> {
             return;
         }
         let w4 = self.g.w4;
-        if x0.is_multiple_of(8) && (x0 != cu.x0 || self.edge_allowed(x0, y0, true)) {
+        // The edges of a CTB next to another chain's wait for that chain.
+        let (l, chain) = (self.l, self.chain);
+        let left = x0 == self.ctb_x && x0 > 0 && (l.rs_to_ts[self.ctb_rs - 1] as usize) < chain;
+        let top = y0 == self.ctb_y && y0 > 0 && (l.rs_to_ts[self.ctb_rs - l.wc] as usize) < chain;
+        if x0.is_multiple_of(8) && (x0 != cu.x0 || (!left && self.edge_allowed(x0, y0, true))) {
             for y in (y0..y0 + size).step_by(4) {
                 let bs = self.strength(x0, y, true, true);
                 let at = (y >> 2) * w4 + (x0 >> 2);
                 self.g.bs_v.set(at, self.g.bs_v.get(at).max(bs));
             }
         }
-        if y0.is_multiple_of(8) && (y0 != cu.y0 || self.edge_allowed(x0, y0, false)) {
+        if y0.is_multiple_of(8) && (y0 != cu.y0 || (!top && self.edge_allowed(x0, y0, false))) {
             for x in (x0..x0 + size).step_by(4) {
                 let bs = self.strength(x, y0, false, true);
                 let at = (y0 >> 2) * w4 + (x >> 2);
@@ -471,9 +631,33 @@ impl Dec<'_> {
         }
     }
 
+    /// The strengths of the left or top edge of CTB `rs` as [`Self::tu_edges`]
+    /// finds them, once both sides are decoded.
+    pub(super) fn ctb_edge(&self, rs: usize, vertical: bool) {
+        let (l, g) = (self.l, self.g);
+        let Some(f) = g.filters.get(g.ctb_slice.get(rs) as usize) else { return };
+        let p = if vertical { rs - 1 } else { rs - l.wc };
+        if !f.deblock || (l.tile[rs] != l.tile[p] && !self.pps.loop_filter_across_tiles) {
+            return;
+        }
+        if g.ctb_addr.get(rs) != g.ctb_addr.get(p) && !f.across_slices {
+            return;
+        }
+        let (x0, y0) = ((rs % l.wc) << l.ctb_log2, (rs / l.wc) << l.ctb_log2);
+        if vertical {
+            for y in (y0..(y0 + l.ctb).min(l.height)).step_by(4) {
+                g.bs_v.set((y >> 2) * g.w4 + (x0 >> 2), self.strength(x0, y, true, true));
+            }
+        } else {
+            for x in (x0..(x0 + l.ctb).min(l.width)).step_by(4) {
+                g.bs_h.set((y0 >> 2) * g.w4 + (x >> 2), self.strength(x, y0, false, true));
+            }
+        }
+    }
+
     /// The edges of a coding unit without residuals: one transform block.
     pub(super) fn cu_edges(&mut self, x0: usize, y0: usize, size: usize) {
-        let cu = CuInfo { x0, y0, intra: false, part: Part::P2Nx2N, max_depth: 0 };
+        let cu = CuInfo { x0, y0, size, intra: false, part: Part::P2Nx2N, max_depth: 0 };
         self.tu_edges(&cu, x0, y0, size, false);
     }
 
@@ -574,16 +758,58 @@ pub(super) fn exp_golomb(c: &mut Cabac, mut k: u32) -> u32 {
     value.saturating_add(c.bypass_bits(k.min(31)))
 }
 
-/// coeff_abs_level_remaining (9.3.3.11).
-fn remaining(c: &mut Cabac, rice: u32) -> i64 {
+/// log2_res_scale_abs_plus1 and res_scale_sign_flag of component `k`:
+/// ResScaleVal (7.3.8.12).
+fn cross_component(c: &mut Cabac, k: usize) -> i32 {
+    let mut abs = 0;
+    while abs < 4 && c.decision(RES_SCALE + 4 * k + abs) == 1 {
+        abs += 1;
+    }
+    if abs == 0 {
+        return 0;
+    }
+    let sign = c.decision(RES_SCALE_SIGN + k) as i32;
+    (1 << (abs - 1)) * (1 - 2 * sign)
+}
+
+/// coeff_abs_level_remaining (9.3.3.11): a prefix of at most four ones
+/// in Rice code, then k-th order Exp-Golomb, limited to `limit` bits
+/// (log2TransformRange) with extended precision processing.
+fn remaining(c: &mut Cabac, rice: u32, limit: Option<u32>) -> i64 {
     let mut prefix = 0u32;
-    while prefix < 32 && c.bypass() == 1 {
+    while prefix < 4 && c.bypass() == 1 {
         prefix += 1;
     }
-    if prefix <= 3 {
-        ((prefix << rice) + c.bypass_bits(rice)) as i64
-    } else {
-        let len = (prefix - 3 + rice).min(31);
-        ((((1i64 << (prefix - 3).min(31)) + 2) << rice) + c.bypass_bits(len) as i64).min(1 << 30)
+    if prefix < 4 {
+        return ((prefix as i64) << rice) + read_bits(c, rice) as i64;
     }
+    let k = rice + 1;
+    let (ones, bits) = match limit {
+        Some(range) => {
+            let most = 28u32.saturating_sub(range);
+            let mut ones = 0;
+            while ones < most && c.bypass() == 1 {
+                ones += 1;
+            }
+            (ones, if ones == most { range } else { ones + k })
+        }
+        None => {
+            let mut ones = 0;
+            while ones < 32 && c.bypass() == 1 {
+                ones += 1;
+            }
+            (ones, ones + k)
+        }
+    };
+    let suffix = (((1i64 << ones) - 1) << k) + read_bits(c, bits) as i64;
+    ((4i64 << rice) + suffix).min(1 << 40)
+}
+
+/// `n` bypass bins, first most significant.
+fn read_bits(c: &mut Cabac, n: u32) -> u64 {
+    let mut v = 0u64;
+    for _ in 0..n.min(48) {
+        v = (v << 1) | c.bypass() as u64;
+    }
+    v
 }

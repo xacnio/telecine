@@ -4,7 +4,7 @@
 //! `value` holds ivlOffset with `bits` more stream bits below it, so
 //! renormalising only moves `bits` and the stream is read 32 bits at a time.
 
-use super::tables::{CONTEXTS, INIT, RANGE_LPS, TRANS_LPS};
+use super::tables::{CONTEXTS, INIT, RANGE_LPS, STAT_COEFF, TRANS_LPS};
 
 /// pStateIdx * 2 + valMps of each context.
 pub(super) type Contexts = [u8; CONTEXTS];
@@ -19,6 +19,7 @@ pub(super) fn contexts(init_type: usize, slice_qp: i32) -> Contexts {
         let pre = (((m * qp) >> 4) + n).clamp(1, 126);
         *c = if pre <= 63 { ((63 - pre) << 1) as u8 } else { (((pre - 64) << 1) | 1) as u8 };
     }
+    ctx[STAT_COEFF..].fill(0);
     ctx
 }
 
@@ -143,6 +144,12 @@ impl<'a> Cabac<'a> {
             v = (v << 1) | self.bypass();
         }
         v
+    }
+
+    /// The alignment before bypass bins with cabac_bypass_alignment_enabled_flag.
+    #[inline(always)]
+    pub fn align(&mut self) {
+        self.range = 256;
     }
 
     /// DecodeTerminate.

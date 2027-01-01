@@ -238,6 +238,23 @@ pub(crate) struct Sps {
     pub signal: Signal,
     /// A range extension tool is on (`sps_range_extension()`).
     pub range_extension: bool,
+    pub rext: SpsRange,
+    /// The screen content coding extension is present.
+    pub scc: bool,
+}
+
+/// The flags of `sps_range_extension()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpsRange {
+    pub transform_skip_rotation: bool,
+    pub transform_skip_context: bool,
+    pub implicit_rdpcm: bool,
+    pub explicit_rdpcm: bool,
+    pub extended_precision: bool,
+    pub intra_smoothing_disabled: bool,
+    pub high_precision_offsets: bool,
+    pub persistent_rice: bool,
+    pub cabac_bypass_alignment: bool,
 }
 
 impl Sps {
@@ -428,11 +445,28 @@ pub(crate) fn sps(nal: &[u8]) -> Option<(u32, Sps)> {
     let vui = b.bit() == Some(1);
     let signal = if vui { crate::bitstream::signal(b).unwrap_or_default() } else { Signal::default() };
     // Range extension tools, behind the rest of the VUI.
-    let range_extension = (!vui || vui_rest(b, sub_layers).is_some())
-        && b.bit() == Some(1)
-        && b.bit() == Some(1)
-        && b.bits(7).is_some()
-        && b.bits(9).is_some_and(|tools| tools != 0);
+    let (mut rext, mut scc) = (SpsRange::default(), false);
+    if (!vui || vui_rest(b, sub_layers).is_some()) && b.bit() == Some(1) {
+        let range = b.bit() == Some(1);
+        b.skip(2);
+        scc = b.bit() == Some(1);
+        b.skip(4);
+        if range {
+            let mut flag = || b.bit() == Some(1);
+            rext = SpsRange {
+                transform_skip_rotation: flag(),
+                transform_skip_context: flag(),
+                implicit_rdpcm: flag(),
+                explicit_rdpcm: flag(),
+                extended_precision: flag(),
+                intra_smoothing_disabled: flag(),
+                high_precision_offsets: flag(),
+                persistent_rice: flag(),
+                cabac_bypass_alignment: flag(),
+            };
+        }
+    }
+    let range_extension = rext != SpsRange::default();
     let sps = Sps {
         chroma_format,
         separate_planes,
@@ -461,6 +495,8 @@ pub(crate) fn sps(nal: &[u8]) -> Option<(u32, Sps)> {
         strong_intra_smoothing,
         signal,
         range_extension,
+        rext,
+        scc,
     };
     Some((id, sps))
 }
@@ -506,6 +542,20 @@ pub(crate) struct Pps {
     pub slice_header_extension: bool,
     /// A range extension tool is on (`pps_range_extension()`).
     pub range_extension: bool,
+    pub rext: PpsRange,
+    /// The screen content coding extension is present.
+    pub scc: bool,
+}
+
+/// What `pps_range_extension()` codes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PpsRange {
+    pub log2_max_transform_skip_size: u32,
+    pub cross_component: bool,
+    /// `diff_cu_chroma_qp_offset_depth` and the Cb and Cr offsets, when on.
+    pub chroma_qp_offsets: Option<(u32, Vec<(i32, i32)>)>,
+    pub log2_sao_offset_scale_luma: u32,
+    pub log2_sao_offset_scale_chroma: u32,
 }
 
 /// `(id, set)` of a PPS NAL unit.
@@ -568,16 +618,29 @@ pub(crate) fn pps(nal: &[u8]) -> Option<(u32, Pps)> {
     p.lists_modification = b.bit()? == 1;
     p.log2_parallel_merge_level = b.ue_max(4)? + 2;
     p.slice_header_extension = b.bit()? == 1;
-    if b.bit() == Some(1) && b.bit() == Some(1) {
-        b.skip(3 + 4);
-        let skip_size = if p.transform_skip { b.ue().unwrap_or(0) } else { 0 };
-        let cross_component = b.bit().unwrap_or(0) == 1;
-        let offset_list = b.bit().unwrap_or(0) == 1;
-        p.range_extension = skip_size != 0 || cross_component || offset_list;
-        if !offset_list {
-            p.range_extension |= b.ue().unwrap_or(0) != 0 || b.ue().unwrap_or(0) != 0;
+    p.rext.log2_max_transform_skip_size = 2;
+    if b.bit() == Some(1) {
+        let range = b.bit() == Some(1);
+        b.skip(2);
+        p.scc = b.bit() == Some(1);
+        b.skip(4);
+        if range {
+            let r = &mut p.rext;
+            if p.transform_skip {
+                r.log2_max_transform_skip_size = b.ue_max(3)? + 2;
+            }
+            r.cross_component = b.bit()? == 1;
+            if b.bit()? == 1 {
+                let depth = b.ue_max(3)?;
+                let count = b.ue_max(5)? + 1;
+                let list = (0..count).map(|_| Some((b.se()?, b.se()?))).collect::<Option<_>>()?;
+                r.chroma_qp_offsets = Some((depth, list));
+            }
+            r.log2_sao_offset_scale_luma = b.ue_max(6)?;
+            r.log2_sao_offset_scale_chroma = b.ue_max(6)?;
         }
     }
+    p.range_extension = p.rext != PpsRange { log2_max_transform_skip_size: 2, ..Default::default() };
     Some((id, p))
 }
 
@@ -644,6 +707,8 @@ pub(crate) struct Slice {
     pub qp_delta: i32,
     pub cb_qp_offset: i32,
     pub cr_qp_offset: i32,
+    /// `cu_chroma_qp_offset_enabled_flag`.
+    pub cu_chroma_qp_offset: bool,
     pub deblocking_disabled: bool,
     pub beta_offset_div2: i32,
     pub tc_offset_div2: i32,
@@ -778,6 +843,9 @@ pub(crate) fn slice(nal: &[u8], sps: &Sps, pps: &Pps, previous: Option<&Slice>) 
         if pps.slice_chroma_qp_offsets {
             slice.cb_qp_offset = b.se()?;
             slice.cr_qp_offset = b.se()?;
+        }
+        if pps.rext.chroma_qp_offsets.is_some() {
+            slice.cu_chroma_qp_offset = b.bit()? == 1;
         }
         let overridden = pps.deblocking_override && b.bit()? == 1;
         (slice.deblocking_disabled, slice.beta_offset_div2, slice.tc_offset_div2) =

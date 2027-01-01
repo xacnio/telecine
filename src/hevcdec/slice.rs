@@ -3,7 +3,7 @@
 //! reconstruction, with the in-loop filters following row by row.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::cabac::{self, Cabac, Contexts};
@@ -224,6 +224,28 @@ impl<T: Copy> Cells<T> {
     }
 }
 
+/// SliceAddrRs of each CTB, which threads decoding other tiles or slices
+/// of the picture may look at while it is written.
+#[derive(Default)]
+pub(super) struct Addrs(Vec<AtomicI32>);
+
+impl Addrs {
+    fn reset(&mut self, len: usize, value: i32) {
+        self.0.clear();
+        self.0.resize_with(len, || AtomicI32::new(value));
+    }
+
+    #[inline(always)]
+    pub fn get(&self, i: usize) -> i32 {
+        self.0[i].load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub fn set(&self, i: usize, value: i32) {
+        self.0[i].store(value, Ordering::Relaxed)
+    }
+}
+
 /// What the threads decoding a picture share.
 #[derive(Default)]
 pub(super) struct Grid {
@@ -236,7 +258,7 @@ pub(super) struct Grid {
     /// Slice segment index of each CTB, `u16::MAX` before it is decoded.
     pub ctb_slice: Cells<u16>,
     /// SliceAddrRs of each CTB, -1 before it is decoded.
-    pub ctb_addr: Cells<i32>,
+    pub ctb_addr: Addrs,
     pub sao: Cells<Sao>,
     pub filters: Vec<SliceFilter>,
     pub scales: Option<(hevc::ScalingLists, Box<Scales>)>,
@@ -249,11 +271,18 @@ pub(super) struct Local {
     pub mc: inter::Buffers,
     pub pred: [Vec<i16>; 2],
     pub coeffs: Vec<i32>,
+    /// The luma residual, for cross-component prediction.
+    pub res_y: Vec<i32>,
 }
 
 impl Default for Local {
     fn default() -> Self {
-        Self { mc: Default::default(), pred: [vec![0; 64 * 64], vec![0; 64 * 64]], coeffs: vec![0; 32 * 32] }
+        Self {
+            mc: Default::default(),
+            pred: [vec![0; 64 * 64], vec![0; 64 * 64]],
+            coeffs: vec![0; 32 * 32],
+            res_y: vec![0; 32 * 32],
+        }
     }
 }
 
@@ -280,30 +309,56 @@ pub(super) struct Scratch {
     helpers: Vec<Local>,
 }
 
-/// How far each CTB row of a picture decoded by rows in parallel has come.
+/// How far each CTB row of a picture decoded by rows, tiles or slices in
+/// parallel has come.
 struct Rows {
     /// CTBs done in each row.
     done: Vec<AtomicUsize>,
     /// The contexts after each row's second CTB.
     contexts: Vec<Mutex<Option<Contexts>>>,
+    /// Chains of CTBs finished, when the picture is decoded by chains.
+    finished: AtomicUsize,
     lock: Mutex<()>,
     changed: Condvar,
 }
 
 impl Rows {
+    fn new(hc: usize) -> Self {
+        Self {
+            done: (0..hc).map(|_| AtomicUsize::new(0)).collect(),
+            contexts: (0..hc).map(|_| Mutex::new(None)).collect(),
+            finished: AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            changed: Condvar::new(),
+        }
+    }
+
     fn set(&self, row: usize, done: usize) {
         self.done[row].store(done, Ordering::Release);
+        self.notify();
+    }
+
+    fn add(&self, row: usize) {
+        self.done[row].fetch_add(1, Ordering::Release);
+        self.notify();
+    }
+
+    fn notify(&self) {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.changed.notify_all();
     }
 
     /// Waits until `row` has `count` CTBs done.
     fn wait(&self, row: usize, count: usize) {
-        if self.done[row].load(Ordering::Acquire) >= count {
+        self.wait_for(|| self.done[row].load(Ordering::Acquire) >= count);
+    }
+
+    fn wait_for(&self, ready: impl Fn() -> bool) {
+        if ready() {
             return;
         }
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        while self.done[row].load(Ordering::Acquire) < count {
+        while !ready() {
             guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -320,10 +375,10 @@ impl Scales {
         for (size, lists) in m.iter_mut().enumerate() {
             let n = 4usize << size;
             for (matrix, out) in lists.iter_mut().enumerate() {
-                // 32x32 chroma matrices take the 16x16 ones' place in 4:2:0.
-                let coded = if size == 3 { matrix - matrix % 3 } else { matrix };
+                // 32x32 chroma matrices (4:4:4 only) are the 16x16 ones' lists.
+                let (size_c, coded) = if size == 3 && matrix % 3 != 0 { (2, matrix) } else { (size, matrix) };
                 *out = vec![0; n * n];
-                let list = &l.lists[size][coded];
+                let list = &l.lists[size_c][coded];
                 if size == 0 {
                     for (i, &(x, y)) in SCAN4[0].iter().enumerate() {
                         out[y as usize * 4 + x as usize] = list[i];
@@ -339,7 +394,7 @@ impl Scales {
                     }
                 }
                 if size >= 2 {
-                    out[0] = l.dc[size - 2][coded];
+                    out[0] = l.dc[size_c - 2][coded];
                 }
             }
         }
@@ -409,6 +464,8 @@ pub(super) fn decode_picture(job: &PictureJob, s: &mut Scratch) {
 
     if by_rows(job, l) {
         decode_rows(job, l, s);
+    } else if let Some(chains) = chains(job, l) {
+        decode_chains(job, l, s, &chains);
     } else {
         let mut previous_addr = -1;
         for (index, slice) in job.slices.iter().enumerate() {
@@ -417,7 +474,7 @@ pub(super) fn decode_picture(job: &PictureJob, s: &mut Scratch) {
             previous_addr = addr;
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut d = Dec::new(job, l, &s.g, &mut s.t, Some(&mut s.seq), None, index, addr);
-                let _ = d.slice();
+                let _ = d.slice(None);
             }));
             if run.is_err() {
                 break;
@@ -450,12 +507,7 @@ fn by_rows(job: &PictureJob, l: &Layout) -> bool {
 /// complete.
 fn decode_rows(job: &PictureJob, l: &Layout, s: &mut Scratch) {
     let threads = job.row_threads.min(l.hc);
-    let rows = Rows {
-        done: (0..l.hc).map(|_| AtomicUsize::new(0)).collect(),
-        contexts: (0..l.hc).map(|_| Mutex::new(None)).collect(),
-        lock: Mutex::new(()),
-        changed: Condvar::new(),
-    };
+    let rows = Rows::new(l.hc);
     if s.helpers.len() < threads {
         s.helpers.resize_with(threads, Local::default);
     }
@@ -489,30 +541,193 @@ fn decode_rows(job: &PictureJob, l: &Layout, s: &mut Scratch) {
     });
 }
 
+/// Part of a slice segment one thread decodes: the segment, its
+/// SliceAddrRs, the tile start it begins at if not the segment's own start,
+/// with where its substream begins, and the CTB in tile scan it stops at.
+struct Run {
+    index: usize,
+    addr: i32,
+    from: Option<(usize, usize)>,
+    limit: usize,
+}
+
+/// CTBs that don't depend on others of the picture: runs of segments from
+/// a tile start or an independent slice segment on, with the CTB in tile
+/// scan each chain starts at.
+struct Chain {
+    start: usize,
+    runs: Vec<Run>,
+}
+
+/// The chains of a picture of several tiles or slices that threads can
+/// decode side by side, or `None` when there is one chain, no threads to
+/// spare or the segments are out of order.
+fn chains(job: &PictureJob, l: &Layout) -> Option<Vec<Chain>> {
+    if job.row_threads < 2 || (job.slices.len() < 2 && !job.pps.tiles) {
+        return None;
+    }
+    let total = l.wc * l.hc;
+    let mut starts = Vec::with_capacity(job.slices.len());
+    for slice in &job.slices {
+        let rs = slice.header.address as usize;
+        let ts = *l.rs_to_ts.get(rs)? as usize;
+        if starts.last().is_some_and(|&last| ts <= last) {
+            return None;
+        }
+        starts.push(ts);
+    }
+    let tile_start = |ts: usize| ts == 0 || l.tile[l.ts_to_rs[ts] as usize] != l.tile[l.ts_to_rs[ts - 1] as usize];
+    let row_start = |ts: usize| {
+        let x = l.ts_to_rs[ts] as usize % l.wc;
+        job.pps.entropy_sync && x == l.tile_x0[x] as usize
+    };
+    let mut chains: Vec<Chain> = Vec::new();
+    let mut previous_addr = -1;
+    for (index, slice) in job.slices.iter().enumerate() {
+        let h = &slice.header;
+        let addr = if h.dependent && previous_addr >= 0 { previous_addr } else { h.address as i32 };
+        previous_addr = addr;
+        let (begin, end) = (starts[index], starts.get(index + 1).copied().unwrap_or(total));
+        // Where the segment's pieces begin: its start, then each tile start
+        // its substreams reach.
+        let mut pieces = vec![(begin, None)];
+        let mut substream = 0;
+        for ts in begin + 1..end {
+            if tile_start(ts) || row_start(ts) {
+                substream += 1;
+                let Some(&at) = slice.substreams.get(substream) else { break };
+                if tile_start(ts) {
+                    pieces.push((ts, Some((ts, at))));
+                }
+            }
+        }
+        for (i, &(ts, from)) in pieces.iter().enumerate() {
+            let limit = pieces.get(i + 1).map_or(end, |p| p.0);
+            let run = Run { index, addr, from, limit };
+            match chains.last_mut() {
+                Some(chain) if from.is_none() && h.dependent && !tile_start(ts) => chain.runs.push(run),
+                _ => chains.push(Chain { start: ts, runs: vec![run] }),
+            }
+        }
+    }
+    (chains.len() > 1).then_some(chains)
+}
+
+/// Decodes the [`chains`] of a picture on helper threads, the first ones
+/// first, and filters rows here as they complete.
+fn decode_chains(job: &PictureJob, l: &Layout, s: &mut Scratch, chains: &[Chain]) {
+    let threads = job.row_threads.min(chains.len());
+    let rows = Rows::new(l.hc);
+    let next = AtomicUsize::new(0);
+    // The chain of each CTB in tile scan, by where it starts.
+    let mut chain_of = vec![0u32; l.wc * l.hc];
+    for (i, chain) in chains.iter().enumerate() {
+        let end = chains.get(i + 1).map_or(chain_of.len(), |c| c.start);
+        chain_of[chain.start..end].fill(chain.start as u32);
+    }
+    if s.helpers.len() < threads {
+        s.helpers.resize_with(threads, Local::default);
+    }
+    let (g, seq, helpers) = (&s.g, &mut s.seq, &mut s.helpers[..threads]);
+    let mut fixed = 0;
+    std::thread::scope(|scope| {
+        let mut spawned = 0;
+        for (i, t) in helpers.iter_mut().enumerate() {
+            let (rows, next) = (&rows, &next);
+            let work = move || {
+                loop {
+                    let n = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(chain) = chains.get(n) else { break };
+                    let mut own = Seq::default();
+                    for run in &chain.runs {
+                        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let mut d = Dec::new(job, l, g, t, Some(&mut own), Some(rows), run.index, run.addr);
+                            d.limit = run.limit;
+                            d.chain = chain.start;
+                            let _ = d.slice(run.from);
+                        }));
+                        if decoded.is_err() {
+                            break;
+                        }
+                    }
+                    rows.finished.fetch_add(1, Ordering::Release);
+                    rows.notify();
+                }
+            };
+            if std::thread::Builder::new().name(format!("hevc decode tiles {i}")).spawn_scoped(scope, work).is_ok() {
+                spawned += 1;
+            }
+        }
+        if spawned == 0 {
+            // Left to be concealed.
+            rows.finished.store(chains.len(), Ordering::Release);
+        }
+        let mut complete = 0;
+        loop {
+            let all = || rows.finished.load(Ordering::Acquire) >= chains.len();
+            rows.wait_for(|| complete >= l.hc || rows.done[complete].load(Ordering::Acquire) >= l.wc || all());
+            while complete < l.hc && rows.done[complete].load(Ordering::Acquire) >= l.wc {
+                complete += 1;
+            }
+            chain_edges(job, l, g, &mut s.t, &chain_of, fixed..complete);
+            fixed = complete;
+            filter::rows_decoded(job, l, g, &mut seq.filter, complete);
+            if complete >= l.hc || all() {
+                break;
+            }
+        }
+    });
+    chain_edges(job, l, g, &mut s.t, &chain_of, fixed..l.hc);
+}
+
+/// Finds the strengths of the CTB edges in `rows` whose other side another
+/// chain decoded, which the thread decoding the CTB left alone.
+fn chain_edges(job: &PictureJob, l: &Layout, g: &Grid, t: &mut Local, chain_of: &[u32], rows: std::ops::Range<usize>) {
+    if rows.is_empty() {
+        return;
+    }
+    let d = Dec::new(job, l, g, t, None, None, 0, 0);
+    for rs in rows.start * l.wc..rows.end * l.wc {
+        let chain = chain_of[l.rs_to_ts[rs] as usize] as usize;
+        let (x, y) = (rs % l.wc, rs / l.wc);
+        if x > 0 && (l.rs_to_ts[rs - 1] as usize) < chain {
+            d.ctb_edge(rs, true);
+        }
+        if y > 0 && (l.rs_to_ts[rs - l.wc] as usize) < chain {
+            d.ctb_edge(rs, false);
+        }
+    }
+}
+
 /// Fills the CTBs no slice decoded from the fallback picture, or grey.
 fn conceal(job: &PictureJob, l: &Layout, g: &Grid) {
     let pic = &*job.pic;
     let depth = job.sps.bit_depth_luma;
     let depth_c = job.sps.bit_depth_chroma;
-    let fallback = job.fallback.as_ref().filter(|f| f.width == pic.width && f.height == pic.height);
+    let same = |f: &&Arc<Picture>| f.width == pic.width && f.height == pic.height && f.chroma == pic.chroma;
+    let fallback = job.fallback.as_ref().filter(same);
     if let Some(f) = fallback {
         f.wait(f.height);
     }
+    let c = pic.chroma;
+    let planes = if c.planes { 3 } else { 1 };
     for rs in 0..l.wc * l.hc {
         if g.ctb_slice.get(rs) != u16::MAX {
             continue;
         }
         let (x0, y0) = ((rs % l.wc) * l.ctb, (rs / l.wc) * l.ctb);
         let (x1, y1) = ((x0 + l.ctb).min(pic.width), (y0 + l.ctb).min(pic.height));
-        for (plane, scale, grey) in [(0, 1, 1u16 << (depth - 1)), (1, 2, 1 << (depth_c - 1)), (2, 2, 1 << (depth_c - 1))] {
+        for plane in 0..planes {
+            let grey = if plane == 0 { 1u16 << (depth - 1) } else { 1 << (depth_c - 1) };
+            let (sx, sy) = if plane == 0 { (0, 0) } else { (c.sx, c.sy) };
             let (buf, source) = match plane {
                 0 => (&pic.luma, fallback.map(|f| &f.luma)),
                 1 => (&pic.cb, fallback.map(|f| &f.cb)),
                 _ => (&pic.cr, fallback.map(|f| &f.cr)),
             };
-            let stride = pic.width / scale;
-            for y in y0 / scale..y1 / scale {
-                let range = y * stride + x0 / scale..y * stride + x1 / scale;
+            let stride = pic.width >> sx;
+            for y in y0 >> sy..y1 >> sy {
+                let range = y * stride + (x0 >> sx)..y * stride + (x1 >> sx);
                 // SAFETY: These rows aren't published yet; the fallback's are final.
                 let row = unsafe { buf.write(range.clone()) };
                 match source {
@@ -546,6 +761,10 @@ pub(super) struct Dec<'a> {
     seq: Option<&'a mut Seq>,
     /// Progress of the rows when they are decoded in parallel.
     rows: Option<&'a Rows>,
+    /// The CTBs this segment may decode end at this one in tile scan; the
+    /// chain of CTBs it is part of starts at `chain`.
+    limit: usize,
+    pub chain: usize,
     pub index: usize,
     /// SliceAddrRs.
     pub addr: i32,
@@ -570,9 +789,19 @@ pub(super) struct Dec<'a> {
     pub weights: Option<[Vec<[Weight; 3]>; 2]>,
     /// Whether no reference comes after the picture (NoBackwardPredFlag).
     pub no_backward: bool,
-    /// IntraPredModeC of the current CU.
-    pub chroma_mode: u32,
+    /// IntraPredModeC of the current CU, by prediction block in 4:4:4.
+    pub chroma_modes: [u32; 4],
+    /// Whether intra_chroma_pred_mode is 4 for each.
+    pub chroma_dm: [bool; 4],
     pub bypass: bool,
+    /// ChromaArrayType, and log2 of SubWidthC and SubHeightC.
+    pub cat: u32,
+    pub sx: u32,
+    pub sy: u32,
+    /// CuQpOffsetCb and CuQpOffsetCr, and IsCuChromaQpOffsetCoded.
+    pub cu_qp_offset: [i32; 2],
+    pub cu_qp_offset_coded: bool,
+    pub log2_chroma_qg: u32,
 }
 
 impl<'a> Dec<'a> {
@@ -600,7 +829,9 @@ impl<'a> Dec<'a> {
         };
         let weights = h.weights.as_ref().map(|w| {
             let chroma_log2 = (w.luma_log2_denom as i32 + w.delta_chroma_log2_denom).clamp(0, 7) as u32;
-            let (sy, sc) = (depth_y - 8, depth_c - 8);
+            let high = sps.rext.high_precision_offsets;
+            let (sy, sc) = if high { (0, 0) } else { (depth_y - 8, depth_c - 8) };
+            let half = if high { 1 << (depth_c - 1) } else { 128 };
             [0, 1].map(|list| {
                 (0..slice.lists[list].len())
                     .map(|i| {
@@ -609,7 +840,7 @@ impl<'a> Dec<'a> {
                         let chroma = w.chroma.get(list).and_then(|v| v.get(i)).copied().unwrap_or([(0, 0); 2]);
                         let [cb, cr] = chroma.map(|(dw, doff)| {
                             let weight = (1 << chroma_log2) + dw;
-                            let o = (128 + doff - ((128 * weight) >> chroma_log2)).clamp(-128, 127);
+                            let o = (half + doff - ((half * weight) >> chroma_log2)).clamp(-half, half - 1);
                             Weight { w: weight, o: o << sc, log2: chroma_log2 }
                         });
                         [luma, cb, cr]
@@ -620,6 +851,9 @@ impl<'a> Dec<'a> {
         let poc = job.pic.poc;
         let no_backward = slice.lists.iter().flatten().all(|r| r.poc <= poc);
         let log2_qg = (l.ctb_log2).saturating_sub(pps.diff_cu_qp_delta_depth);
+        let chroma = job.pic.chroma;
+        let cat = if chroma.planes { sps.chroma_format } else { 0 };
+        let log2_chroma_qg = l.ctb_log2.saturating_sub(pps.rext.chroma_qp_offsets.as_ref().map_or(0, |o| o.0));
         Self {
             job,
             slice,
@@ -632,6 +866,8 @@ impl<'a> Dec<'a> {
             t,
             seq,
             rows,
+            limit: l.wc * l.hc,
+            chain: 0,
             index,
             addr,
             slice_qp,
@@ -652,7 +888,14 @@ impl<'a> Dec<'a> {
             ctb_y: 0,
             weights,
             no_backward,
-            chroma_mode: 0,
+            chroma_modes: [0; 4],
+            chroma_dm: [false; 4],
+            cat,
+            sx: chroma.sx,
+            sy: chroma.sy,
+            cu_qp_offset: [0; 2],
+            cu_qp_offset_coded: false,
+            log2_chroma_qg,
         }
     }
 
@@ -673,7 +916,7 @@ impl<'a> Dec<'a> {
             return false;
         }
         let ctb = self.l.ctb_of(xn, yn);
-        self.g.ctb_addr.get(ctb) == self.addr && self.l.tile[ctb] == self.l.tile[self.ctb_rs]
+        self.l.tile[ctb] == self.l.tile[self.ctb_rs] && self.g.ctb_addr.get(ctb) == self.addr
     }
 
     /// Motion of the 4x4 block at luma `x`, `y` of this picture.
@@ -696,8 +939,9 @@ impl<'a> Dec<'a> {
         }
     }
 
-    /// The slice segment's CTUs (7.3.8.1).
-    fn slice(&mut self) -> Result<(), ()> {
+    /// The slice segment's CTUs (7.3.8.1), or those from `from`: a tile
+    /// start in it, with where its substream begins.
+    fn slice(&mut self, from: Option<(usize, usize)>) -> Result<(), ()> {
         let l = self.l;
         let total = l.wc * l.hc;
         let first_rs = self.h.address as usize;
@@ -705,11 +949,12 @@ impl<'a> Dec<'a> {
             return bad();
         }
         let data = &self.slice.data[..];
-        let mut ts = l.rs_to_ts[first_rs] as usize;
+        let (mut ts, start) = from.unwrap_or((l.rs_to_ts[first_rs] as usize, self.slice.start));
         let fresh = cabac::contexts(self.init_type, self.slice_qp);
-        let mut c = Cabac::new(data, self.slice.start, fresh);
+        let mut c = Cabac::new(data, start, fresh);
         let mut first = true;
-        if self.h.dependent
+        if from.is_none()
+            && self.h.dependent
             && let Some((_, qp)) = self.seq.as_ref().and_then(|s| s.dependent)
         {
             self.last_qp = qp;
@@ -778,13 +1023,21 @@ impl<'a> Dec<'a> {
             if subset && c.terminate() != 1 {
                 return bad();
             }
+            if ts >= self.limit {
+                // The next tile is another thread's.
+                return Ok(());
+            }
         }
     }
 
     /// One CTB decoded; the filters take the rows that are complete.
     fn ctb_done(&mut self, row: usize) {
         if let Some(rows) = self.rows {
-            rows.set(row, self.ctb_rs % self.l.wc + 1);
+            if self.seq.is_some() {
+                rows.add(row);
+            } else {
+                rows.set(row, self.ctb_rs % self.l.wc + 1);
+            }
             return;
         }
         let Some(seq) = self.seq.as_deref_mut() else { return };
@@ -851,14 +1104,14 @@ impl<'a> Dec<'a> {
         let rs = cy * l.wc + cx;
         if cx > 0 {
             let left = rs - 1;
-            if self.g.ctb_addr.get(left) == self.addr && l.tile[left] == l.tile[rs] && c.decision(SAO_MERGE) == 1 {
+            if l.tile[left] == l.tile[rs] && self.g.ctb_addr.get(left) == self.addr && c.decision(SAO_MERGE) == 1 {
                 self.g.sao.set(rs, self.g.sao.get(left));
                 return Ok(());
             }
         }
         if cy > 0 {
             let up = rs - l.wc;
-            if self.g.ctb_addr.get(up) == self.addr && l.tile[up] == l.tile[rs] && c.decision(SAO_MERGE) == 1 {
+            if l.tile[up] == l.tile[rs] && self.g.ctb_addr.get(up) == self.addr && c.decision(SAO_MERGE) == 1 {
                 self.g.sao.set(rs, self.g.sao.get(up));
                 return Ok(());
             }
@@ -889,7 +1142,8 @@ impl<'a> Dec<'a> {
                 }
                 *a = v;
             }
-            let scale = depth - depth.min(10);
+            let r = &self.pps.rext;
+            let scale = if ci == 0 { r.log2_sao_offset_scale_luma } else { r.log2_sao_offset_scale_chroma };
             if sao.kind[ci] == 1 {
                 for (i, a) in abs.iter().enumerate() {
                     let negative = *a != 0 && c.bypass() == 1;
@@ -929,6 +1183,9 @@ impl<'a> Dec<'a> {
             self.qp_delta_coded = false;
             self.qp_delta = 0;
             self.start_qg(x0, y0);
+        }
+        if self.h.cu_chroma_qp_offset && log2 >= self.log2_chroma_qg {
+            self.cu_qp_offset_coded = false;
         }
         if split {
             let half = size / 2;
@@ -1036,8 +1293,8 @@ impl<'a> Dec<'a> {
                 } else {
                     self.sps.max_transform_depth_inter
                 };
-                let cu = CuInfo { x0, y0, intra, part, max_depth };
-                self.transform_tree(c, &cu, x0, y0, x0, y0, log2, 0, 0, [true, true])?;
+                let cu = CuInfo { x0, y0, size, intra, part, max_depth };
+                self.transform_tree(c, &cu, x0, y0, x0, y0, log2, 0, 0, [[false; 2]; 2])?;
             } else {
                 self.cu_edges(x0, y0, size);
             }
@@ -1121,12 +1378,13 @@ impl<'a> Dec<'a> {
                 *v = read(dy) << sy;
             }
         }
-        let cw = w / 2;
-        for plane in [&self.pic.cb, &self.pic.cr] {
-            for y in 0..size / 2 {
-                let at = (y0 / 2 + y) * cw + x0 / 2;
+        let (cw, sx, sy) = (self.pic.cw, self.sx, self.sy);
+        let planes: &[_] = if self.cat != 0 { &[&self.pic.cb, &self.pic.cr] } else { &[] };
+        for plane in planes {
+            for y in 0..size >> sy {
+                let at = ((y0 >> sy) + y) * cw + (x0 >> sx);
                 // SAFETY: As above.
-                let row = unsafe { plane.write(at..at + size / 2) };
+                let row = unsafe { plane.write(at..at + (size >> sx)) };
                 for v in row {
                     *v = read(dc) << sc;
                 }
@@ -1149,7 +1407,7 @@ impl<'a> Dec<'a> {
         for p in prev.iter_mut().take(parts) {
             *p = c.decision(PREV_INTRA) == 1;
         }
-        let mut first = 0;
+        let mut modes = [0u32; 4];
         for (i, &flag) in prev.iter().enumerate().take(parts) {
             let (x, y) = (x0 + (i % 2) * pb, y0 + (i / 2) * pb);
             let cand = |this: &Self, xn: isize, yn: isize, above: bool| -> u32 {
@@ -1195,19 +1453,35 @@ impl<'a> Dec<'a> {
                 }
                 mode
             };
-            if i == 0 {
-                first = mode;
-            }
+            modes[i] = mode;
             self.set_blocks(x, y, pb, |b| b.mode = mode as u8);
         }
-        let chroma = if c.decision(INTRA_CHROMA) == 0 { 4 } else { c.bypass_bits(2) };
-        self.chroma_mode = match chroma {
-            4 => first,
-            n => {
-                let m = [intra::PLANAR, 26, 10, intra::DC][n as usize];
-                if m == first { 34 } else { m }
-            }
+        // One chroma mode, or one for each block in 4:4:4.
+        let count = match self.cat {
+            0 => 0,
+            3 => parts,
+            _ => 1,
         };
+        for i in 0..count {
+            let luma = modes[i];
+            let chroma = if c.decision(INTRA_CHROMA) == 0 { 4 } else { c.bypass_bits(2) };
+            let mut mode = match chroma {
+                4 => luma,
+                n => {
+                    let m = [intra::PLANAR, 26, 10, intra::DC][n as usize];
+                    if m == luma { 34 } else { m }
+                }
+            };
+            if self.cat == 2 {
+                mode = MODE_422[mode as usize] as u32;
+            }
+            self.chroma_modes[i] = mode;
+            self.chroma_dm[i] = chroma == 4;
+        }
+        if count == 1 {
+            self.chroma_modes = [self.chroma_modes[0]; 4];
+            self.chroma_dm = [self.chroma_dm[0]; 4];
+        }
         Ok(())
     }
 }
@@ -1229,6 +1503,7 @@ pub(super) enum Part {
 pub(super) struct CuInfo {
     pub x0: usize,
     pub y0: usize,
+    pub size: usize,
     pub intra: bool,
     pub part: Part,
     pub max_depth: u32,

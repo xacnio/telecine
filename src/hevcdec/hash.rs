@@ -95,11 +95,11 @@ pub(super) fn find(data: &[u8]) -> Vec<Digest> {
 
 /// The digest of the kind of `want` over the decoded picture.
 fn digest(pic: &Picture, depth_y: u32, depth_c: u32, want: &Digest) -> Digest {
-    let planes: [(&[u16], usize, usize, u32); 3] = [
-        (pic.luma_rows(), pic.width, pic.height, depth_y),
-        (pic.chroma_rows(0), pic.width / 2, pic.height / 2, depth_c),
-        (pic.chroma_rows(1), pic.width / 2, pic.height / 2, depth_c),
-    ];
+    let mut planes: Vec<(&[u16], usize, usize, u32)> = vec![(pic.luma_rows(), pic.width, pic.height, depth_y)];
+    if pic.chroma.planes {
+        planes.push((pic.chroma_rows(0), pic.cw, pic.ch, depth_c));
+        planes.push((pic.chroma_rows(1), pic.cw, pic.ch, depth_c));
+    }
     let bytes = |(data, w, h, depth): (&[u16], usize, usize, u32)| -> Vec<u8> {
         let mut out = Vec::with_capacity(w * h * 2);
         for &v in &data[..w * h] {

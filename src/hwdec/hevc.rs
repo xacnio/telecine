@@ -200,10 +200,11 @@ impl State {
         if hevc::is_rasl(kind) && self.skip_rasl {
             return Ok(());
         }
+        let rext = sps.range_extension || pps.range_extension;
         let bit_depth = match (sps.chroma_format, sps.bit_depth_luma, sps.bit_depth_chroma) {
-            (1, 8, 8) => 8,
-            (1, 10, 10) => 10,
-            (1, 8..=10, 8..=10) if A::MIXED_DEPTHS => 10,
+            _ if A::HIGH => sps.bit_depth_luma.max(sps.bit_depth_chroma) as u8,
+            (1, 8, 8) if !rext => 8,
+            (1, 10, 10) if !rext => 10,
             _ => return Err(Error::Unsupported("GPU decoding takes 8-bit and 10-bit 4:2:0 HEVC only".into())),
         };
         let Some(header) = hevc::slice(nal, &sps, &pps, None) else {

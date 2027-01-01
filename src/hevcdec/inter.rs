@@ -184,10 +184,20 @@ pub(super) fn luma(r: &Plane, x: usize, y: usize, mv: [i16; 2], w: usize, h: usi
     interpolate::<8>(r, ix, iy, (mx & 3) as usize, (my & 3) as usize, w, h, bit_depth, &LUMA_FILTER, out, b);
 }
 
-/// Chroma prediction samples of a block at chroma `x`, `y` moved by the
-/// luma vector `mv`, eighth chroma samples in 4:2:0.
+/// Chroma prediction samples of a block at chroma `x`, `y` moved by `mv`
+/// in eighths of a chroma sample.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn chroma(r: &Plane, x: usize, y: usize, mv: [i16; 2], w: usize, h: usize, bit_depth: u32, out: &mut [i16], b: &mut Buffers) {
+pub(super) fn chroma(
+    r: &Plane,
+    x: usize,
+    y: usize,
+    mv: [i32; 2],
+    w: usize,
+    h: usize,
+    bit_depth: u32,
+    out: &mut [i16],
+    b: &mut Buffers,
+) {
     let (mx, my) = (mv[0] as isize, mv[1] as isize);
     let (ix, iy) = (x as isize + (mx >> 3), y as isize + (my >> 3));
     interpolate::<4>(r, ix, iy, (mx & 7) as usize, (my & 7) as usize, w, h, bit_depth, &CHROMA_FILTER, out, b);

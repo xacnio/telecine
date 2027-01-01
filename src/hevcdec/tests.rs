@@ -29,9 +29,22 @@ pub(super) fn access_units(data: &[u8]) -> Vec<Vec<u8>> {
 /// Decodes on `threads`, each picture's wavefront rows on `rows` of them
 /// when given, checking the pictures' hashes into `verify`.
 fn decode_with(data: &[u8], threads: usize, rows: Option<usize>, verify: Option<Arc<hash::Results>>) -> Result<Vec<Frame>> {
+    decode_planar(data, threads, rows, verify, None)
+}
+
+/// [`decode_with`], the pictures also written to `planar` as reference
+/// decoders write them.
+fn decode_planar(
+    data: &[u8],
+    threads: usize,
+    rows: Option<usize>,
+    verify: Option<Arc<hash::Results>>,
+    planar: Option<&mut Vec<u8>>,
+) -> Result<Vec<Frame>> {
     let mut d = HevcDecoder::with_threads(threads)?;
     d.cpu.verify = verify;
     d.cpu.rows = rows;
+    d.planar = planar.as_ref().map(|_| Vec::new());
     let mut frames = Vec::new();
     for (i, unit) in access_units(data).iter().enumerate() {
         d.decode(unit, i as i64)?;
@@ -42,6 +55,9 @@ fn decode_with(data: &[u8], threads: usize, rows: Option<usize>, verify: Option<
     d.flush()?;
     while let Some(f) = d.receive() {
         frames.push(f);
+    }
+    if let Some(out) = planar {
+        *out = d.planar.take().unwrap_or_default();
     }
     Ok(frames)
 }
@@ -123,42 +139,32 @@ fn survives_damaged_streams() {
     assert_eq!(PANICS.load(Ordering::Relaxed), 0);
 }
 
-/// The pictures as a planar file the way reference decoders write one:
-/// 8-bit samples, or 16-bit little-endian when the stream has more bits.
-fn planar(frames: &[Frame], data: &[u8]) -> Vec<u8> {
-    let sps = nal_units(data).find(|n| crate::hevc::nal_type(n) == crate::hevc::SPS).and_then(crate::hevc::sps);
-    let (depth_y, depth_c) = sps.map_or((8, 8), |(_, s)| (s.bit_depth_luma, s.bit_depth_chroma));
-    let mut out = Vec::new();
-    for f in frames {
-        let (w, h) = (f.width as usize, f.height as usize);
-        let wide = f.bit_depth > 8;
-        let sample = |row: &[u8], i: usize, depth: u32| -> u16 {
-            if wide { u16::from_le_bytes([row[i * 2], row[i * 2 + 1]]) >> (16 - depth) } else { row[i] as u16 }
-        };
-        let mut push = |v: u16| {
-            if wide {
-                out.extend_from_slice(&v.to_le_bytes());
-            } else {
-                out.push(v as u8);
-            }
-        };
-        for y in 0..h {
-            let row = &f.data[y * f.stride..];
-            for x in 0..w {
-                push(sample(row, x, depth_y));
-            }
-        }
-        let chroma = &f.data[f.stride * f.rows..];
-        for plane in 0..2 {
-            for y in 0..h / 2 {
-                let row = &chroma[y * f.stride..];
-                for x in 0..w / 2 {
-                    push(sample(row, x * 2 + plane, depth_c));
+/// Appends the visible part of a picture to `out` the way reference
+/// decoders write it: each plane at full resolution, 8-bit samples, or
+/// 16-bit little-endian when either plane has more bits; monochrome as
+/// luma alone.
+pub(super) fn planar(pic: &Picture, shown: Shown, (depth_y, depth_c): (u32, u32), out: &mut Vec<u8>) {
+    let (x, y, w, h) = shown.area;
+    let (x, y, w, h) = (x as usize, y as usize, (w as usize).min(pic.width), (h as usize).min(pic.height));
+    let wide = depth_y > 8 || depth_c > 8;
+    let mut write = |data: &[u16], stride: usize, (x, y, w, h): (usize, usize, usize, usize)| {
+        for row in data.chunks_exact(stride).skip(y).take(h) {
+            for &v in &row[x..x + w] {
+                if wide {
+                    out.extend_from_slice(&v.to_le_bytes());
+                } else {
+                    out.push(v as u8);
                 }
             }
         }
+    };
+    write(pic.luma_rows(), pic.width, (x, y, w, h));
+    let c = pic.chroma;
+    if c.planes {
+        let area = (x >> c.sx, y >> c.sy, w >> c.sx, h >> c.sy);
+        write(pic.chroma_rows(0), pic.cw, area);
+        write(pic.chroma_rows(1), pic.cw, area);
     }
-    out
 }
 
 /// Every `.bit` or `.bin` under `TC_HEVC_CONFORMANCE` (a folder of the
@@ -192,7 +198,8 @@ fn conformance() {
         let data = std::fs::read(&path).unwrap();
         let results = Arc::new(hash::Results::default());
         let started = std::time::Instant::now();
-        let frames = match decode_with(&data, threads(), rows, Some(results.clone())) {
+        let mut raw = Vec::new();
+        let frames = match decode_planar(&data, threads(), rows, Some(results.clone()), Some(&mut raw)) {
             Ok(f) => f,
             Err(Error::Unsupported(why)) => {
                 println!("{name}: refused, {why}");
@@ -210,21 +217,8 @@ fn conformance() {
         let bad = results.failed.load(Ordering::Relaxed);
         let unchecked = results.unchecked.load(Ordering::Relaxed);
         // The MD5 of the output file, where the package gives one.
-        let folder = path.parent().unwrap();
-        let lower = |p: &std::path::PathBuf| p.file_name().unwrap().to_string_lossy().to_lowercase();
-        let md5s: Vec<std::path::PathBuf> = std::fs::read_dir(folder)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "md5") || lower(p).ends_with("_md5.txt"))
-            .collect();
-        let listed = md5s.iter().find(|p| lower(p).contains("yuv")).or_else(|| md5s.iter().find(|p| !lower(p).contains("_bit")));
-        let file_md5 = listed.and_then(|p| {
-            let text = std::fs::read(p).ok()?;
-            let text = String::from_utf8_lossy(&text);
-            text.split_whitespace().find(|w| w.len() == 32 && w.chars().all(|c| c.is_ascii_hexdigit())).map(str::to_lowercase)
-        });
-        let ours = hash::md5(&planar(&frames, &data)).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let file_md5 = output_md5(path.parent().unwrap());
+        let ours = hash::md5(&raw).iter().map(|b| format!("{b:02x}")).collect::<String>();
         let file_ok = file_md5.as_ref().map(|m| *m == ours);
         let ok = bad == 0 && (matched > 0 || file_ok == Some(true)) && file_ok != Some(false);
         println!(
@@ -243,6 +237,32 @@ fn conformance() {
     println!("failed: {failed:?}");
     println!("refused: {refused:?}");
     assert!(failed.is_empty());
+}
+
+/// The MD5 of the decoded pictures a conformance package in `folder`
+/// lists: the one named after a picture file, else the one in a file
+/// named for them.
+fn output_md5(folder: &std::path::Path) -> Option<String> {
+    let lower = |p: &std::path::PathBuf| p.file_name().unwrap().to_string_lossy().to_lowercase();
+    let listing = |p: &std::path::PathBuf| {
+        p.extension().is_some_and(|e| e == "md5") || (lower(p).contains("md5") && lower(p).ends_with(".txt"))
+    };
+    let md5s: Vec<_> = std::fs::read_dir(folder).unwrap().flatten().map(|e| e.path()).filter(listing).collect();
+    let hex = |w: &str| w.len() == 32 && w.chars().all(|c| c.is_ascii_hexdigit());
+    for p in &md5s {
+        let text = String::from_utf8_lossy(&std::fs::read(p).ok()?).into_owned();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        for pair in words.windows(2) {
+            let name = pair[1].trim_start_matches('*').to_lowercase();
+            if hex(pair[0]) && [".yuv", ".gbr", ".rgb"].iter().any(|e| name.ends_with(e)) {
+                return Some(pair[0].to_lowercase());
+            }
+        }
+    }
+    let listed = md5s.iter().find(|p| lower(p).contains("yuv"));
+    let listed = listed.or_else(|| md5s.iter().find(|p| !lower(p).contains("_bit")))?;
+    let text = std::fs::read(listed).ok()?;
+    String::from_utf8_lossy(&text).split_whitespace().find(|w| hex(w)).map(str::to_lowercase)
 }
 
 /// Decodes the HEVC in the file `TC_HEVC_SPEED` (MPEG-TS, MP4 or MKV) as

@@ -95,6 +95,30 @@ impl Motion {
 /// prediction from this picture maps its reference indices through.
 pub(super) type SliceRefs = [Vec<(i32, bool)>; 2];
 
+/// Chroma format: log2 of SubWidthC and SubHeightC; none in monochrome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Chroma {
+    pub sx: u32,
+    pub sy: u32,
+    pub planes: bool,
+}
+
+impl Chroma {
+    pub fn new(chroma_format: u32) -> Self {
+        match chroma_format {
+            0 => Self { sx: 1, sy: 1, planes: false },
+            1 => Self { sx: 1, sy: 1, planes: true },
+            2 => Self { sx: 1, sy: 0, planes: true },
+            _ => Self { sx: 0, sy: 0, planes: true },
+        }
+    }
+
+    /// Size of a chroma plane of a picture of `width` x `height`.
+    pub fn size(&self, width: usize, height: usize) -> (usize, usize) {
+        if self.planes { (width >> self.sx, height >> self.sy) } else { (0, 0) }
+    }
+}
+
 pub(super) struct Picture {
     /// Unique among pictures, for telling references apart.
     pub id: u32,
@@ -102,6 +126,10 @@ pub(super) struct Picture {
     /// Coded size in luma samples.
     pub width: usize,
     pub height: usize,
+    pub chroma: Chroma,
+    /// Size of each chroma plane, 0 in monochrome.
+    pub cw: usize,
+    pub ch: usize,
     pub luma: Shared<u16>,
     pub cb: Shared<u16>,
     pub cr: Shared<u16>,
@@ -115,13 +143,26 @@ pub(super) struct Picture {
 }
 
 impl Picture {
-    pub fn new(id: u32, poc: i32, width: usize, height: usize, buffers: Option<Buffers>, slices: Vec<SliceRefs>) -> Self {
-        let b = buffers.unwrap_or_else(|| Buffers::new(width, height));
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: u32,
+        poc: i32,
+        width: usize,
+        height: usize,
+        chroma: Chroma,
+        buffers: Option<Buffers>,
+        slices: Vec<SliceRefs>,
+    ) -> Self {
+        let b = buffers.unwrap_or_else(|| Buffers::new(width, height, chroma));
+        let (cw, ch) = chroma.size(width, height);
         Self {
             id,
             poc,
             width,
             height,
+            chroma,
+            cw,
+            ch,
             luma: Shared::new(b.luma),
             cb: Shared::new(b.cb),
             cr: Shared::new(b.cr),
@@ -170,7 +211,7 @@ impl Picture {
     pub fn chroma_rows(&self, plane: usize) -> &[u16] {
         let p = if plane == 0 { &self.cb } else { &self.cr };
         // SAFETY: As for `luma_rows`.
-        unsafe { p.read(0..(self.rows() / 2) * (self.width / 2)) }
+        unsafe { p.read(0..((self.rows() >> self.chroma.sy) * self.cw).min(p.len())) }
     }
 
     /// Motion of the 4x4 block at luma `x`, `y`, once its rows are final.
@@ -201,17 +242,18 @@ pub(super) struct Buffers {
 }
 
 impl Buffers {
-    fn new(width: usize, height: usize) -> Self {
-        let chroma = (width / 2) * (height / 2);
+    fn new(width: usize, height: usize, chroma: Chroma) -> Self {
+        let (cw, ch) = chroma.size(width, height);
         Self {
             luma: vec![0; width * height],
-            cb: vec![0; chroma],
-            cr: vec![0; chroma],
+            cb: vec![0; cw * ch],
+            cr: vec![0; cw * ch],
             motion: vec![Motion::INTRA; (width / 4) * (height / 4)],
         }
     }
 
-    pub fn fits(&self, width: usize, height: usize) -> bool {
-        self.luma.len() == width * height && self.motion.len() == (width / 4) * (height / 4)
+    pub fn fits(&self, width: usize, height: usize, chroma: Chroma) -> bool {
+        let (cw, ch) = chroma.size(width, height);
+        self.luma.len() == width * height && self.motion.len() == (width / 4) * (height / 4) && self.cb.len() == cw * ch
     }
 }

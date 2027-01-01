@@ -4,31 +4,31 @@
 use super::tables::{DCT, DST};
 
 /// Turns the scaled coefficients of an `n` x `n` block, rows of `n`, into
-/// residuals in place. Only the first `cols` columns and `rows` rows may
-/// hold coefficients.
-pub(super) fn inverse(c: &mut [i32], log2: u32, dst: bool, bit_depth: u32, cols: usize, rows: usize) {
+/// residuals in place: the first stage clipped to `clip`, the second
+/// shifted down by `shift`. Only the first `cols` columns and `rows` rows
+/// may hold coefficients.
+pub(super) fn inverse(c: &mut [i32], log2: u32, dst: bool, shift: u32, clip: (i32, i32), cols: usize, rows: usize) {
     #[cfg(target_arch = "x86_64")]
     if super::inter::wide() {
         // SAFETY: The CPU has AVX2.
-        return unsafe { inverse_avx2(c, log2, dst, bit_depth, cols, rows) };
+        return unsafe { inverse_avx2(c, log2, dst, shift, clip, cols, rows) };
     }
-    inverse_any(c, log2, dst, bit_depth, cols, rows)
+    inverse_any(c, log2, dst, shift, clip, cols, rows)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn inverse_avx2(c: &mut [i32], log2: u32, dst: bool, bit_depth: u32, cols: usize, rows: usize) {
-    inverse_any(c, log2, dst, bit_depth, cols, rows)
+unsafe fn inverse_avx2(c: &mut [i32], log2: u32, dst: bool, shift: u32, clip: (i32, i32), cols: usize, rows: usize) {
+    inverse_any(c, log2, dst, shift, clip, cols, rows)
 }
 
 #[inline(always)]
-fn inverse_any(c: &mut [i32], log2: u32, dst: bool, bit_depth: u32, cols: usize, rows: usize) {
+fn inverse_any(c: &mut [i32], log2: u32, dst: bool, shift: u32, (lo, hi): (i32, i32), cols: usize, rows: usize) {
     let n = 1usize << log2;
-    let shift = 20 - bit_depth;
     let round = 1i32 << (shift - 1);
     if cols == 1 && rows == 1 && !dst {
         // Only the DC: every residual is the same.
-        let g = ((64 * c[0] + 64) >> 7).clamp(-32768, 32767);
+        let g = ((64 * c[0] + 64) >> 7).clamp(lo, hi);
         let r = (64 * g + round) >> shift;
         c[..n * n].fill(r);
         return;
@@ -36,7 +36,7 @@ fn inverse_any(c: &mut [i32], log2: u32, dst: bool, bit_depth: u32, cols: usize,
     let half = n / 2;
     let step = 32 / n;
     let mut g = [0i32; 32 * 32];
-    let clip = |v: i32| ((v + 64) >> 7).clamp(-32768, 32767);
+    let clip = |v: i32| ((v + 64) >> 7).clamp(lo, hi);
     // Both passes add a coefficient times a row at a time, so that they run
     // in vectors; the matrix being symmetric by halves, the even and odd
     // rows make both ends at once.
@@ -102,13 +102,34 @@ fn inverse_any(c: &mut [i32], log2: u32, dst: bool, bit_depth: u32, cols: usize,
     }
 }
 
-/// Transform skip: coefficients scaled up and back to residuals.
-pub(super) fn skip(c: &mut [i32], log2: u32, bit_depth: u32) {
+/// [`inverse`] in 64-bit arithmetic, for the wider coefficients of
+/// extended precision processing.
+pub(super) fn inverse_wide(c: &mut [i32], log2: u32, dst: bool, shift: u32, (lo, hi): (i32, i32)) {
     let n = 1usize << log2;
-    let shift = 20 - bit_depth;
-    let round = 1i32 << (shift - 1);
+    let step = 32 / n;
+    let m = |k: usize, i: usize| if dst { DST[k][i] as i64 } else { DCT[k * step][i] as i64 };
+    let mut g = vec![0i64; n * n];
+    for x in 0..n {
+        for y in 0..n {
+            let sum: i64 = (0..n).map(|k| m(k, y) * c[k * n + x] as i64).sum();
+            g[y * n + x] = ((sum + 64) >> 7).clamp(lo as i64, hi as i64);
+        }
+    }
+    let round = 1i64 << (shift - 1);
+    for y in 0..n {
+        for x in 0..n {
+            let sum: i64 = (0..n).map(|k| m(k, x) * g[y * n + k]).sum();
+            c[y * n + x] = ((sum + round) >> shift) as i32;
+        }
+    }
+}
+
+/// Transform skip: coefficients scaled up by tsShift and back down to residuals.
+pub(super) fn skip(c: &mut [i32], log2: u32, shift: u32) {
+    let n = 1usize << log2;
+    let round = 1i64 << (shift - 1);
     for v in &mut c[..n * n] {
-        *v = ((*v << 7) + round) >> shift;
+        *v = ((((*v as i64) << (5 + log2)) + round) >> shift) as i32;
     }
 }
 
@@ -124,8 +145,8 @@ mod tests {
             full[0] = 256;
             let mut fast = full.clone();
             // The general path with the whole block counted.
-            inverse(&mut full, log2, false, 8, n, n);
-            inverse(&mut fast, log2, false, 8, 1, 1);
+            inverse(&mut full, log2, false, 12, (-32768, 32767), n, n);
+            inverse(&mut fast, log2, false, 12, (-32768, 32767), 1, 1);
             assert_eq!(full, fast, "{n}");
             assert!(full.iter().all(|&v| v == full[0]));
         }
@@ -143,7 +164,10 @@ mod tests {
                     *v = ((seed >> 16) % 512) as i32 - 256;
                 }
                 let mut fast = c.clone();
-                inverse(&mut fast, log2, false, 8, n, n);
+                let mut wide = c.clone();
+                inverse(&mut fast, log2, false, 12, (-32768, 32767), n, n);
+                inverse_wide(&mut wide, log2, false, 12, (-32768, 32767));
+                assert_eq!(fast, wide);
                 // Rows of the standard's matrix, columns first.
                 let step = 32 / n;
                 let mut g = vec![0i32; n * n];

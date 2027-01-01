@@ -360,37 +360,44 @@ impl Dec<'_> {
 
     /// Predicts the samples of a block from its references (8.5.3.3).
     fn compensate(&mut self, x: usize, y: usize, w: usize, h: usize, m: &Motion) {
+        let pic = self.pic;
+        let same = |r: &RefPic| r.pic.width == pic.width && r.pic.height == pic.height && r.pic.chroma == pic.chroma;
         let refs: [Option<RefPic>; 2] =
             [0, 1].map(|l| m.uses(l).then(|| self.slice.lists[l].get(m.ref_idx[l] as usize).cloned()).flatten());
-        let pic = self.pic;
+        let (sx, sy) = (self.sx, self.sy);
+        // The chroma vector in eighths of a chroma sample.
+        let mv_c = |mv: [i16; 2]| [(mv[0] as i32 * 2) >> sx, (mv[1] as i32 * 2) >> sy];
         for (l, r) in refs.iter().enumerate() {
-            if let Some(r) = r {
+            if let Some(r) = r.as_ref().filter(|r| same(r)) {
                 let mv = m.mv[l];
                 let luma_need = y as i64 + h as i64 + (mv[1] as i64 >> 2) + 4;
-                let chroma_need = 2 * ((y / 2) as i64 + (h / 2) as i64 + (mv[1] as i64 >> 3) + 3);
+                let chroma_need = if self.cat != 0 {
+                    ((((y + h) >> sy) as i64 + (mv_c(mv)[1] as i64 >> 3) + 3) << sy) + (1 << sy) - 1
+                } else {
+                    0
+                };
                 let need = luma_need.max(chroma_need).clamp(1, pic.height as i64) as usize;
-                if r.pic.width != pic.width || r.pic.height != pic.height {
-                    continue;
-                }
                 r.pic.wait(need);
             }
         }
-        for ci in 0..3 {
-            let (sx, sy, sw, sh) = if ci == 0 { (x, y, w, h) } else { (x / 2, y / 2, w / 2, h / 2) };
+        let planes = if self.cat != 0 { 3 } else { 1 };
+        for ci in 0..planes {
+            let (sx, sy) = if ci == 0 { (0, 0) } else { (sx, sy) };
+            let (px, py, pw, ph) = (x >> sx, y >> sy, w >> sx, h >> sy);
             let depth = if ci == 0 { self.depth_y } else { self.depth_c };
             let mut got = [false; 2];
             for (l, r) in refs.iter().enumerate() {
-                let Some(r) = r.as_ref().filter(|r| r.pic.width == pic.width && r.pic.height == pic.height) else {
+                let Some(r) = r.as_ref().filter(|r| same(r)) else {
                     continue;
                 };
                 let p = &*r.pic;
-                let out = &mut self.t.pred[l][..sw * sh];
+                let out = &mut self.t.pred[l][..pw * ph];
                 if ci == 0 {
                     let plane = Plane { data: p.luma_rows(), stride: p.width, width: p.width, height: p.height };
-                    inter::luma(&plane, sx, sy, m.mv[l], sw, sh, depth, out, &mut self.t.mc);
+                    inter::luma(&plane, px, py, m.mv[l], pw, ph, depth, out, &mut self.t.mc);
                 } else {
-                    let plane = Plane { data: p.chroma_rows(ci - 1), stride: p.width / 2, width: p.width / 2, height: p.height / 2 };
-                    inter::chroma(&plane, sx, sy, m.mv[l], sw, sh, depth, out, &mut self.t.mc);
+                    let plane = Plane { data: p.chroma_rows(ci - 1), stride: p.cw, width: p.cw, height: p.ch };
+                    inter::chroma(&plane, px, py, mv_c(m.mv[l]), pw, ph, depth, out, &mut self.t.mc);
                 }
                 got[l] = true;
             }
@@ -399,16 +406,16 @@ impl Dec<'_> {
                     ws[l].get(m.ref_idx[l].max(0) as usize).map_or(Weight { w: 1, o: 0, log2: 0 }, |w| w[ci])
                 })
             });
-            let stride = if ci == 0 { pic.width } else { pic.width / 2 };
+            let stride = if ci == 0 { pic.width } else { pic.cw };
             let buf = match ci {
                 0 => &pic.luma,
                 1 => &pic.cb,
                 _ => &pic.cr,
             };
             // SAFETY: The block's rows aren't published and no other slice of them lives.
-            let out = unsafe { buf.write(sy * stride + sx..(sy + sh - 1) * stride + sx + sw) };
-            let (p0, p1) = (got[0].then(|| &self.t.pred[0][..sw * sh]), got[1].then(|| &self.t.pred[1][..sw * sh]));
-            inter::store(out, stride, sw, sh, p0, p1, weights, depth);
+            let out = unsafe { buf.write(py * stride + px..(py + ph - 1) * stride + px + pw) };
+            let (p0, p1) = (got[0].then(|| &self.t.pred[0][..pw * ph]), got[1].then(|| &self.t.pred[1][..pw * ph]));
+            inter::store(out, stride, pw, ph, p0, p1, weights, depth);
         }
     }
 }

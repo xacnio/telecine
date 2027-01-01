@@ -22,8 +22,9 @@ impl State {
         self.decoded = 0;
         self.deblocked = 0;
         self.done = 0;
+        let pic = &job.pic;
         for p in 0..3 {
-            let (w, ch) = if p == 0 { (job.pic.width, l.ctb) } else { (job.pic.width / 2, l.ctb / 2) };
+            let (w, ch) = if p == 0 { (pic.width, l.ctb) } else { (pic.cw, l.ctb >> pic.chroma.sy) };
             self.lines[p].resize(w * (ch + 2), 0);
             self.saved[p].resize(w, 0);
         }
@@ -73,8 +74,8 @@ fn plane_rows(job: &PictureJob, p: usize, y0: usize, y1: usize) -> (&mut [u16], 
     let pic = &*job.pic;
     let (buf, stride) = match p {
         0 => (&pic.luma, pic.width),
-        1 => (&pic.cb, pic.width / 2),
-        _ => (&pic.cr, pic.width / 2),
+        1 => (&pic.cb, pic.cw),
+        _ => (&pic.cr, pic.cw),
     };
     // SAFETY: Rows not yet published, which only the decoding thread
     // touches, and no other slice of them lives while the filters run.
@@ -148,35 +149,43 @@ fn deblock_row_any(job: &PictureJob, l: &Layout, g: &Grid, r: usize) {
             luma_edge(luma, at, stride, 1, beta << (depth_y - 8), tc << (depth_y - 8), p.flags & NO_FILTER != 0, q.flags & NO_FILTER != 0, depth_y);
         }
     }
-    // Chroma: edges on the 8x8 chroma grid with bS 2.
+    // Chroma: edges on the 8x8 chroma grid with bS 2, four lines of the
+    // plane for each.
+    let c = pic.chroma;
+    if !c.planes {
+        return;
+    }
+    let (sx, sy) = (c.sx, c.sy);
+    let cat = job.sps.chroma_format;
     let offsets = [job.pps.cb_qp_offset, job.pps.cr_qp_offset];
-    let ctop = top / 2;
+    let ctop = top >> sy;
     for (k, &offset) in offsets.iter().enumerate() {
-        let (plane, cs) = plane_rows(job, 1 + k, ctop, y_end / 2);
+        let (plane, cs) = plane_rows(job, 1 + k, ctop, y_end >> sy);
         let tc_of = |x: usize, y: usize, p: i8, q: i8| -> i32 {
             let qpi = ((p as i32 + q as i32 + 1) >> 1) + offset;
+            let qpc = if cat == 1 { chroma_qp(qpi) } else { qpi.min(51) };
             let (_, _, tc_offset) = params(x, y, 2, 0);
-            TC[(chroma_qp(qpi) + 2 + tc_offset).clamp(0, 53) as usize] as i32 * (1 << (depth_c - 8))
+            TC[(qpc + 2 + tc_offset).clamp(0, 53) as usize] as i32 * (1 << (depth_c - 8))
         };
-        for y in (y_start..y_end).step_by(8) {
-            for x in (16..width).step_by(16) {
+        for y in (y_start..y_end).step_by(4 << sy) {
+            for x in (8 << sx..width).step_by(8 << sx) {
                 if g.bs_v.get((y >> 2) * w4 + (x >> 2)) != 2 {
                     continue;
                 }
                 let (p, q) = (block(x - 1, y), block(x, y));
                 let tc = tc_of(x, y, p.qp, q.qp);
-                let at = (y / 2 - ctop) * cs + x / 2;
+                let at = ((y >> sy) - ctop) * cs + (x >> sx);
                 chroma_edge(plane, at, 1, cs, tc, p.flags & NO_FILTER != 0, q.flags & NO_FILTER != 0, depth_c);
             }
         }
-        for y in (y_start..y_end).step_by(16).filter(|&y| y > 0) {
-            for x in (0..width).step_by(8) {
+        for y in (y_start..y_end).step_by(8 << sy).filter(|&y| y > 0) {
+            for x in (0..width).step_by(4 << sx) {
                 if g.bs_h.get((y >> 2) * w4 + (x >> 2)) != 2 {
                     continue;
                 }
                 let (p, q) = (block(x, y - 1), block(x, y));
                 let tc = tc_of(x, y, p.qp, q.qp);
-                let at = (y / 2 - ctop) * cs + x / 2;
+                let at = ((y >> sy) - ctop) * cs + (x >> sx);
                 chroma_edge(plane, at, cs, 1, tc, p.flags & NO_FILTER != 0, q.flags & NO_FILTER != 0, depth_c);
             }
         }
@@ -306,10 +315,11 @@ fn sao_row_any(job: &PictureJob, l: &Layout, g: &Grid, f: &mut State, r: usize) 
         return;
     }
     let w4 = g.w4;
-    for p in 0..3 {
-        let sub = (p > 0) as usize;
-        let (w, h) = (pic.width >> sub, pic.height >> sub);
-        let ch = l.ctb >> sub;
+    let planes = if pic.chroma.planes { 3 } else { 1 };
+    for p in 0..planes {
+        let (subx, suby) = if p == 0 { (0, 0) } else { (pic.chroma.sx as usize, pic.chroma.sy as usize) };
+        let (w, h) = (pic.width >> subx, pic.height >> suby);
+        let (cw, ch) = (l.ctb >> subx, l.ctb >> suby);
         let y0 = r * ch;
         if y0 >= h {
             continue;
@@ -337,16 +347,15 @@ fn sao_row_any(job: &PictureJob, l: &Layout, g: &Grid, f: &mut State, r: usize) 
             if kind == 0 {
                 continue;
             }
-            let x0 = cx * ch;
-            let cols = ch.min(w.saturating_sub(x0));
+            let x0 = cx * cw;
+            let cols = cw.min(w.saturating_sub(x0));
             let offsets = sao.offsets[p];
+            let kept = |x: usize, y: usize| {
+                g.blocks.get((((y0 + y) << suby) >> 2) * w4 + (((x0 + x) << subx) >> 2)).flags & NO_FILTER != 0
+            };
             // Whether any block here is left alone.
-            let shift = 2 - sub;
-            let guarded = (0..rows).step_by(1 << shift).any(|y| {
-                let by = ((y0 + y) << sub) >> 2;
-                (0..cols).step_by(1 << shift).any(|x| g.blocks.get(by * w4 + (((x0 + x) << sub) >> 2)).flags & NO_FILTER != 0)
-            });
-            let skip = |x: usize, y: usize| guarded && g.blocks.get((((y0 + y) << sub) >> 2) * w4 + (((x0 + x) << sub) >> 2)).flags & NO_FILTER != 0;
+            let guarded = (0..rows).step_by(4 >> suby).any(|y| (0..cols).step_by(4 >> subx).any(|x| kept(x, y)));
+            let skip = |x: usize, y: usize| guarded && kept(x, y);
             if kind == 1 {
                 let band_shift = depth - 5;
                 let mut table = [0i32; 32];
@@ -382,7 +391,7 @@ fn sao_row_any(job: &PictureJob, l: &Layout, g: &Grid, f: &mut State, r: usize) 
                 }
             }
             let edge_map = [1i32, 2, 0, 3, 4];
-            if !guarded && usable.iter().flatten().all(|&u| u) {
+            if !guarded && depth <= 14 && usable.iter().flatten().all(|&u| u) {
                 // Every neighbour may be used: only the picture's edges stop it.
                 let xs = (x0 == 0 && dx != 0) as usize;
                 let xe = if x0 + cols == w && dx != 0 { cols - 1 } else { cols };
@@ -419,7 +428,7 @@ fn sao_row_any(job: &PictureJob, l: &Layout, g: &Grid, f: &mut State, r: usize) 
                         continue;
                     }
                     let region = |v: isize, size: usize| if v < 0 { 0 } else if v >= size as isize { 2 } else { 1 };
-                    if !usable[region(ay, ch)][region(ax, ch)] || !usable[region(by, ch)][region(bx, ch)] {
+                    if !usable[region(ay, ch)][region(ax, cw)] || !usable[region(by, ch)][region(bx, cw)] {
                         continue;
                     }
                     if skip(x as usize, y as usize) {

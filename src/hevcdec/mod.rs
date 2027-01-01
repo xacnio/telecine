@@ -1,8 +1,9 @@
-//! HEVC decoding on the CPU: Main, Main 10 and Main Still Picture, 4:2:0,
-//! written from ITU-T H.265. Parameter sets, reference picture sets and
-//! output order come from [`hwdec`](crate::hwdec); this side decodes the
-//! slices, one picture a thread, each waiting on the rows of its references,
-//! and the wavefront rows of a picture on the threads left over.
+//! HEVC decoding on the CPU, written from ITU-T H.265: Main, Main 10, Main
+//! Still Picture and the range extensions' profiles (4:0:0 to 4:4:4, up to
+//! 16 bits). Parameter sets, reference picture sets and output order come
+//! from [`hwdec`](crate::hwdec); this side decodes the slices, one picture a
+//! thread, each waiting on the rows of its references, and the wavefront
+//! rows, tiles or slices of a picture on the threads left over.
 
 mod cabac;
 mod filter;
@@ -28,7 +29,7 @@ use crate::error::{Error, Result};
 use crate::hwdec::{self, h264, hevc, vp9, Accel, Layout, Shown};
 use crate::video_decode::{Backend, DecodedFrame};
 use crate::VideoCodec;
-use picture::{Buffers, Picture};
+use picture::{Buffers, Chroma, Picture};
 use slice::{PictureJob, RefPic, Scratch, SliceJob};
 
 /// A decoded picture: its visible part as packed NV12, or P010 above 8 bits.
@@ -51,6 +52,10 @@ pub(crate) struct HevcDecoder {
     cpu: Cpu,
     /// Flushed: every picture still waiting comes out.
     flushed: bool,
+    /// The visible pictures at full resolution, planar, as reference
+    /// decoders write them.
+    #[cfg(test)]
+    planar: Option<Vec<u8>>,
 }
 
 impl HevcDecoder {
@@ -59,7 +64,13 @@ impl HevcDecoder {
     }
 
     fn with_threads(threads: usize) -> Result<Self> {
-        Ok(Self { front: hwdec::Decoder::new(VideoCodec::Hevc)?, cpu: Cpu::new(threads), flushed: false })
+        Ok(Self {
+            front: hwdec::Decoder::new(VideoCodec::Hevc)?,
+            cpu: Cpu::new(threads),
+            flushed: false,
+            #[cfg(test)]
+            planar: None,
+        })
     }
 
     /// Takes an `hvcC` record.
@@ -97,6 +108,10 @@ impl HevcDecoder {
         }
         let (pic, time, shown) = self.cpu.shown.pop_front()?;
         pic.wait(pic.height);
+        #[cfg(test)]
+        if let Some(out) = &mut self.planar {
+            tests::planar(&pic, shown, self.cpu.depths, out);
+        }
         let frame = pack(&pic, time, shown, self.cpu.depths);
         self.cpu.reclaim(pic);
         Some(frame)
@@ -259,53 +274,65 @@ fn threads() -> usize {
 }
 
 /// The visible part of the picture as packed NV12, or P010 when either
-/// plane has more than 8 bits.
+/// plane has more than 8 bits, samples in the top bits. 4:2:2 and 4:4:4
+/// chroma is averaged down to 4:2:0; monochrome gets grey chroma.
 fn pack(pic: &Picture, time: i64, shown: Shown, (depth_y, depth_c): (u32, u32)) -> Frame {
     let (x, y, width, height) = shown.area;
     let (x, y, w, h) = (x as usize, y as usize, (width as usize).min(pic.width), (height as usize).min(pic.height));
     let (x, y) = (x.min(pic.width - w), y.min(pic.height - h));
     let (luma, cb, cr) = (pic.luma_rows(), pic.chroma_rows(0), pic.chroma_rows(1));
     let wide = depth_y > 8 || depth_c > 8;
-    let (cx, cw) = (x / 2, w / 2);
-    let cs = pic.width / 2;
+    let bytes = 1 + wide as usize;
+    let (sy, sc) = if wide { (16 - depth_y, 16 - depth_c) } else { (0, 0) };
+    let stride = w * bytes;
     let rows = h;
-    let (data, stride) = if wide {
-        let (sy, sc) = (16 - depth_y, 16 - depth_c);
-        let stride = w * 2;
-        let mut data = vec![0u8; stride * (rows + rows / 2)];
-        let (top, bottom) = data.split_at_mut(stride * rows);
-        for (out, row) in top.chunks_exact_mut(stride).zip(luma.chunks_exact(pic.width).skip(y)) {
-            for (o, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(&row[x..x + w]) {
+    let mut data = vec![0u8; stride * (rows + rows / 2)];
+    let (top, bottom) = data.split_at_mut(stride * rows);
+    for (out, row) in top.chunks_exact_mut(stride).zip(luma.chunks_exact(pic.width).skip(y)) {
+        let row = &row[x..x + w];
+        if wide {
+            for (o, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(row) {
                 *o = (v << sy).to_le_bytes();
             }
-        }
-        let pairs = cb.chunks_exact(cs).zip(cr.chunks_exact(cs)).skip(y / 2);
-        for (out, (u, v)) in bottom.chunks_exact_mut(stride).zip(pairs) {
-            for (o, (&u, &v)) in out.as_chunks_mut::<4>().0.iter_mut().zip(u[cx..cx + cw].iter().zip(&v[cx..cx + cw])) {
-                let [a, b] = (u << sc).to_le_bytes();
-                let [c, d] = (v << sc).to_le_bytes();
-                *o = [a, b, c, d];
-            }
-        }
-        (data, stride)
-    } else {
-        let stride = w;
-        let mut data = vec![0u8; stride * (rows + rows / 2)];
-        let (top, bottom) = data.split_at_mut(stride * rows);
-        for (out, row) in top.chunks_exact_mut(stride).zip(luma.chunks_exact(pic.width).skip(y)) {
-            for (o, &v) in out.iter_mut().zip(&row[x..x + w]) {
+        } else {
+            for (o, &v) in out.iter_mut().zip(row) {
                 *o = v as u8;
             }
         }
-        let pairs = cb.chunks_exact(cs).zip(cr.chunks_exact(cs)).skip(y / 2);
-        for (out, (u, v)) in bottom.chunks_exact_mut(stride).zip(pairs) {
-            for (o, (&u, &v)) in out.as_chunks_mut::<2>().0.iter_mut().zip(u[cx..cx + cw].iter().zip(&v[cx..cx + cw])) {
-                *o = [u as u8, v as u8];
+    }
+    let (cx, cw) = (x / 2, w / 2);
+    let mut pair = vec![0u16; 2 * cw];
+    let c = pic.chroma;
+    for (r, out) in bottom.chunks_exact_mut(stride).enumerate() {
+        if !c.planes {
+            pair.fill(1 << (depth_c - 1));
+        } else {
+            // The chroma lines and columns under each output sample.
+            let (a, b) = if c.sy == 1 { (y / 2 + r, y / 2 + r) } else { (y + 2 * r, (y + 2 * r + 1).min(pic.ch - 1)) };
+            for (k, plane) in [cb, cr].into_iter().enumerate() {
+                let (la, lb) = (&plane[a * pic.cw..(a + 1) * pic.cw], &plane[b * pic.cw..(b + 1) * pic.cw]);
+                for (i, o) in pair.iter_mut().skip(k).step_by(2).enumerate() {
+                    *o = if c.sx == 1 {
+                        let v = cx + i;
+                        ((la[v] as u32 + lb[v] as u32 + 1) >> 1) as u16
+                    } else {
+                        let (u, v) = (x + 2 * i, (x + 2 * i + 1).min(pic.cw - 1));
+                        ((la[u] as u32 + la[v] as u32 + lb[u] as u32 + lb[v] as u32 + 2) >> 2) as u16
+                    };
+                }
             }
         }
-        (data, stride)
-    };
-    let bit_depth = if wide { 10 } else { 8 };
+        if wide {
+            for (o, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(&pair) {
+                *o = (v << sc).to_le_bytes();
+            }
+        } else {
+            for (o, &v) in out.iter_mut().zip(&pair) {
+                *o = v as u8;
+            }
+        }
+    }
+    let bit_depth = if wide { depth_y.max(depth_c) as u8 } else { 8 };
     Frame { data, stride, rows, width: w as u32, height: h as u32, bit_depth, time, signal: shown.signal }
 }
 
@@ -461,7 +488,8 @@ fn same_sps(a: &crate::hevc::Sps, b: &crate::hevc::Sps) -> bool {
         == (b.width, b.height, b.bit_depth_luma, b.bit_depth_chroma, b.log2_min_cb, b.log2_diff_max_min_cb, b.log2_min_tb)
         && (a.log2_diff_max_min_tb, a.max_transform_depth_inter, a.max_transform_depth_intra, a.amp, a.sao)
             == (b.log2_diff_max_min_tb, b.max_transform_depth_inter, b.max_transform_depth_intra, b.amp, b.sao)
-        && (a.temporal_mvp, a.strong_intra_smoothing) == (b.temporal_mvp, b.strong_intra_smoothing)
+        && (a.temporal_mvp, a.strong_intra_smoothing, a.chroma_format, a.rext)
+            == (b.temporal_mvp, b.strong_intra_smoothing, b.chroma_format, b.rext)
         && a.scaling.as_ref().map(|s| (s.lists, s.dc)) == b.scaling.as_ref().map(|s| (s.lists, s.dc))
         && a.pcm.map(|p| (p.bit_depth_luma, p.bit_depth_chroma, p.log2_min_size, p.log2_diff_size, p.loop_filter_disabled))
             == b.pcm.map(|p| (p.bit_depth_luma, p.bit_depth_chroma, p.log2_min_size, p.log2_diff_size, p.loop_filter_disabled))
@@ -474,6 +502,7 @@ fn same_pps(a: &crate::hevc::Pps, b: &crate::hevc::Pps) -> bool {
             (p.diff_cu_qp_delta_depth, p.cb_qp_offset, p.cr_qp_offset, p.transquant_bypass, p.tiles, p.entropy_sync),
             (p.tile_columns_minus1, p.tile_rows_minus1, p.uniform_spacing, p.column_widths.clone(), p.row_heights.clone()),
             (p.loop_filter_across_tiles, p.log2_parallel_merge_level, p.scaling.as_ref().map(|s| (s.lists, s.dc))),
+            p.rext.clone(),
         )
     };
     key(a) == key(b)
@@ -481,7 +510,7 @@ fn same_pps(a: &crate::hevc::Pps, b: &crate::hevc::Pps) -> bool {
 
 impl Accel for Cpu {
     const LONG_SLICES: bool = true;
-    const MIXED_DEPTHS: bool = true;
+    const HIGH: bool = true;
 
     fn fits(&self, layout: &Layout) -> bool {
         self.size == (layout.width as usize, layout.height as usize)
@@ -513,8 +542,9 @@ impl Accel for Cpu {
 
     fn hevc(&mut self, p: &hevc::Picture) -> Result<()> {
         let sps = &p.sps;
-        if sps.chroma_format != 1 || sps.bit_depth_luma > 10 || sps.bit_depth_chroma > 10 || sps.range_extension || p.pps.range_extension {
-            return Err(Error::Unsupported("HEVC range extensions (4:2:2, 4:4:4, above 10 bits) aren't decoded on the CPU here".into()));
+        if sps.separate_planes || sps.scc || p.pps.scc {
+            let why = "HEVC with separate colour planes or screen content coding isn't decoded here";
+            return Err(Error::Unsupported(why.into()));
         }
         let (width, height) = (sps.width as usize, sps.height as usize);
         if width == 0 || height == 0 || width % 8 != 0 || height % 8 != 0 {
@@ -558,8 +588,9 @@ impl Accel for Cpu {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        let buffers = self.spare.iter().position(|b| b.fits(width, height)).map(|i| self.spare.swap_remove(i));
-        let pic = Arc::new(Picture::new(id, p.poc, width, height, buffers, refs_by_slice));
+        let chroma = Chroma::new(sps.chroma_format);
+        let buffers = self.spare.iter().position(|b| b.fits(width, height, chroma)).map(|i| self.spare.swap_remove(i));
+        let pic = Arc::new(Picture::new(id, p.poc, width, height, chroma, buffers, refs_by_slice));
         let job = PictureJob {
             pic: pic.clone(),
             sps,

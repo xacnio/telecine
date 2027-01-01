@@ -30,7 +30,21 @@ pub(super) const CODED_SUB_BLOCK: usize = 78;
 pub(super) const SIG: usize = 82;
 pub(super) const GT1: usize = 124;
 pub(super) const GT2: usize = 148;
-pub(super) const CONTEXTS: usize = 154;
+/// sig_coeff_flag of transform skip and bypass blocks with
+/// transform_skip_context_enabled_flag: luma, chroma.
+pub(super) const SIG_SKIP: usize = 154;
+pub(super) const CHROMA_QP_OFFSET: usize = 156;
+pub(super) const CHROMA_QP_OFFSET_IDX: usize = 157;
+pub(super) const RES_SCALE: usize = 158;
+pub(super) const RES_SCALE_SIGN: usize = 166;
+pub(super) const RDPCM: usize = 168;
+pub(super) const RDPCM_DIR: usize = 170;
+/// cbf_cb and cbf_cr at transform depth 4, in 4:4:4.
+pub(super) const CBF_CHROMA_4: usize = 172;
+/// StatCoeff of persistent_rice_adaptation_enabled_flag, kept with the
+/// contexts as they are stored and synchronised the same way.
+pub(super) const STAT_COEFF: usize = 173;
+pub(super) const CONTEXTS: usize = 177;
 
 const LAST_0: [u8; 18] = [110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63];
 const LAST_1: [u8; 18] = [125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123, 108];
@@ -103,6 +117,13 @@ pub(super) const INIT: [[u8; CONTEXTS]; 3] = {
         i = 0;
         while i < 4 {
             t[k][CODED_SUB_BLOCK + i] = csbf[k][i];
+            i += 1;
+        }
+        t[k][SIG_SKIP] = if k == 0 { 141 } else { 140 };
+        t[k][SIG_SKIP + 1] = if k == 0 { 111 } else { 140 };
+        i = 0;
+        while i < 4 {
+            t[k][RDPCM + i] = 139;
             i += 1;
         }
         k += 1;
@@ -237,6 +258,12 @@ pub(super) const DCT: [[i8; 32]; 32] = {
 
 /// The 4x4 sine transform for intra luma.
 pub(super) const DST: [[i32; 4]; 4] = [[29, 55, 74, 84], [74, 74, 0, -74], [84, -29, -74, 55], [55, -84, 74, -29]];
+
+/// IntraPredModeC in 4:2:2 by the mode derived as in 4:2:0 (Table 8-3).
+pub(super) const MODE_422: [u8; 35] = [
+    0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20, 21, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 28,
+    29, 29, 30, 31,
+];
 
 /// `levelScale`.
 pub(super) const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];

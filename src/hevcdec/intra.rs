@@ -12,39 +12,48 @@ pub(super) const PLANAR: u32 = 0;
 pub(super) const DC: u32 = 1;
 
 /// Fills the neighbours that aren't available (8.4.4.2.2): `available`
-/// marks them in units of `unit` samples, in the order of `p`.
-pub(super) fn substitute(p: &mut [u16], available: &[bool], unit: usize, bit_depth: u32) {
-    let Some(first) = available.iter().position(|&a| a) else {
+/// marks each, in the order of `p`.
+pub(super) fn substitute(p: &mut [u16], available: &[bool], bit_depth: u32) {
+    let Some(start) = available.iter().position(|&a| a) else {
         p.fill(1 << (bit_depth - 1));
         return;
     };
-    // The corner sits alone between the left column and the top row.
-    let len = p.len();
-    let unit_of = |i: usize| {
-        let corner = (len - 1) / 2;
-        match i.cmp(&corner) {
-            std::cmp::Ordering::Less => i / unit,
-            std::cmp::Ordering::Equal => corner / unit,
-            std::cmp::Ordering::Greater => corner / unit + 1 + (i - corner - 1) / unit,
-        }
-    };
-    let start = (0..len).find(|&i| unit_of(i) == first).unwrap_or(0);
     let value = p[start];
     p[..start].fill(value);
-    for i in start + 1..len {
-        if !available[unit_of(i)] {
+    for i in start + 1..p.len() {
+        if !available[i] {
             p[i] = p[i - 1];
         }
     }
 }
 
+/// Which filters intra prediction of a block uses.
+#[derive(Clone, Copy)]
+pub(super) struct Tools {
+    /// Filtering of the neighbours by mode and size.
+    pub filter: bool,
+    /// The strong smoothing of 32x32 blocks.
+    pub strong: bool,
+    /// The edge filters of DC prediction.
+    pub edges: bool,
+    /// The edge filters of the pure horizontal and vertical modes.
+    pub angular_edges: bool,
+}
+
 /// Predicts an `n` x `n` block into `out`, rows `stride` apart, from the
 /// neighbours `p` (4n + 1 of them), which it may filter.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn predict(p: &mut [u16], n: usize, mode: u32, luma: bool, strong: bool, bit_depth: u32, out: &mut [u16], stride: usize) {
+pub(super) fn predict(
+    p: &mut [u16],
+    n: usize,
+    mode: u32,
+    tools: Tools,
+    bit_depth: u32,
+    out: &mut [u16],
+    stride: usize,
+) {
     let log2 = n.trailing_zeros();
     let max = (1i32 << bit_depth) - 1;
-    if luma && mode != DC && n > 4 {
+    if tools.filter && mode != DC && n > 4 {
         let dist = (mode as i32 - 26).abs().min((mode as i32 - 10).abs());
         let threshold = match n {
             8 => 7,
@@ -52,7 +61,7 @@ pub(super) fn predict(p: &mut [u16], n: usize, mode: u32, luma: bool, strong: bo
             _ => 0,
         };
         if dist > threshold {
-            filter(p, n, strong, bit_depth);
+            filter(p, n, tools.strong, bit_depth);
         }
     }
     let c = 2 * n;
@@ -80,7 +89,7 @@ pub(super) fn predict(p: &mut [u16], n: usize, mode: u32, luma: bool, strong: bo
             for y in 0..n {
                 out[y * stride..y * stride + n].fill(dc as u16);
             }
-            if luma && n < 32 {
+            if tools.edges && n < 32 {
                 out[0] = ((left(0) + 2 * dc + top(0) + 2) >> 2) as u16;
                 for (x, o) in out[..n].iter_mut().enumerate().skip(1) {
                     *o = ((top(x as isize) + 3 * dc + 2) >> 2) as u16;
@@ -124,7 +133,7 @@ pub(super) fn predict(p: &mut [u16], n: usize, mode: u32, luma: bool, strong: bo
                     out[y * stride + x] = v as u16;
                 }
             }
-            if luma && n < 32 {
+            if tools.angular_edges && n < 32 {
                 if mode == 26 {
                     for y in 0..n {
                         out[y * stride] = (top(0) + ((left(y as isize) - left(-1)) >> 1)).clamp(0, max) as u16;
