@@ -34,6 +34,7 @@ pub struct PacketRecorderBuilder {
     stream_attempts: u32,
     fps: u32,
     trim: i64,
+    metadata: Vec<(String, String)>,
 }
 
 impl PacketRecorderBuilder {
@@ -94,6 +95,15 @@ impl PacketRecorderBuilder {
         self
     }
 
+    /// Tags the file with `key` set to `value`, such as `title` or
+    /// `comment`, in an MP4's or MOV's `udta` and a Matroska file's tags;
+    /// an empty value takes the key out again. Keys are lowercase; see
+    /// [`Demuxer::metadata`](crate::Demuxer::metadata).
+    pub fn metadata(mut self, key: &str, value: &str) -> Self {
+        crate::metadata::set(&mut self.metadata, key, value);
+        self
+    }
+
     /// Starts the writer.
     pub fn start(self) -> Result<PacketRecorder> {
         if self.path.is_none() && self.replay_secs.is_none() && self.stream.is_none() {
@@ -120,7 +130,8 @@ impl PacketRecorderBuilder {
         if let Some(&track) = self.stream_tracks.iter().find(|&&t| t >= audio.len().max(1)) {
             return Err(Error::Unsupported(format!("no audio track {track} to stream")));
         }
-        let mut outputs = Outputs::new(self.path.clone(), self.container, self.replay_secs, self.replay_dir.as_deref())?;
+        let mut outputs = Outputs::new(self.path.clone(), self.container, self.replay_secs, self.replay_dir.as_deref())?
+            .with_metadata(self.metadata.clone());
         if let Some(url) = &self.stream {
             outputs.start_stream(Stream::connect(url, codec, self.fps, self.stream_tracks.clone(), self.stream_attempts)?)?;
         }
@@ -257,6 +268,7 @@ impl PacketRecorder {
             stream_attempts: 5,
             fps: 60,
             trim: 0,
+            metadata: Vec::new(),
         }
     }
 

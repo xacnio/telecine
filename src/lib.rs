@@ -106,6 +106,7 @@ mod jpeg;
 mod jxl;
 mod jxr;
 mod loudness;
+mod metadata;
 mod mkv;
 mod mpeg_audio;
 mod mux;
@@ -119,6 +120,7 @@ mod repair;
 mod resample;
 mod rtmp;
 mod segments;
+mod split;
 // Audio encoders of macOS and Linux, built and tested everywhere.
 #[cfg_attr(windows, allow(dead_code))]
 mod sound_encode;
@@ -214,6 +216,7 @@ pub use output::Container;
 pub use packet_recorder::{PacketRecorder, PacketRecorderBuilder};
 pub use repair::{repair, Repair};
 pub use segments::{clear_replay_segments, save_replay_segments};
+pub use split::{Split, SplitPart};
 pub use stream::StreamStats;
 pub use subpicture::{SubtitleDecoder, SubtitleImage, SubtitlePiece};
 pub use subtitle::{parse_subtitles, subtitle_text, Cue, SubtitleCodec};
@@ -237,7 +240,7 @@ pub use encode::{hardware_encoders, Encoder, HardwareEncoder, Tuning};
 #[cfg(all(windows, any(feature = "x264", feature = "x265", feature = "svt-av1")))]
 pub use encode::soft::Preset;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-pub use export::{Corner, Export, ExportStats, Rotation, Watermark};
+pub use export::{Corner, Export, ExportStats, Join, JoinMethod, JoinStats, Rotation, Watermark};
 #[cfg(windows)]
 pub use gpu::GpuPriority;
 #[cfg(windows)]

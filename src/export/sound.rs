@@ -60,3 +60,17 @@ impl SoundOut {
         Encode::finish(&mut self.encoder, out)
     }
 }
+
+/// A packet of silence in `codec` for a track of `sample_rate` and
+/// `channels`, as the encoder makes it once past its start: for gaps in
+/// copied sound, which a file's packets can't leave.
+pub(crate) fn silent_packet(codec: AudioCodec, sample_rate: u32, channels: u32) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    crate::mf::com_any();
+    let mut encoder = SoundOut::new(codec, sample_rate, channels, 64)?;
+    let mut packets = Vec::new();
+    encoder.encode(&vec![0.0; 8192 * channels as usize], &mut packets)?;
+    encoder.finish(&mut packets)?;
+    let middle = packets.len() / 2;
+    packets.into_iter().nth(middle).map(|p| p.data).ok_or_else(|| crate::Error::Unsupported("no silence".into()))
+}

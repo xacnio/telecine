@@ -194,6 +194,27 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The file's tags but its title, which the segment's info holds, for the
+/// whole segment, their names in capitals as Matroska has them; nothing
+/// without any.
+fn tags_element(metadata: &[(String, String)]) -> Vec<u8> {
+    let mut tag = Vec::new();
+    element(&mut tag, 0x63C0, &[]);
+    for (key, value) in metadata.iter().filter(|(key, _)| key != "title") {
+        let mut simple = Vec::new();
+        text(&mut simple, 0x45A3, &key.to_ascii_uppercase());
+        text(&mut simple, 0x4487, value);
+        element(&mut tag, 0x67C8, &simple);
+    }
+    let mut out = Vec::new();
+    if metadata.iter().any(|(key, _)| key != "title") {
+        let mut tags = Vec::new();
+        element(&mut tags, 0x7373, &tag);
+        element(&mut out, 0x1254_C367, &tags);
+    }
+    out
+}
+
 /// A Matroska file being written.
 pub(crate) struct MkvSink {
     out: BufWriter<File>,
@@ -245,10 +266,14 @@ impl MkvSink {
         void(&mut head, SEEK_ROOM);
 
         let info_at = head.len() as u64;
+        let metadata = crate::metadata::from_init(init);
         let mut info = Vec::new();
         uint(&mut info, 0x2AD7B1, 1_000_000);
         text(&mut info, 0x4D80, "telecine");
         text(&mut info, 0x5741, "telecine");
+        if let Some((_, title)) = metadata.iter().find(|(key, _)| key == "title") {
+            text(&mut info, 0x7BA9, title);
+        }
         let duration_in_info = info.len();
         float(&mut info, DURATION, 0.);
         id(&mut head, INFO);
@@ -259,6 +284,7 @@ impl MkvSink {
 
         let tracks_at = head.len() as u64;
         head.extend_from_slice(&tracks_element(&tracks)?);
+        head.extend_from_slice(&tags_element(&metadata));
 
         let mut out = BufWriter::with_capacity(4 << 20, File::create(path)?);
         out.write_all(&head)?;

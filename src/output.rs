@@ -417,6 +417,8 @@ pub(crate) struct Outputs {
     stream_info: Option<StreamInfo>,
     /// Stats of the stream the writer ended last.
     pub ended_stream: Option<StreamStats>,
+    /// Tags written into files.
+    metadata: Vec<(String, String)>,
 }
 
 impl Outputs {
@@ -440,10 +442,18 @@ impl Outputs {
             stream: None,
             stream_info: None,
             ended_stream: None,
+            metadata: Vec::new(),
         })
     }
 
+    /// Tags for the files, in the init segment's `moov`.
+    pub fn with_metadata(mut self, metadata: Vec<(String, String)>) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
     pub fn init(&mut self, data: Vec<u8>) -> Result<()> {
+        let data = if self.metadata.is_empty() { data } else { crate::metadata::with_tags(&data, &self.metadata) };
         self.init = Some(Arc::new(data));
         if let Some(path) = self.pending.take() {
             self.open(&path)?;

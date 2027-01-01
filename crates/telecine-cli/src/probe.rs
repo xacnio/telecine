@@ -147,12 +147,16 @@ pub fn run(args: Args) -> Result<()> {
     let mut changes: Vec<(u64, i64)> = Vec::new();
     let mut totals: BTreeMap<u32, Totals> = BTreeMap::new();
     let mut count = 0u64;
+    let metadata = demuxer.metadata().to_vec();
     if args.json {
         write!(out, "{{\"file\":{},\"duration\":", json_string(&name))?;
         match demuxer.duration() {
             Some(d) => write!(out, "{}", seconds(d))?,
             None => write!(out, "null")?,
         }
+        let tags: Vec<String> =
+            metadata.iter().map(|(k, v)| format!("{}:{}", json_string(k), json_string(v))).collect();
+        write!(out, ",\"tags\":{{{}}}", tags.join(","))?;
         if args.packets {
             write!(out, ",\"packets\":[")?;
         }
@@ -225,6 +229,9 @@ pub fn run(args: Args) -> Result<()> {
     match demuxer.duration() {
         Some(d) => writeln!(out, "  duration {}", clock(d))?,
         None => writeln!(out, "  duration not given")?,
+    }
+    for (key, value) in &metadata {
+        writeln!(out, "  {key}: {value}")?;
     }
     for track in &tracks {
         let mut line = format!("  track {}: {}", track.id, describe(track));

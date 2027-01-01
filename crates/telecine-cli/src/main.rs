@@ -32,8 +32,11 @@ enum Command {
     Probe(probe::Args),
     /// Copies a file into another container or streams it, or encodes it again.
     Convert(convert::Args),
-    /// Joins fragmented MP4 recordings with the same tracks, without encoding.
+    /// Joins files one after another: copied when their tracks match, else
+    /// encoded into one size.
     Join(convert::JoinArgs),
+    /// Cuts a file into parts at keyframes, without encoding.
+    Split(convert::SplitArgs),
     /// Finishes a recording that was cut off, such as by a crash.
     Repair(convert::RepairArgs),
     /// Records the screen and its sound.
@@ -54,6 +57,7 @@ fn main() -> ExitCode {
         Command::Probe(args) => probe::run(args),
         Command::Convert(args) => convert::run(args),
         Command::Join(args) => convert::join(args),
+        Command::Split(args) => convert::split(args),
         Command::Repair(args) => convert::repair(args),
         Command::Record(args) => record::run(args),
         Command::AudioDevices => record::devices(),

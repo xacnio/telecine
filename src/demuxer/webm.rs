@@ -16,6 +16,14 @@ const INFO: u32 = 0x1549_A966;
 const TRACKS: u32 = 0x1654_AE6B;
 const TIMECODE_SCALE: u32 = 0x2A_D7B1;
 const DURATION: u32 = 0x4489;
+const TITLE: u32 = 0x7BA9;
+const TAGS: u32 = 0x1254_C367;
+const TAG: u32 = 0x7373;
+const TARGETS: u32 = 0x63C0;
+const TARGET_TYPE_VALUE: u32 = 0x68CA;
+const SIMPLE_TAG: u32 = 0x67C8;
+const TAG_NAME: u32 = 0x45A3;
+const TAG_STRING: u32 = 0x4487;
 const CLUSTER_TIME: u32 = 0xE7;
 const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
@@ -102,6 +110,10 @@ pub(super) struct Mkv {
     cluster_at: u64,
     tracks: HashMap<u32, MkvTrack>,
     pub keys: Keys,
+    /// A cluster was reached.
+    pub in_cluster: bool,
+    /// The file's title and its tags for the whole file.
+    pub metadata: Vec<(String, String)>,
 }
 
 /// An EBML number read from the stream, with whether all its value bits are
@@ -207,6 +219,7 @@ impl Mkv {
         // The segment and clusters are walked into, whatever their size says.
         if id == CLUSTER {
             self.cluster_at = at;
+            self.in_cluster = true;
         }
         if id == SEGMENT || id == CLUSTER {
             return Ok(true);
@@ -215,7 +228,7 @@ impl Mkv {
             // Nothing else is read with an unknown size; its children come next.
             return Ok(true);
         }
-        let wanted = matches!(id, INFO | TRACKS | CLUSTER_TIME | SIMPLE_BLOCK | BLOCK_GROUP);
+        let wanted = matches!(id, INFO | TRACKS | TAGS | CLUSTER_TIME | SIMPLE_BLOCK | BLOCK_GROUP);
         if !wanted || size > MAX_ELEMENT {
             let mut left = size;
             while left > 0 {
@@ -232,8 +245,10 @@ impl Mkv {
             INFO => children(&body, |id, b| match id {
                 TIMECODE_SCALE => self.scale = uint(b),
                 DURATION => self.length = Some(float(b)).filter(|d| d.is_finite() && *d > 0.),
+                TITLE => crate::metadata::set(&mut self.metadata, "title", &String::from_utf8_lossy(b)),
                 _ => {}
             }),
+            TAGS => self.tags(&body),
             TRACKS => self.tracks(&body, tracks),
             CLUSTER_TIME => self.cluster_time = uint(&body) as i64,
             SIMPLE_BLOCK => self.block(&body, None, None, 0, tracks, queue),
@@ -253,6 +268,45 @@ impl Mkv {
             _ => {}
         }
         Ok(true)
+    }
+
+    /// The simple tags of the `Tags` whose target is the whole file, as
+    /// lowercase keys; tags of tracks, chapters or editions are left out.
+    fn tags(&mut self, body: &[u8]) {
+        children(body, |id, tag| {
+            if id != TAG {
+                return;
+            }
+            let mut whole = true;
+            let mut found = Vec::new();
+            children(tag, |id, b| match id {
+                TARGETS => children(b, |id, b| match id {
+                    TARGET_TYPE_VALUE => whole &= uint(b) >= 50,
+                    // Tags of a track, edition, chapter or attachment: 0 is all of them.
+                    0x63C5 | 0x63C9 | 0x63C4 | 0x63C6 => whole &= uint(b) == 0,
+                    _ => {}
+                }),
+                SIMPLE_TAG => {
+                    let (mut name, mut value) = (None, None);
+                    children(b, |id, b| match id {
+                        TAG_NAME => name = Some(String::from_utf8_lossy(b).into_owned()),
+                        TAG_STRING => value = Some(String::from_utf8_lossy(b).trim_end_matches('\0').to_string()),
+                        _ => {}
+                    });
+                    if let (Some(name), Some(value)) = (name, value) {
+                        found.push((name, value));
+                    }
+                }
+                _ => {}
+            });
+            if whole {
+                for (name, value) in found {
+                    if !self.metadata.iter().any(|(k, _)| *k == crate::metadata::key(&name)) {
+                        crate::metadata::set(&mut self.metadata, &name, &value);
+                    }
+                }
+            }
+        });
     }
 
     fn tracks(&mut self, body: &[u8], tracks: &mut Vec<Track>) {

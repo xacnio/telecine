@@ -19,6 +19,8 @@ use crate::tuning::Encoder;
 use crate::video_decode::DecodedFrame;
 use crate::video_reader::VideoReader;
 
+pub(super) mod join;
+
 impl Export {
     pub(super) fn export(self, mut progress: impl FnMut(f64) -> bool) -> Result<ExportStats> {
         let began = Instant::now();
@@ -73,7 +75,8 @@ impl Export {
         let settings = audio::Settings { codec: self.audio_codec, kbps: self.audio_kbps, loudness: self.loudness };
         let mut audio_tracks = audio::Tracks::open(&self.source, tracks, &names, &settings, origin, (start, end))?;
 
-        let outputs = Arc::new(Mutex::new(Outputs::new(Some(self.target.clone()), container, None, None)?));
+        let outputs = Outputs::new(Some(self.target.clone()), container, None, None)?;
+        let outputs = Arc::new(Mutex::new(outputs.with_metadata(self.file_metadata())));
         let stats = Arc::new(MuxStats {
             bytes: AtomicU64::new(0),
             video_samples: AtomicU64::new(0),

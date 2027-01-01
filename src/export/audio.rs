@@ -137,13 +137,13 @@ enum Job {
 }
 
 /// One audio track's part of the export.
-struct Cut {
-    path: PathBuf,
-    track: Track,
+pub(super) struct Cut {
+    pub path: PathBuf,
+    pub track: Track,
     /// The packets' time of the video's first frame.
-    origin: i64,
+    pub origin: i64,
     /// 100 ns from the first frame.
-    range: (i64, i64),
+    pub range: (i64, i64),
 }
 
 impl Cut {
@@ -165,7 +165,7 @@ impl Cut {
 
     /// Decodes the part of the track inside the cut as 48 kHz stereo, with
     /// silence for gaps, as one sample count from the cut's start.
-    fn read(&self, mut each: impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
+    pub fn read(&self, mut each: impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
         let channels = CHANNELS as usize;
         let mut demuxer = self.open()?;
         let mut decoder = AudioDecoder::for_track(&self.track, Some((SAMPLE_RATE, CHANNELS as u16)))?;

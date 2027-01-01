@@ -36,6 +36,8 @@ use crate::recorder::describe;
 use crate::video_reader::VideoReader;
 use crate::{DecodedFrame, FrameReader};
 
+pub(super) mod join;
+
 impl Export {
     pub(super) fn export(self, mut progress: impl FnMut(f64) -> bool) -> Result<ExportStats> {
         let began = Instant::now();
@@ -103,7 +105,8 @@ impl Export {
             }
         };
 
-        let outputs = Arc::new(Mutex::new(Outputs::new(Some(self.target.clone()), container, None, None)?));
+        let outputs = Outputs::new(Some(self.target.clone()), container, None, None)?;
+        let outputs = Arc::new(Mutex::new(outputs.with_metadata(self.file_metadata())));
         let stats = Arc::new(MuxStats {
             bytes: AtomicU64::new(0),
             video_samples: AtomicU64::new(0),
@@ -136,7 +139,7 @@ impl Export {
         drop(mux_tx);
 
         let frame_hns = HNS_PER_SEC / fps as i64;
-        let mut uploaded: Option<(ID3D11Texture2D, (u32, u32))> = None;
+        let mut uploaded: Uploaded = None;
         let mut readback = FrameReader::new();
         let mut tone_map: Option<ToneMap> = None;
         let mut frames = 0u64;
@@ -186,50 +189,8 @@ impl Export {
                 let pts = (time - start).max(0).max(last_time + 1);
                 last_time = pts;
                 let (ticket, slot) = acquire(&encoder)?;
-                match decoded {
-                    Decoded::Own(frame) => {
-                        let (size, samples) = ((frame.width, frame.height), own_samples(&frame));
-                        let area = (frame.x, frame.y, frame.width, frame.height);
-                        let texture = frame.texture.as_ref();
-                        if let Some(texture) = texture
-                            && frame.is_hdr()
-                            && frame.bit_depth > 8
-                        {
-                            let tone_map = match &mut tone_map {
-                                Some(tone_map) => tone_map,
-                                None => tone_map.insert(ToneMap::new(&gpu.device)?),
-                            };
-                            let hlg = frame.transfer == 18;
-                            let sdr = tone_map.run(texture, frame.index, area, hlg, frame.full_range)?;
-                            converter.convert_picture(&sdr, 0, (0, 0, size.0 & !1, size.1 & !1), Samples::BT709, slot)?;
-                        } else if let Some(texture) = texture
-                            && converter.takes(samples, size)?
-                        {
-                            converter.convert_picture(texture, frame.index, area, samples, slot)?;
-                        } else {
-                            // What the video processor can't read the CPU
-                            // narrows to 8 bits.
-                            let nv12 = readback.nv12(&frame)?;
-                            let texture = upload(&gpu, &nv12, frame.width, frame.height, &mut uploaded)?;
-                            let samples = match frame.is_hdr() {
-                                true => Samples::BT709,
-                                false => Samples::of(8, frame.matrix, frame.transfer, frame.full_range),
-                            };
-                            converter.convert_picture(&texture, 0, (0, 0, frame.width, frame.height), samples, slot)?;
-                        }
-                    }
-                    Decoded::Media(sample, _) => match reader::frame_of(sample)? {
-                        Frame::Gpu(texture, slice) => converter.convert_decoded(&texture, slice, picture, slot)?,
-                        Frame::Memory(sample) => {
-                            let texture = upload_sample(&gpu, &sample, &mut uploaded)?;
-                            converter.convert_decoded(&texture, 0, picture, slot)?;
-                        }
-                    },
-                    Decoded::Nvdec(frame, _) => {
-                        let texture = upload(&gpu, frame.data, frame.stride(), frame.rows(), &mut uploaded)?;
-                        converter.convert_decoded(&texture, 0, picture, slot)?;
-                    }
-                }
+                let scratch = (&mut readback, &mut tone_map, &mut uploaded);
+                convert_frame(&gpu, &mut converter, decoded, picture, slot, scratch)?;
                 if let Some(overlay) = &overlay {
                     overlay.draw(slot)?;
                 }
@@ -346,6 +307,67 @@ impl MediaAudio {
         }
         Ok(out)
     }
+}
+
+/// A texture pictures the CPU holds are copied into, and its size.
+type Uploaded = Option<(ID3D11Texture2D, (u32, u32))>;
+
+/// Scales and converts a decoded picture of the `picture` size into the
+/// encoder's slot `slot`: on the video processor, tone mapped first if HDR,
+/// or read back and uploaded where the processor can't read it.
+fn convert_frame(
+    gpu: &Gpu,
+    converter: &mut Converter,
+    decoded: Decoded,
+    picture: (u32, u32),
+    slot: usize,
+    (readback, tone_map, uploaded): (&mut FrameReader, &mut Option<ToneMap>, &mut Uploaded),
+) -> Result<()> {
+    match decoded {
+        Decoded::Own(frame) => {
+            let (size, samples) = ((frame.width, frame.height), own_samples(&frame));
+            let area = (frame.x, frame.y, frame.width, frame.height);
+            let texture = frame.texture.as_ref();
+            if let Some(texture) = texture
+                && frame.is_hdr()
+                && frame.bit_depth > 8
+            {
+                let tone_map = match tone_map {
+                    Some(tone_map) => tone_map,
+                    None => tone_map.insert(ToneMap::new(&gpu.device)?),
+                };
+                let hlg = frame.transfer == 18;
+                let sdr = tone_map.run(texture, frame.index, area, hlg, frame.full_range)?;
+                converter.convert_picture(&sdr, 0, (0, 0, size.0 & !1, size.1 & !1), Samples::BT709, slot)?;
+            } else if let Some(texture) = texture
+                && converter.takes(samples, size)?
+            {
+                converter.convert_picture(texture, frame.index, area, samples, slot)?;
+            } else {
+                // What the video processor can't read the CPU
+                // narrows to 8 bits.
+                let nv12 = readback.nv12(&frame)?;
+                let texture = upload(gpu, &nv12, frame.width, frame.height, uploaded)?;
+                let samples = match frame.is_hdr() {
+                    true => Samples::BT709,
+                    false => Samples::of(8, frame.matrix, frame.transfer, frame.full_range),
+                };
+                converter.convert_picture(&texture, 0, (0, 0, frame.width, frame.height), samples, slot)?;
+            }
+        }
+        Decoded::Media(sample, _) => match reader::frame_of(sample)? {
+            Frame::Gpu(texture, slice) => converter.convert_decoded(&texture, slice, picture, slot)?,
+            Frame::Memory(sample) => {
+                let texture = upload_sample(gpu, &sample, uploaded)?;
+                converter.convert_decoded(&texture, 0, picture, slot)?;
+            }
+        },
+        Decoded::Nvdec(frame, _) => {
+            let texture = upload(gpu, frame.data, frame.stride(), frame.rows(), uploaded)?;
+            converter.convert_decoded(&texture, 0, picture, slot)?;
+        }
+    }
+    Ok(())
 }
 
 /// Waits for a free encoder slot; an export has no deadline, only a stall limit.

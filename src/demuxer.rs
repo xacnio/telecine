@@ -281,6 +281,13 @@ impl<R: Read> Demuxer<R> {
         while !demuxer.known() && !demuxer.ended && demuxer.input.position < LOOK_AHEAD {
             demuxer.step()?;
         }
+        // Matroska's tags come after its tracks, before the first cluster.
+        while matches!(&demuxer.format, Format::Mkv(mkv) if !mkv.in_cluster)
+            && !demuxer.ended
+            && demuxer.input.position < LOOK_AHEAD
+        {
+            demuxer.step()?;
+        }
         // AC-3 and DTS take their config from a first frame.
         while !matches!(demuxer.format, Format::Mp4(_))
             && unlearned(&demuxer.tracks, &demuxer.queue)
@@ -317,6 +324,19 @@ impl<R: Read> Demuxer<R> {
             Format::Ps(ps) => ps.duration,
             Format::Avi(avi) => avi.duration,
             Format::Flv(flv) => flv.duration,
+        }
+    }
+
+    /// The file's tags, such as its title, artist or comment, with lowercase
+    /// keys (`title`, `artist`, `comment`, `date`, `encoder`, ...): from the
+    /// `udta` of MP4 and MOV (iTunes-style items, QuickTime keys and user
+    /// data), from the segment title and the tags of Matroska and WebM for
+    /// the whole file. Empty for other formats.
+    pub fn metadata(&self) -> &[(String, String)] {
+        match &self.format {
+            Format::Mp4(mp4) => &mp4.metadata,
+            Format::Mkv(mkv) => &mkv.metadata,
+            _ => &[],
         }
     }
 
@@ -1868,6 +1888,8 @@ struct Mp4 {
     from: HashMap<u32, u64>,
     /// What the `moov` says the media lasts, in 100 ns units.
     duration: Option<i64>,
+    /// The file's tags.
+    metadata: Vec<(String, String)>,
 }
 
 impl Mp4 {
@@ -2022,6 +2044,7 @@ impl Mp4 {
         self.table.clear();
         self.cursor = 0;
         self.duration = movie_duration(body);
+        self.metadata = crate::metadata::from_moov(body);
         let mut defaults = HashMap::new();
         if let Some(mvex) = find(body, b"mvex") {
             for (_, _, trex) in children(&mvex[8..]).filter(|(kind, ..)| kind == b"trex") {

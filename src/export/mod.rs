@@ -11,7 +11,11 @@ use crate::output::Container;
 use crate::tuning::{Encoder, Tuning};
 use crate::Decoder;
 
+pub use join::{Join, JoinMethod, JoinStats};
+pub(crate) use sound::silent_packet;
+
 mod audio;
+mod join;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod portable;
 mod sound;
@@ -54,6 +58,8 @@ pub struct Export {
     rotation: Option<Rotation>,
     watermark: Option<Watermark>,
     loudness: Option<f64>,
+    metadata: Vec<(String, String)>,
+    keep_metadata: bool,
 }
 
 /// A turn of the picture, for [`Export::rotate`].
@@ -200,6 +206,8 @@ impl Export {
             rotation: None,
             watermark: None,
             loudness: None,
+            metadata: Vec::new(),
+            keep_metadata: true,
         }
     }
 
@@ -291,6 +299,41 @@ impl Export {
     pub fn loudness(mut self, lufs: f64) -> Self {
         self.loudness = Some(lufs);
         self
+    }
+
+    /// Tags the file with `key` set to `value`, such as `title` or `comment`,
+    /// over the source's tags, which are kept; an empty value takes the key
+    /// out. MP4 and MOV keep tags in their `udta`, Matroska and WebM in their
+    /// title and tags; MPEG-TS keeps none. Keys are lowercase; see
+    /// [`Demuxer::metadata`](crate::Demuxer::metadata).
+    pub fn metadata(mut self, key: &str, value: &str) -> Self {
+        let key = crate::metadata::key(key);
+        self.metadata.retain(|(k, _)| *k != key);
+        self.metadata.push((key, value.to_string()));
+        self
+    }
+
+    /// Leaves out the source's tags; those given with
+    /// [`metadata`](Self::metadata) are still written.
+    pub fn strip_metadata(mut self) -> Self {
+        self.keep_metadata = false;
+        self
+    }
+
+    /// The tags the file gets: the source's unless stripped, then those given.
+    fn file_metadata(&self) -> Vec<(String, String)> {
+        let mut tags = Vec::new();
+        if self.keep_metadata
+            && let Ok(demuxer) = crate::demuxer::open_demuxer(&self.source)
+        {
+            tags = demuxer.metadata().to_vec();
+            // It named the source's encoder.
+            tags.retain(|(key, _)| key != "encoder");
+        }
+        for (key, value) in &self.metadata {
+            crate::metadata::set(&mut tags, key, value);
+        }
+        tags
     }
 
     /// Exports, calling `progress` with the share done (0 to 1) as it goes.
