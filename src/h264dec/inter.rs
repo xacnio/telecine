@@ -12,6 +12,9 @@ pub(super) const MAX: usize = 16;
 #[derive(Clone, Copy)]
 pub(super) struct Plane<'a, T> {
     pub data: &'a [T],
+    /// A frame whose fields are stored apart: `data` holds the top field's
+    /// rows, this the bottom field's.
+    pub bottom: Option<&'a [T]>,
     pub stride: usize,
     pub width: usize,
     pub height: usize,
@@ -22,7 +25,7 @@ impl<T: Sample> Plane<'_, T> {
     /// place when inside the picture, else copied to `buf`.
     #[inline(always)]
     fn source<'b>(&'b self, x: i32, y: i32, w: usize, h: usize, buf: &'b mut [T]) -> (&'b [T], usize) {
-        if x >= 0 && y >= 0 && x as usize + w <= self.width && y as usize + h <= self.height {
+        if x >= 0 && y >= 0 && x as usize + w <= self.width && y as usize + h <= self.height && self.bottom.is_none() {
             return (&self.data[y as usize * self.stride + x as usize..], self.stride);
         }
         self.fetch(x, y, w, h, buf);
@@ -34,9 +37,14 @@ impl<T: Sample> Plane<'_, T> {
     fn fetch(&self, x: i32, y: i32, w: usize, h: usize, out: &mut [T]) {
         let (mw, mh) = (self.width as i32 - 1, self.height as i32 - 1);
         for (r, row) in out.chunks_exact_mut(w).take(h).enumerate() {
-            let yy = (y + r as i32).clamp(0, mh) as usize * self.stride;
+            let yy = (y + r as i32).clamp(0, mh) as usize;
+            let line = match self.bottom {
+                Some(b) if yy & 1 == 1 => &b[(yy >> 1) * self.stride..],
+                Some(_) => &self.data[(yy >> 1) * self.stride..],
+                None => &self.data[yy * self.stride..],
+            };
             for (c, v) in row.iter_mut().enumerate() {
-                *v = self.data[yy + (x + c as i32).clamp(0, mw) as usize];
+                *v = line[(x + c as i32).clamp(0, mw) as usize];
             }
         }
     }

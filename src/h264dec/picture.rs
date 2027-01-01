@@ -1,10 +1,12 @@
 //! Decoded pictures shared between the thread decoding them and the ones
 //! predicting from them: samples, per-macroblock data and how many
-//! macroblock rows are final.
+//! lines are final.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+pub(super) use super::inter::Plane;
 
 /// A buffer one thread writes while others read the parts it is done with.
 /// Callers keep reads and writes apart; [`Picture`] tells them where.
@@ -23,10 +25,6 @@ impl<T> Shared<T> {
     pub fn new(v: Vec<T>) -> Self {
         let mut v = std::mem::ManuallyDrop::new(v);
         Self { ptr: v.as_mut_ptr(), len: v.len(), cap: v.capacity() }
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
     }
 
     /// # Safety
@@ -171,8 +169,8 @@ impl AnyPic {
 
     pub fn wait_all(&self) {
         match self {
-            Self::Narrow(p) => p.wait(p.height_mbs),
-            Self::Wide(p) => p.wait(p.height_mbs),
+            Self::Narrow(p) => p.wait_all(),
+            Self::Wide(p) => p.wait_all(),
         }
     }
 }
@@ -296,46 +294,62 @@ impl MbInfo {
     }
 }
 
-/// Reference pictures of one slice of a picture, by the ids of the
-/// pictures they are: what direct prediction from this picture maps its
-/// reference indices through.
+/// Reference pictures of one slice of a picture, by the keys of the
+/// pictures they are (see [`Picture::key`]): what direct prediction from
+/// this picture maps its reference indices through.
 pub(super) type SliceRefs = [Vec<u32>; 2];
+
+/// Field macroblock: [`MbInfo::flags`] of a macroblock of a field picture.
+pub(super) const FIELD: u16 = 512;
 
 pub(super) struct Picture<T> {
     /// Unique among pictures, for telling references apart.
     pub id: u32,
     pub width_mbs: usize,
+    /// Of the frame.
     pub height_mbs: usize,
     pub format: Format,
+    /// Coded as two field pictures: each field's lines, and macroblocks,
+    /// are stored apart, the top field's first.
+    pub fields: bool,
     pub luma: Shared<T>,
     pub cb: Shared<T>,
     pub cr: Shared<T>,
     /// Macroblocks in raster order, one picture's worth for each colour
     /// plane coded apart.
     pub mbs: Shared<MbInfo>,
-    pub slices: Vec<SliceRefs>,
-    rows: AtomicUsize,
+    /// Slices of the frame, or of each field.
+    pub slices: [OnceLock<Vec<SliceRefs>>; 2],
+    /// Luma lines final in each field.
+    lines: [AtomicUsize; 2],
     lock: Mutex<()>,
     changed: Condvar,
 }
 
 impl<T: Sample> Picture<T> {
-    pub fn new(id: u32, width_mbs: usize, height_mbs: usize, format: Format, buffers: Option<Buffers<T>>, slices: Vec<SliceRefs>) -> Self {
+    pub fn new(id: u32, width_mbs: usize, height_mbs: usize, format: Format, fields: bool, buffers: Option<Buffers<T>>) -> Self {
         let b = buffers.unwrap_or_else(|| Buffers::new(width_mbs, height_mbs, format));
         Self {
             id,
             width_mbs,
             height_mbs,
             format,
+            fields,
             luma: Shared::new(b.luma),
             cb: Shared::new(b.cb),
             cr: Shared::new(b.cr),
             mbs: Shared::new(b.mbs),
-            slices,
-            rows: AtomicUsize::new(0),
+            slices: Default::default(),
+            lines: Default::default(),
             lock: Mutex::new(()),
             changed: Condvar::new(),
         }
+    }
+
+    /// What tells the frame (`field` None) or one of its fields apart from
+    /// every other reference picture.
+    pub fn key(&self, field: Option<usize>) -> u32 {
+        self.id << 2 | field.map_or(0, |f| 1 + f as u32)
     }
 
     /// Luma samples a row, and chroma's.
@@ -348,32 +362,55 @@ impl<T: Sample> Picture<T> {
         16 >> self.format.shift().1
     }
 
-    /// Macroblock rows that are final.
-    pub fn rows(&self) -> usize {
-        self.rows.load(Ordering::Acquire)
+    /// Luma lines of a field.
+    fn field_lines(&self) -> usize {
+        self.height_mbs * 8
+    }
+
+    /// Luma lines final in field `f`.
+    fn lines(&self, f: usize) -> usize {
+        self.lines[f].load(Ordering::Acquire)
     }
 
     pub fn complete(&self) -> bool {
-        self.rows() >= self.height_mbs
+        self.lines(0).min(self.lines(1)) >= self.field_lines()
     }
 
-    /// Marks `rows` macroblock rows final.
-    pub fn publish(&self, rows: usize) {
+    /// Marks the first `rows` macroblock rows of the frame (`field` None)
+    /// or of field `field` final.
+    pub fn publish(&self, field: Option<usize>, rows: usize) {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.rows.store(rows, Ordering::Release);
+        match field {
+            None => {
+                for l in &self.lines {
+                    l.store(rows * 8, Ordering::Release);
+                }
+            }
+            Some(f) => self.lines[f].store(rows * 16, Ordering::Release),
+        }
         self.changed.notify_all();
     }
 
-    /// Waits until `rows` macroblock rows (at most all) are final.
-    pub fn wait(&self, rows: usize) {
-        let rows = rows.min(self.height_mbs);
-        if self.rows() >= rows {
+    /// Waits until luma line `line` of the frame (`field` None) or of field
+    /// `field`, and the lines above it, are final.
+    pub fn wait(&self, field: Option<usize>, line: usize) {
+        let (need, fields) = match field {
+            None => (line / 2 + 1, 0..2),
+            Some(f) => (line + 1, f..f + 1),
+        };
+        let need = need.min(self.field_lines());
+        let ready = || fields.clone().all(|f| self.lines(f) >= need);
+        if ready() {
             return;
         }
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        while self.rows() < rows {
+        while !ready() {
             guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    pub fn wait_all(&self) {
+        self.wait(None, self.height_mbs * 16 - 1);
     }
 
     /// Plane `p`: 0 luma, 1 Cb, 2 Cr.
@@ -385,21 +422,66 @@ impl<T: Sample> Picture<T> {
         }
     }
 
-    /// The final rows of plane `p` as one slice, for prediction.
-    pub fn plane_rows(&self, p: usize) -> &[T] {
-        let (mh, stride) = if p == 0 { (16, self.strides().0) } else { (self.chroma_mb_height(), self.strides().1) };
-        let lines = (self.rows() * mh).min(self.height_mbs * mh);
-        // SAFETY: Rows already published are no longer written.
-        unsafe { self.plane(p).read(0..lines * stride) }
+    /// Lines of a macroblock and the line stride of plane `p`.
+    fn plane_geometry(&self, p: usize) -> (usize, usize) {
+        if p == 0 { (16, self.strides().0) } else { (self.chroma_mb_height(), self.strides().1) }
     }
 
-    /// Data of the macroblock at `addr` of colour plane `colour`, once its
-    /// row is final.
-    pub fn mb(&self, colour: usize, addr: usize) -> &MbInfo {
-        debug_assert!(addr / self.width_mbs < self.rows());
-        let at = colour * self.width_mbs * self.height_mbs + addr;
+    /// The final lines of plane `p` of field `f` when fields are stored
+    /// apart, else of the frame, from its first line.
+    fn final_lines(&self, p: usize, f: usize) -> &[T] {
+        let (mh, stride) = self.plane_geometry(p);
+        let shift = mh.trailing_zeros();
+        let (start, lines) = if self.fields {
+            (f * self.height_mbs * mh / 2 * stride, (self.lines(f) << shift) >> 4)
+        } else {
+            (0, ((2 * self.lines(0).min(self.lines(1))) << shift) >> 4)
+        };
+        // SAFETY: Lines already published are no longer written.
+        unsafe { self.plane(p).read(start..start + lines * stride) }
+    }
+
+    /// Plane `p` of the frame (`field` None) or of field `field`, for
+    /// prediction: its final lines.
+    pub fn view(&self, p: usize, field: Option<usize>) -> Plane<'_, T> {
+        let (mh, stride) = self.plane_geometry(p);
+        let (width, height) = (stride, self.height_mbs * mh);
+        match (self.fields, field) {
+            (false, None) => Plane { data: self.final_lines(p, 0), bottom: None, stride, width, height },
+            (false, Some(f)) => {
+                let data = self.final_lines(p, 0);
+                Plane { data: data.get(f * stride..).unwrap_or_default(), bottom: None, stride: 2 * stride, width, height: height / 2 }
+            }
+            (true, Some(f)) => Plane { data: self.final_lines(p, f), bottom: None, stride, width, height: height / 2 },
+            (true, None) => Plane { data: self.final_lines(p, 0), bottom: Some(self.final_lines(p, 1)), stride, width, height },
+        }
+    }
+
+    /// Line `y` of plane `p` of the frame, once final.
+    pub fn line(&self, p: usize, y: usize) -> &[T] {
+        let v = self.view(p, None);
+        let (data, y) = match v.bottom {
+            Some(b) if y & 1 == 1 => (b, y >> 1),
+            Some(_) => (v.data, y >> 1),
+            None => (v.data, y),
+        };
+        &data[y * v.stride..y * v.stride + v.width]
+    }
+
+    /// Data of the macroblock at `addr` of colour plane `colour` (of field
+    /// `f`'s macroblocks when fields are stored apart), once its row is
+    /// final.
+    pub fn mb(&self, colour: usize, f: usize, addr: usize) -> &MbInfo {
+        let size = self.width_mbs * self.height_mbs;
+        let at = colour * size + if self.fields { f * size / 2 } else { 0 } + addr;
         // SAFETY: Published rows are no longer written.
         unsafe { &self.mbs.read(at..at + 1)[0] }
+    }
+
+    /// References of slice `slice` of the frame, or of field `f` when
+    /// fields are stored apart.
+    pub fn slice_refs(&self, f: usize, slice: u32) -> Option<&SliceRefs> {
+        self.slices[if self.fields { f } else { 0 }].get()?.get(slice as usize)
     }
 
     /// The buffers back, for the next picture, once nothing else holds it.

@@ -1,5 +1,5 @@
-//! The deblocking filter (8.7) for frame macroblocks, one macroblock row at
-//! a time.
+//! The deblocking filter (8.7) for frame and field pictures, one
+//! macroblock row at a time.
 
 use super::picture::{MbInfo, Sample, CONCEALED, INTRA, TRANSFORM_8X8};
 use super::tables::{qp_chroma, ALPHA, BETA, TC0};
@@ -11,7 +11,7 @@ pub(super) struct SliceFilter {
     pub beta_offset: i32,
     /// chroma_qp_index_offset and second_chroma_qp_index_offset.
     pub chroma_offset: [i32; 2],
-    /// Picture ids of the references in each list.
+    /// Keys of the pictures the references in each list are.
     pub refs: [Vec<u32>; 2],
 }
 
@@ -29,6 +29,8 @@ pub(super) struct Rows<'a, T> {
     pub shift: (u32, u32),
     /// Bit depth of luma and chroma.
     pub depth: [u8; 2],
+    /// A field picture.
+    pub field: bool,
 }
 
 const NO_REF: u32 = u32::MAX;
@@ -51,16 +53,21 @@ fn ref_ids(mb: &MbInfo, slices: &[SliceFilter]) -> [[u32; 2]; 4] {
     ids
 }
 
+/// Vectors apart by a luma sample or more: `ylim` quarter samples down,
+/// 2 in fields.
 #[inline(always)]
-fn far(a: [i16; 2], b: [i16; 2]) -> bool {
-    (a[0] as i32 - b[0] as i32).abs() >= 4 || (a[1] as i32 - b[1] as i32).abs() >= 4
+fn far(a: [i16; 2], b: [i16; 2], ylim: i32) -> bool {
+    (a[0] as i32 - b[0] as i32).abs() >= 4 || (a[1] as i32 - b[1] as i32).abs() >= ylim
 }
 
-/// 8.7.2.1 for one edge segment between 4x4 blocks `bp` of `p` and `bq` of `q`.
-fn strength(p: &MbInfo, pids: &[[u32; 2]; 4], bp: usize, q: &MbInfo, qids: &[[u32; 2]; 4], bq: usize, mb_edge: bool) -> u8 {
+/// 8.7.2.1 for one edge segment between 4x4 blocks `bp` of `p` and `bq` of
+/// `q`; `strong` for a macroblock edge intra macroblocks filter with bS 4.
+#[allow(clippy::too_many_arguments)]
+fn strength(p: &MbInfo, pids: &[[u32; 2]; 4], bp: usize, q: &MbInfo, qids: &[[u32; 2]; 4], bq: usize, strong: bool, ylim: i32) -> u8 {
     if p.flags & INTRA != 0 || q.flags & INTRA != 0 {
-        return if mb_edge { 4 } else { 3 };
+        return if strong { 4 } else { 3 };
     }
+    let far = |a, b| far(a, b, ylim);
     if (p.nonzero >> bp) & 1 != 0 || (q.nonzero >> bq) & 1 != 0 {
         return 2;
     }
@@ -188,6 +195,9 @@ pub(super) fn filter_row<T: Sample>(rows: &mut Rows<T>, width: usize, row: &[MbI
     let (sx, sy) = rows.shift;
     let (cw, ch) = (16 >> sx, 16 >> sy);
     let maxes = rows.depth.map(|d| (1 << d) - 1);
+    // Field macroblocks filter horizontal macroblock edges more gently and
+    // count vertical motion in field lines.
+    let (strong_h, ylim) = if rows.field { (3, 2) } else { (4, 4) };
     for x in 0..width {
         let q = &row[x];
         if q.flags & CONCEALED != 0 || q.slice as usize >= slices.len() {
@@ -210,7 +220,7 @@ pub(super) fn filter_row<T: Sample>(rows: &mut Rows<T>, width: usize, row: &[MbI
                 bs[1][e] = [inner[e]; 4];
             }
             bs[0][0] = [if left.is_some() { 4 } else { 0 }; 4];
-            bs[1][0] = [if top.is_some() { 4 } else { 0 }; 4];
+            bs[1][0] = [if top.is_some() { strong_h } else { 0 }; 4];
         } else {
             let qids = ref_ids(q, slices);
             let lids = left.map_or([[NO_REF; 2]; 4], |p| ref_ids(p, slices));
@@ -220,16 +230,16 @@ pub(super) fn filter_row<T: Sample>(rows: &mut Rows<T>, width: usize, row: &[MbI
                 for k in 0..4 {
                     if !skipped {
                         bs[0][e][k] = match (e, left) {
-                            (0, Some(p)) => strength(p, &lids, k * 4 + 3, q, &qids, k * 4, true),
+                            (0, Some(p)) => strength(p, &lids, k * 4 + 3, q, &qids, k * 4, true, ylim),
                             (0, None) => 0,
-                            _ => strength(q, &qids, k * 4 + e - 1, q, &qids, k * 4 + e, false),
+                            _ => strength(q, &qids, k * 4 + e - 1, q, &qids, k * 4 + e, false, ylim),
                         };
                     }
                     if !skipped || cat == 2 {
                         bs[1][e][k] = match (e, top) {
-                            (0, Some(p)) => strength(p, &tids, 12 + k, q, &qids, k, true),
+                            (0, Some(p)) => strength(p, &tids, 12 + k, q, &qids, k, strong_h == 4, ylim),
                             (0, None) => 0,
-                            _ => strength(q, &qids, (e - 1) * 4 + k, q, &qids, e * 4 + k, false),
+                            _ => strength(q, &qids, (e - 1) * 4 + k, q, &qids, e * 4 + k, false, ylim),
                         };
                     }
                 }

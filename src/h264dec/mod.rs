@@ -129,8 +129,7 @@ fn packed<T: Sample>(pic: &Picture<T>, time: i64, shown: Shown) -> Frame {
     let bit_depth = depth[0].max(depth[1]);
     let wide = bit_depth > 8;
     let bytes = 1 + wide as usize;
-    let (stride, cs) = pic.strides();
-    let (luma, cb, cr) = (pic.plane_rows(0), pic.plane_rows(1), pic.plane_rows(2));
+    let cs = pic.strides().1;
     let (cx, cw) = (x / 2, (x + w) / 2 - x / 2);
     let mut data = Vec::with_capacity((w * h + cw * 2 * (h / 2)) * bytes);
     // Samples as bytes: P010 keeps the value in the top bits.
@@ -141,7 +140,7 @@ fn packed<T: Sample>(pic: &Picture<T>, time: i64, shown: Shown) -> Frame {
             data.push(v as u8);
         }
     };
-    for row in luma.chunks_exact(stride).skip(y).take(h) {
+    for row in (y..y + h).map(|r| pic.line(0, r)) {
         if wide {
             for v in &row[x..x + w] {
                 put(&mut data, v.int(), depth[0]);
@@ -150,21 +149,22 @@ fn packed<T: Sample>(pic: &Picture<T>, time: i64, shown: Shown) -> Frame {
             data.extend(row[x..x + w].iter().map(|v| v.int() as u8));
         }
     }
-    let last = |p: &[T]| p.len() / cs - 1;
+    let last = pic.height_mbs * pic.chroma_mb_height() - 1;
     for r in 0..h / 2 {
+        // The chroma lines this output line takes.
+        let (a, b) = match format.chroma {
+            0 | 1 => (y / 2 + r, y / 2 + r),
+            _ => (y + 2 * r, (y + 2 * r + 1).min(last)),
+        };
+        let lines = [1, 2].map(|p| (pic.line(p, a), pic.line(p, b)));
         for i in 0..cw {
-            for plane in [cb, cr] {
+            for (la, lb) in lines {
                 let v = match format.chroma {
-                    0 | 1 => plane[(y / 2 + r) * cs + cx + i].int(),
-                    2 => {
-                        let (a, b) = (y + 2 * r, (y + 2 * r + 1).min(last(plane)));
-                        (plane[a * cs + cx + i].int() + plane[b * cs + cx + i].int() + 1) >> 1
-                    }
+                    0 | 1 => la[cx + i].int(),
+                    2 => (la[cx + i].int() + lb[cx + i].int() + 1) >> 1,
                     _ => {
-                        let (a, b) = (y + 2 * r, (y + 2 * r + 1).min(last(plane)));
                         let (c, d) = (x + 2 * i, (x + 2 * i + 1).min(cs - 1));
-                        let sum = plane[a * cs + c].int() + plane[a * cs + d].int() + plane[b * cs + c].int() + plane[b * cs + d].int();
-                        (sum + 2) >> 2
+                        (la[c].int() + la[d].int() + lb[c].int() + lb[d].int() + 2) >> 2
                     }
                 };
                 put(&mut data, v, depth[1]);
@@ -204,13 +204,11 @@ fn planes<T: Sample>(pic: &Picture<T>, shown: Shown) -> Planes {
     let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
     let format = pic.format;
     let (sx, sy) = format.shift();
-    let (stride, cs) = pic.strides();
-    let cut = |p: usize, x: usize, y: usize, w: usize, h: usize, st: usize| -> Vec<u16> {
-        let rows = pic.plane_rows(p);
-        (y..y + h).flat_map(|r| rows[r * st + x..r * st + x + w].iter().map(|v| v.int() as u16)).collect()
+    let cut = |p: usize, x: usize, y: usize, w: usize, h: usize| -> Vec<u16> {
+        (y..y + h).flat_map(|r| pic.line(p, r)[x..x + w].iter().map(|v| v.int() as u16)).collect()
     };
-    let chroma = |p: usize| if format.chroma == 0 { Vec::new() } else { cut(p, x >> sx, y >> sy, w >> sx, h >> sy, cs) };
-    Planes { width: w, height: h, format, planes: [cut(0, x, y, w, h, stride), chroma(1), chroma(2)] }
+    let chroma = |p: usize| if format.chroma == 0 { Vec::new() } else { cut(p, x >> sx, y >> sy, w >> sx, h >> sy) };
+    Planes { width: w, height: h, format, planes: [cut(0, x, y, w, h), chroma(1), chroma(2)] }
 }
 
 /// A picture to decode, of either sample size.
@@ -248,8 +246,8 @@ impl Work {
     /// Marks the picture done without decoding it.
     fn drop_picture(&self) {
         match self {
-            Self::Narrow(job) => job.pic.publish(job.pic.height_mbs),
-            Self::Wide(job) => job.pic.publish(job.pic.height_mbs),
+            Self::Narrow(job) => job.pic.publish(job.field, job.pic.height_mbs),
+            Self::Wide(job) => job.pic.publish(job.field, job.pic.height_mbs),
         }
     }
 }
@@ -312,6 +310,8 @@ struct Cpu {
     bit_depth: u8,
     /// The picture decoded last, for what a picture's slices leave out.
     last: Option<AnyPic>,
+    /// Slots whose pictures have one field decoded, and the other field.
+    lone: Vec<(usize, usize)>,
 }
 
 /// What the decoder keeps apart for each sample size.
@@ -353,6 +353,7 @@ impl Cpu {
             size: (0, 0),
             bit_depth: 8,
             last: None,
+            lone: Vec::new(),
         }
     }
 
@@ -361,6 +362,7 @@ impl Cpu {
         self.shown.clear();
         self.slots.clear();
         self.last = None;
+        self.lone.clear();
     }
 
     /// Keeps a picture's buffers when nothing else holds it.
@@ -386,16 +388,23 @@ impl Cpu {
         T::get(pic?).filter(|p| p.format == format).cloned()
     }
 
-    /// A reference picture from a place in `refs`.
-    fn reference<T: Sample>(&self, refs: &[h264::RefFrame], at: Option<usize>, format: Format) -> Option<RefPic<T>> {
-        let r = refs.get(at?)?;
+    /// A reference picture from a place in `refs`, a field of one for a
+    /// field picture.
+    fn reference<T: Sample>(&self, refs: &[h264::RefFrame], at: Option<usize>, format: Format, fields: bool) -> Option<RefPic<T>> {
+        let at = at?;
+        let (i, field) = if fields { (at >> 1, Some(at & 1)) } else { (at, None) };
+        let r = refs.get(i)?;
         let pic = Self::typed::<T>(self.slots.get(r.slot)?.as_ref(), format)?;
-        Some(RefPic { id: pic.id, pic, poc: r.top.min(r.bottom), long: r.long_term })
+        let pocs = [r.top, r.bottom];
+        let poc = field.map_or(r.top.min(r.bottom), |f| pocs[f]);
+        Some(RefPic { key: pic.key(field), field, pic, poc, pocs, long: r.long_term })
     }
 
     /// Queues picture `p` for decoding with samples of type `T`.
     fn submit<T: Kept>(&mut self, p: &h264::Picture, format: Format) -> Result<()> {
         let (width, height) = (p.sps.width_in_mbs as usize, p.sps.height_in_mbs as usize);
+        let field = p.header.field.then_some(p.header.bottom as usize);
+        let poc = field.map_or(p.top.min(p.bottom), |f| [p.top, p.bottom][f]);
         let sps = Arc::new(p.sps.clone());
         let pps = Arc::new(p.pps.clone());
         let mut slices = Vec::with_capacity(p.slices.len());
@@ -417,8 +426,9 @@ impl Cpu {
             let mut complete = true;
             for (l, list) in lists.iter_mut().enumerate() {
                 for &at in &unit.lists[l] {
-                    match self.reference(&p.refs, at, format).or_else(|| {
-                        stand_in.clone().map(|pic| RefPic { id: pic.id, pic, poc: p.top.min(p.bottom) - 1, long: false })
+                    match self.reference(&p.refs, at, format, field.is_some()).or_else(|| {
+                        let pocs = [poc - 1; 2];
+                        stand_in.clone().map(|pic| RefPic { key: pic.key(field), field, pic, poc: poc - 1, pocs, long: false })
                     }) {
                         Some(r) => list.push(r),
                         None => complete = false,
@@ -430,7 +440,7 @@ impl Cpu {
             }
             let mut data = rbsp(p.nal(unit));
             data.extend_from_slice(&[0; bits::PADDING]);
-            let ids: [Vec<u32>; 2] = [0, 1].map(|l| lists[l].iter().map(|r| r.id).collect());
+            let ids: [Vec<u32>; 2] = [0, 1].map(|l| lists[l].iter().map(|r| r.key).collect());
             filters.push(deblock::SliceFilter {
                 disable: header.disable_deblocking_filter_idc,
                 alpha_offset: header.alpha_offset_div2 * 2,
@@ -441,18 +451,31 @@ impl Cpu {
             refs_by_slice.push(ids);
             slices.push(SliceJob { header, data, lists });
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        let spare = T::spare(self);
-        let buffers = spare.iter().position(|b| b.fits(width, height, format)).map(|i| spare.swap_remove(i));
-        let pic = Arc::new(Picture::new(id, width, height, format, buffers, refs_by_slice));
-        let job = PictureJob { pic: pic.clone(), sps, pps, poc: p.top.min(p.bottom), slices, filters, fallback: last };
         if p.slot >= self.slots.len() {
             self.slots.resize(p.slot + 1, None);
         }
-        if let Some(old) = self.slots[p.slot].replace(T::wrap(pic.clone())) {
-            self.reclaim(old);
-        }
+        // A second field goes into its first field's picture.
+        let first = if p.second { Self::typed::<T>(self.slots[p.slot].as_ref(), format).filter(|f| f.fields) } else { None };
+        self.lone.retain(|l| l.0 != p.slot);
+        let pic = match first {
+            Some(pic) => pic,
+            None => {
+                let id = self.next_id;
+                self.next_id = self.next_id.wrapping_add(1) & (u32::MAX >> 2);
+                let spare = T::spare(self);
+                let buffers = spare.iter().position(|b| b.fits(width, height, format)).map(|i| spare.swap_remove(i));
+                let pic = Arc::new(Picture::new(id, width, height, format, field.is_some(), buffers));
+                if let Some(old) = self.slots[p.slot].replace(T::wrap(pic.clone())) {
+                    self.reclaim(old);
+                }
+                if let Some(f) = field {
+                    self.lone.push((p.slot, 1 - f));
+                }
+                pic
+            }
+        };
+        let _ = pic.slices[field.unwrap_or(0)].set(refs_by_slice);
+        let job = PictureJob { pic: pic.clone(), sps, pps, field, poc, slices, filters, fallback: last };
         self.last = Some(T::wrap(pic));
         let generation = self.generation.load(Ordering::Acquire);
         let workers = self.workers.get_or_insert_with(|| Workers::start(self.count, self.generation.clone()));
@@ -474,6 +497,7 @@ impl Accel for Cpu {
     const MONOCHROME: bool = true;
     const HIGH: bool = true;
     const GAPS: bool = true;
+    const FIELDS: bool = true;
 
     fn fits(&self, layout: &Layout) -> bool {
         self.size == (layout.width as usize / 16, layout.height as usize / 16) && self.bit_depth == layout.bit_depth
@@ -486,6 +510,7 @@ impl Accel for Cpu {
             self.slots.clear();
             self.spare.clear();
             self.spare_wide.clear();
+            self.lone.clear();
             self.last = None;
         }
         Ok(())
@@ -496,6 +521,16 @@ impl Accel for Cpu {
     }
 
     fn output(&mut self, slot: usize, time: i64, shown: Shown) {
+        // A field that never got its pair: the other one is left as it is.
+        if let Some(i) = self.lone.iter().position(|l| l.0 == slot)
+            && let Some(Some(pic)) = self.slots.get(slot)
+        {
+            let f = self.lone.swap_remove(i).1;
+            match pic {
+                AnyPic::Narrow(p) => p.publish(Some(f), p.height_mbs),
+                AnyPic::Wide(p) => p.publish(Some(f), p.height_mbs),
+            }
+        }
         if let Some(Some(pic)) = self.slots.get(slot) {
             self.shown.push_back((pic.clone(), time, shown));
         }

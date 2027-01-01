@@ -17,14 +17,19 @@ use crate::h264::{self, Matrices, Pps, Slice, Sps};
 /// A reference picture as a slice sees it.
 pub(super) struct RefPic<T> {
     pub pic: Arc<Picture<T>>,
-    pub id: u32,
+    /// The field taken, `None` for the frame.
+    pub field: Option<usize>,
+    /// [`Picture::key`] of what is taken.
+    pub key: u32,
     pub poc: i32,
+    /// Order counts of the top and the bottom field.
+    pub pocs: [i32; 2],
     pub long: bool,
 }
 
 impl<T> Clone for RefPic<T> {
     fn clone(&self) -> Self {
-        Self { pic: self.pic.clone(), id: self.id, poc: self.poc, long: self.long }
+        Self { pic: self.pic.clone(), field: self.field, key: self.key, poc: self.poc, pocs: self.pocs, long: self.long }
     }
 }
 
@@ -41,6 +46,8 @@ pub(super) struct PictureJob<T> {
     pub pic: Arc<Picture<T>>,
     pub sps: Arc<Sps>,
     pub pps: Arc<Pps>,
+    /// The field decoded, `None` for a frame.
+    pub field: Option<usize>,
     pub poc: i32,
     pub slices: Vec<SliceJob<T>>,
     pub filters: Vec<SliceFilter>,
@@ -288,6 +295,10 @@ pub(super) struct Decoder<'a, T: Sample> {
     /// where its macroblocks start.
     pub colour: usize,
     mb_base: usize,
+    /// The field decoded, `None` for a frame, and where its macroblock rows
+    /// start in the picture's storage.
+    pub parity: Option<usize>,
+    field_rows: usize,
     /// qpprime_y_zero_transform_bypass_flag.
     pub lossless: bool,
     /// The macroblock is a field macroblock: coefficients come in field
@@ -318,7 +329,9 @@ pub(super) const D: usize = 3;
 /// Decodes a whole picture; every row ends published, whatever happens.
 pub(super) fn decode_picture<T: Sample>(job: &PictureJob<T>, scratch: &mut Scratch<T>) {
     let pic = &*job.pic;
-    let (width, height) = (pic.width_mbs, pic.height_mbs);
+    let width = pic.width_mbs;
+    let height = if job.field.is_some() { pic.height_mbs / 2 } else { pic.height_mbs };
+    let field_rows = job.field.map_or(0, |f| f * height);
     let format = pic.format;
     let (stride, cstride) = pic.strides();
     for (t, top) in scratch.top.iter_mut().enumerate() {
@@ -338,9 +351,11 @@ pub(super) fn decode_picture<T: Sample>(job: &PictureJob<T>, scratch: &mut Scrat
         scratch.scales = Some((matrices, qps, s));
     }
     let scales: *const Scales = &*scratch.scales.as_ref().unwrap().2;
-    // SAFETY: The picture is new to this thread and no one reads it yet.
-    unsafe {
-        for m in pic.mbs.write(0..pic.mbs.len()) {
+    let mb_base = |colour: usize| (colour * pic.height_mbs + field_rows) * width;
+    for colour in 0..format.planes() {
+        // SAFETY: The picture, or this field of it, is new to this thread
+        // and no one reads it yet.
+        for m in unsafe { pic.mbs.write(mb_base(colour)..mb_base(colour) + width * height) } {
             m.slice = NONE;
         }
     }
@@ -364,8 +379,10 @@ pub(super) fn decode_picture<T: Sample>(job: &PictureJob<T>, scratch: &mut Scrat
         qp_off,
         colour: 0,
         mb_base: 0,
+        parity: job.field,
+        field_rows,
         lossless: job.sps.transform_bypass,
-        field: false,
+        field: job.field.is_some(),
         addr: 0,
         mbx: 0,
         mby: 0,
@@ -379,7 +396,7 @@ pub(super) fn decode_picture<T: Sample>(job: &PictureJob<T>, scratch: &mut Scrat
     };
     for colour in 0..format.planes() {
         d.colour = colour;
-        d.mb_base = colour * width * height;
+        d.mb_base = mb_base(colour);
         d.finished = 0;
         for (index, slice) in job.slices.iter().enumerate() {
             if format.separate && slice.header.colour_plane as usize != colour {
@@ -395,7 +412,7 @@ pub(super) fn decode_picture<T: Sample>(job: &PictureJob<T>, scratch: &mut Scrat
             break;
         }
     }
-    pic.publish(height);
+    pic.publish(job.field, height);
 }
 
 impl<'a, T: Sample> Decoder<'a, T> {
@@ -451,6 +468,21 @@ impl<'a, T: Sample> Decoder<'a, T> {
         if p == 0 { (16, 16, self.stride) } else { (self.cw, self.ch, self.cstride) }
     }
 
+    /// Lines `first..end` of plane `p` of the picture decoded (of the
+    /// field, when fields are stored apart).
+    ///
+    /// # Safety
+    ///
+    /// The lines are not published, and no other slice of them lives while
+    /// this one does.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn lines_mut(&self, p: usize, first: usize, end: usize) -> &'a mut [T] {
+        let (_, mh, st) = self.geometry(p);
+        let base = self.field_rows * mh;
+        // SAFETY: As the caller keeps.
+        unsafe { self.shared(p).write((base + first) * st..(base + end) * st) }
+    }
+
     /// The current macroblock row of plane `p`, and where the macroblock
     /// starts across it.
     ///
@@ -459,10 +491,10 @@ impl<'a, T: Sample> Decoder<'a, T> {
     /// No other slice of the row lives while this one does.
     #[allow(clippy::mut_from_ref)]
     unsafe fn row_mut(&self, p: usize) -> (&'a mut [T], usize) {
-        let (mw, mh, st) = self.geometry(p);
+        let (mw, mh, _) = self.geometry(p);
         // SAFETY: The current row is not published; the caller keeps other
         // slices of it away.
-        let rows = unsafe { self.shared(p).write(self.mby * mh * st..(self.mby + 1) * mh * st) };
+        let rows = unsafe { self.lines_mut(p, self.mby * mh, (self.mby + 1) * mh) };
         (rows, self.mbx * mw)
     }
 
@@ -610,8 +642,8 @@ impl<'a, T: Sample> Decoder<'a, T> {
                 });
             }
             for (i, r0) in lists[0].iter().enumerate().rev() {
-                s.col_map.retain(|&(id, _)| id != r0.id);
-                s.col_map.push((r0.id, i as i8));
+                s.col_map.retain(|&(key, _)| key != r0.key);
+                s.col_map.push((r0.key, i as i8));
             }
         }
         Some(s)
@@ -671,6 +703,9 @@ impl<'a, T: Sample> Decoder<'a, T> {
         if self.mb.transform8 {
             self.cur.flags |= TRANSFORM_8X8;
         }
+        if self.field {
+            self.cur.flags |= FIELD;
+        }
         if kind == Kind::Pcm {
             self.cur.qp = 0;
             self.cur.cbp = 0x2f;
@@ -700,10 +735,9 @@ impl<'a, T: Sample> Decoder<'a, T> {
             let r = self.finished;
             self.conceal_row(r);
             for p in 0..planes {
-                let (_, mh, st) = self.geometry(p);
-                let line = (r * mh + mh - 1) * st;
+                let (_, mh, _) = self.geometry(p);
                 // SAFETY: Rows from `r - 1` on are not published yet.
-                let src = unsafe { self.shared(p).read(line..line + st) };
+                let src = unsafe { self.lines_mut(p, r * mh + mh - 1, r * mh + mh) };
                 self.scratch.top[p].copy_from_slice(src);
             }
             let (stride, cs, ch) = (self.stride, self.cstride, self.ch);
@@ -715,22 +749,21 @@ impl<'a, T: Sample> Decoder<'a, T> {
             unsafe {
                 let row = self.pic.mbs.read(base + r * w..base + (r + 1) * w);
                 let above = (r > 0).then(|| self.pic.mbs.read(base + (r - 1) * w..base + r * w));
-                let chroma = |p: usize| {
-                    if planes == 3 { self.shared(p).write(cfirst * cs..(r + 1) * ch * cs) } else { Default::default() }
-                };
+                let chroma = |p: usize| if planes == 3 { self.lines_mut(p, cfirst, (r + 1) * ch) } else { Default::default() };
                 let mut rows = deblock::Rows {
-                    planes: [self.shared(0).write(first * stride..(r + 1) * 16 * stride), chroma(1), chroma(2)],
+                    planes: [self.lines_mut(0, first, (r + 1) * 16), chroma(1), chroma(2)],
                     top: [r * 16 - first, r * ch - cfirst],
                     stride: [stride, cs],
                     chroma: self.cat,
                     shift: (self.sx, self.sy),
                     depth: self.pic.format.depth,
+                    field: self.field,
                 };
                 deblock::filter_row(&mut rows, w, row, above, &self.job.filters);
             }
             self.finished = r + 1;
             if !self.pic.format.separate {
-                self.pic.publish(if self.finished == self.height { self.height } else { r });
+                self.pic.publish(self.parity, if self.finished == self.height { self.height } else { r });
             }
         }
     }
@@ -745,18 +778,25 @@ impl<'a, T: Sample> Decoder<'a, T> {
             if self.mbinfo(addr).slice != NONE {
                 continue;
             }
-            let fallback = self.job.fallback.as_ref();
+            // A field copies the other field of its frame, or the same
+            // field of a picture stored alike.
+            let fallback = self.job.fallback.as_ref().filter(|f| f.fields == self.pic.fields);
+            let from = match self.parity {
+                Some(f) if fallback.is_some_and(|b| std::ptr::eq(&**b, self.pic)) => Some(1 - f),
+                f => f,
+            };
             if let Some(f) = fallback {
-                f.wait(r + 1);
+                f.wait(from, (r + 1) * 16 - 1);
             }
             for p in 0..planes {
                 let (mw, mh, st) = self.geometry(p);
                 let grey = T::of((self.max_of(p) + 1) >> 1);
                 let plane = if p == 0 { self.colour } else { p };
+                let base = (from.unwrap_or(0) * self.height + r) * mh * st;
                 // SAFETY: Row `r` is not published; the fallback's row is final.
                 unsafe {
-                    let dst = self.shared(p).write(r * mh * st..(r + 1) * mh * st);
-                    let src = fallback.map(|f| f.plane(plane).read(r * mh * st..(r + 1) * mh * st));
+                    let dst = self.lines_mut(p, r * mh, (r + 1) * mh);
+                    let src = fallback.map(|f| f.plane(plane).read(base..base + mh * st));
                     for line in 0..mh {
                         let at = line * st + x * mw;
                         match src {
@@ -959,7 +999,8 @@ impl<'a, T: Sample> Decoder<'a, T> {
 
     /// Direct prediction of the 8x8 `q`: spatial with `spatial`, else temporal.
     fn direct(&mut self, s: &SliceState<T>, q: usize, spatial: Option<([i8; 2], [[i16; 2]; 2])>) -> Result<()> {
-        let col = &s.lists[1].first().ok_or(Error::Bad)?.pic;
+        let r1 = s.lists[1].first().ok_or(Error::Bad)?;
+        let col = &*r1.pic;
         let (qx, qy) = ((q & 1) * 2, (q >> 1) * 2);
         // Spatial prediction looks at the co-located block only to zero
         // vectors that aren't zero already.
@@ -967,16 +1008,41 @@ impl<'a, T: Sample> Decoder<'a, T> {
             Some((refs, mvs)) => (0..2).any(|l| refs[l] == 0 && mvs[l] != [0, 0]),
             None => true,
         };
+        // colPic (8.4.1.2.1): a field of it when its fields are stored
+        // apart, the one nearer in order for a frame.
+        let col_field = match (col.fields, self.parity) {
+            (false, _) => None,
+            (true, Some(_)) => r1.field,
+            (true, None) => {
+                let poc = self.job.poc;
+                Some(if (r1.pocs[0] - poc).abs() < (r1.pocs[1] - poc).abs() { 0 } else { 1 })
+            }
+        };
+        // mbAddrCol, with yM as a function of yCol, and vertMvScale: -1
+        // frame to field, 1 field to frame (Table 8-8).
+        let (w, addr) = (self.width, self.addr);
+        let y8 = qy / 2;
+        let (col_addr, scale) = match (self.parity, col_field) {
+            (Some(_), None) => (2 * w * (addr / w) + addr % w + w * y8, -1),
+            (None, Some(_)) => (w * (addr / (2 * w)) + addr % w, 1),
+            _ => (addr, 0),
+        };
+        let y_m = |y_col: usize| match scale {
+            -1 => (2 * y_col) % 16,
+            1 => 8 * ((addr / w) % 2) + 4 * (y_col / 8),
+            _ => y_col,
+        };
         let col_mb = if col_needed {
-            col.wait(self.mby + 1);
-            Some(*col.mb(self.colour, self.addr))
+            let row = col_addr / w;
+            col.wait(col_field, row * 16 + 15);
+            Some(*col.mb(self.colour, col_field.unwrap_or(0), col_addr))
         } else {
             None
         };
         for k in 0..4 {
             let (bx, by) = (qx + (k & 1), qy + (k >> 1));
-            let blk = bx + 4 * by;
-            let cblk = if s.direct_8x8 { [0, 3, 12, 15][q] } else { blk };
+            let (cx, cy) = if s.direct_8x8 { (qx + qx / 2, qy + qy / 2) } else { (bx, by) };
+            let cblk = cx + 4 * (y_m(cy * 4) / 4);
             // mvCol, refIdxCol and the list it came from.
             let colinfo = col_mb.map(|m| {
                 if m.intra() {
@@ -991,7 +1057,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
                 Some((refs, mvs)) => {
                     let mut mvs = mvs;
                     if let Some((mv, r, _)) = colinfo
-                        && !s.lists[1][0].long
+                        && !r1.long
                         && r == 0
                         && (-1..=1).contains(&mv[0])
                         && (-1..=1).contains(&mv[1])
@@ -1005,14 +1071,25 @@ impl<'a, T: Sample> Decoder<'a, T> {
                     self.set_motion(bx, by, 1, 1, refs, mvs);
                 }
                 None => {
-                    let (mv, r, l) = colinfo.unwrap_or(([0, 0], -1, 0));
+                    let (mut mv, r, l) = colinfo.unwrap_or(([0, 0], -1, 0));
                     let r0 = if r < 0 {
                         0
                     } else {
                         let m = col_mb.unwrap();
-                        let id = col.slices.get(m.slice as usize).and_then(|t| t[l].get(r as usize)).copied();
-                        id.and_then(|id| s.col_map.iter().find(|e| e.0 == id)).map_or(0, |e| e.1)
+                        let key = col.slice_refs(col_field.unwrap_or(0), m.slice).and_then(|t| t[l].get(r as usize)).copied();
+                        // refPicCol as the current picture's lists hold it.
+                        let key = key.map(|k| match (scale, self.parity) {
+                            (-1, Some(f)) => k & !3 | (1 + f as u32),
+                            (1, _) => k & !3,
+                            _ => k,
+                        });
+                        key.and_then(|key| s.col_map.iter().find(|e| e.0 == key)).map_or(0, |e| e.1)
                     };
+                    match scale {
+                        -1 => mv[1] /= 2,
+                        1 => mv[1] = mv[1].wrapping_mul(2),
+                        _ => {}
+                    }
                     let (m0, m1) = match s.dist_scale.get(r0 as usize).copied().flatten() {
                         Some(dsf) => {
                             let scale = |v: i16| ((dsf * v as i32 + 128) >> 8) as i16;
@@ -1410,7 +1487,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
         let (sx, sy) = (self.sx, self.sy);
         let mut pred = [[T::default(); 256]; 2];
         let mut cpred = [[[T::default(); 256]; 2]; 2];
-        let (pw, ph) = (self.width * 16, self.height * 16);
+        let ph = self.height * 16;
         let cat = self.cat;
         for l in 0..2 {
             if refs[l] < 0 {
@@ -1419,18 +1496,22 @@ impl<'a, T: Sample> Decoder<'a, T> {
             let r = &s.lists[l][refs[l] as usize];
             let mv = mvs[l];
             let my = mv[1] as i32;
-            // Rows the 6-tap filter reaches, and chroma's, as macroblock rows.
-            let bottom = (y as i32 + (my >> 2) + h as i32 + 3).clamp(0, ph as i32 - 1) as usize / 16;
+            // 4:2:0 chroma of a field from the other field sits a quarter
+            // line off (Table 8-10).
+            let cmy = match (cat, self.parity, r.field) {
+                (1, Some(1), Some(0)) => my + 2,
+                (1, Some(0), Some(1)) => my - 2,
+                _ => my,
+            };
+            // The last luma line the 6-tap filter reaches, and chroma's.
+            let bottom = (y as i32 + (my >> 2) + h as i32 + 3).clamp(0, ph as i32 - 1) as usize;
             let cbottom = match cat {
-                1 => ((y / 2) as i32 + (my >> 3) + (h / 2) as i32 + 1).clamp(0, ph as i32 / 2 - 1) as usize / 8,
-                2 => (y as i32 + (my >> 2) + h as i32 + 1).clamp(0, ph as i32 - 1) as usize / 16,
+                1 => ((y / 2) as i32 + (cmy >> 3) + (h / 2) as i32 + 1).clamp(0, ph as i32 / 2 - 1) as usize * 2 + 1,
+                2 => (y as i32 + (my >> 2) + h as i32 + 1).clamp(0, ph as i32 - 1) as usize,
                 _ => 0,
             };
-            r.pic.wait(bottom.max(cbottom) + 1);
-            let plane = |p: usize| {
-                let (w, h, st) = if p == 0 { (pw, ph, self.stride) } else { (pw >> sx, ph >> sy, self.cstride) };
-                inter::Plane { data: r.pic.plane_rows(if p == 0 { self.colour } else { p }), stride: st, width: w, height: h }
-            };
+            r.pic.wait(r.field, bottom.max(cbottom));
+            let plane = |p: usize| r.pic.view(if p == 0 { self.colour } else { p }, r.field);
             inter::luma(&plane(0), x as i32, y as i32, mv, w, h, &mut pred[l], self.max[0]);
             match cat {
                 3 => {
@@ -1442,7 +1523,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
                     let mx = mv[0] as i32;
                     let (ix, fx) = ((x / 2) as i32 + (mx >> 3), (mx & 7) as u32);
                     let (iy, fy) = if sy == 1 {
-                        ((y / 2) as i32 + (my >> 3), (my & 7) as u32)
+                        ((y / 2) as i32 + (cmy >> 3), (cmy & 7) as u32)
                     } else {
                         (y as i32 + (my >> 2), ((my & 3) << 1) as u32)
                     };

@@ -60,6 +60,10 @@ pub(crate) trait Accel {
     /// Whether it takes HEVC whose luma and chroma differ in bit depth.
     const MIXED_DEPTHS: bool = false;
 
+    /// Whether H.264 field pictures decode: a frame's two fields come as
+    /// two pictures in one slot, the second with [`h264::Picture::second`].
+    const FIELDS: bool = false;
+
     /// Whether the decoder and surfaces for `layout` are made.
     fn fits(&self, layout: &Layout) -> bool;
 
@@ -262,6 +266,7 @@ pub(crate) mod tests {
 
     impl Accel for Recorder {
         const LONG_SLICES: bool = true;
+        const FIELDS: bool = true;
 
         fn fits(&self, layout: &Layout) -> bool {
             self.layout == Some(*layout)
