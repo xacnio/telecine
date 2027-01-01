@@ -19,7 +19,7 @@ lists every gap.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
 - **Editing and export**: cut, crop, scale, watermark, join, repair, thumbnails, GIFs.
 - **Video decoding**: H.264, HEVC, VP9 and AV1 on the GPU (D3D11, NVDEC, VA-API, VideoToolbox),
-  and on the CPU: H.264 (to High 4:4:4, 10-bit and interlaced included), HEVC (range extensions included),
+  and on the CPU: H.264 (Extended to High 4:4:4, 10-bit and interlaced included), HEVC (range extensions included),
   VP8, VP9, AV1, MPEG-1, MPEG-2 and ProRes with decoders of its own.
 - **Pictures**: open and save JPEG, PNG, WebP, JPEG XL, HEIC, AVIF, TIFF and more, with codecs of its own
   for most; animated GIF, WebP, APNG and JPEG XL, and converting between them.
@@ -105,9 +105,7 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 **On every system**
 
-- The crate's own H.264 decoder takes no slice groups (FMO) and none of the
-  Extended profile's SP and SI slices or data partitioning. It shows 4:2:2
-  and 4:4:4 as 4:2:0.
+- The crate's own H.264 decoder shows 4:2:2 and 4:4:4 as 4:2:0.
 - The crate's own HEVC decoder takes none of the screen content coding
   extensions (palette mode, intra block copy, adaptive colour transform) and
   no separate colour planes, and shows 4:2:2 and 4:4:4 as 4:2:0. Inter
@@ -297,10 +295,12 @@ display order with their colour information (BT.601, BT.709, BT.2020, PQ, HLG):
 | Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP9), the CPU | NV12 or P010 in memory |
 | macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it), the CPU | NV12 or P010 in memory |
 
-On the CPU, H.264 is decoded by a decoder of this crate (Baseline to High
-4:4:4 Predictive: 8 to 14 bits, 4:2:0, 4:2:2 and 4:4:4 shown as 4:2:0,
-lossless, field pictures and MBAFF frames; bit-exact on the conformance
-streams it takes, about twice real time for 1080p60 on one core and faster
+On the CPU, H.264 is decoded by a decoder of this crate (Baseline, Extended
+and Main to High 4:4:4 Predictive: 8 to 14 bits, 4:2:0, 4:2:2 and 4:4:4
+shown as 4:2:0, lossless, field pictures and MBAFF frames, slice groups,
+slices in any order, redundant pictures, data partitioning, SP and SI
+slices; bit-exact on all 135 AVCv1 conformance streams and the FRExt and
+professional ones it takes, about twice real time for 1080p60 on one core and faster
 with more), and so are VP8
 (bit-exact on the test vectors of RFC 6386, about 200 frames a second for
 1080p on one core), HEVC (Main, Main 10, Main Still Picture and the range

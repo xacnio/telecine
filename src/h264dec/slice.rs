@@ -39,6 +39,11 @@ pub(super) struct SliceJob<T> {
     /// The NAL unit without emulation prevention, [`PADDING`] zeros after it.
     pub data: Vec<u8>,
     pub lists: [Vec<RefPic<T>>; 2],
+    /// A data partition A: the residual is in partitions B (intra) and C.
+    pub partitioned: bool,
+    /// Partitions B and C as `data` holds the NAL unit, with the bit of
+    /// their slice data after the header byte; `None` when lost.
+    pub parts: [Option<(Vec<u8>, usize)>; 2],
 }
 
 /// One picture to decode.
@@ -55,6 +60,12 @@ pub(super) struct PictureJob<T> {
     pub filters: Vec<SliceFilter>,
     /// What macroblocks no slice covers are copied from.
     pub fallback: Option<Arc<Picture<T>>>,
+    /// The slice group of each macroblock address, with slice groups.
+    pub groups: Option<Vec<u8>>,
+    /// Slices may leave rows for later ones: rows are finished only once
+    /// all are decoded (slice groups, redundant slices, which come last
+    /// and fill in only what the primary ones left out).
+    pub deferred: bool,
 }
 
 /// Dequantisation factors: LevelScale shifted by qP / 6 for each list,
@@ -207,6 +218,10 @@ pub(super) struct Mb<C> {
     pub ref0: bool,
     /// TransformBypassModeFlag: levels are the residual.
     pub bypass: bool,
+    /// Levels are kept as they are for SP and SI decoding.
+    pub raw: bool,
+    /// An SI macroblock.
+    pub si: bool,
 }
 
 impl<C: Coef> Default for Mb<C> {
@@ -227,6 +242,8 @@ impl<C: Coef> Default for Mb<C> {
             pcm: None,
             ref0: false,
             bypass: false,
+            raw: false,
+            si: false,
         }
     }
 }
@@ -271,6 +288,19 @@ pub(super) struct SliceState<'a, T> {
     /// What field macroblocks of a frame take in place of the above, by
     /// parity; empty unless the frame mixes field and frame macroblocks.
     pub fields: Vec<FieldRefs<T>>,
+    /// SP and SI slices, which `kind` calls P and I.
+    pub switching: Option<Switching>,
+}
+
+/// What SP and SI slices decode with.
+#[derive(Clone, Copy)]
+pub(super) struct Switching {
+    /// An SI slice: mb_type 0 is the SI macroblock.
+    pub si: bool,
+    /// sp_for_switch_flag.
+    pub switch: bool,
+    /// QSY.
+    pub qs: i32,
 }
 
 /// The reference fields of a field macroblock in a frame (8.4.2.1): each
@@ -344,6 +374,20 @@ pub(super) struct Decoder<'a, T: Sample> {
     /// QPY, below 0 only above 8 bits.
     pub qp: i32,
     pub last_dqp: bool,
+    /// [`PictureJob::groups`].
+    groups: Option<&'a [u8]>,
+    deferred: bool,
+    /// Partitions B and C of a partitioned slice.
+    pub parts: Option<Parts<'a>>,
+    /// Inter neighbours count no coefficients for CAVLC: an intra
+    /// macroblock of a partitioned slice with constrained intra prediction.
+    pub nc_intra: bool,
+}
+
+/// Readers of partitions B and C, and B's data for I_PCM samples.
+pub(super) struct Parts<'a> {
+    pub readers: [Option<Reader<'a>>; 2],
+    pub intra: &'a [u8],
 }
 
 pub(super) const A: usize = 0;
@@ -421,6 +465,10 @@ pub(super) fn decode_picture<T: Sample>(job: &PictureJob<T>, scratch: &mut Scrat
         mb: Box::default(),
         qp: 0,
         last_dqp: false,
+        groups: job.groups.as_deref(),
+        deferred: job.deferred,
+        parts: None,
+        nc_intra: false,
     };
     for colour in 0..format.planes() {
         d.colour = colour;
@@ -531,7 +579,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
     ///
     /// No other slice of the rows lives while this one does.
     #[allow(clippy::mut_from_ref)]
-    unsafe fn row_mut(&self, p: usize) -> (&'a mut [T], usize) {
+    pub(super) unsafe fn row_mut(&self, p: usize) -> (&'a mut [T], usize) {
         let (mw, mh, st) = self.geometry(p);
         if self.mbaff {
             let (pair, b) = (self.mby >> 1, self.mby & 1);
@@ -576,6 +624,12 @@ impl<'a, T: Sample> Decoder<'a, T> {
         *self.mb = Mb::default();
         let start = h.header_bits as usize - 8;
         let data = &job.data[1..];
+        #[cfg(test)]
+        super::tests::record(None);
+        self.parts = job.partitioned.then(|| Parts {
+            readers: [0, 1].map(|k| job.parts[k].as_ref().map(|(d, at)| Reader::new(&d[1..], *at))),
+            intra: job.parts[0].as_ref().map_or(&[][..], |(d, _)| &d[1..]),
+        });
         if self.mbaff {
             let _ = if pps.cabac {
                 let init = if state.kind == h264::I { 0 } else { 1 + h.cabac_init_idc as usize };
@@ -605,7 +659,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
                 if c.terminate() == 1 {
                     break Ok(());
                 }
-                addr += 1;
+                addr = self.next_mb(addr);
                 if addr >= total {
                     break bad();
                 }
@@ -629,7 +683,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
                 if r.overrun() {
                     break bad();
                 }
-                addr += 1;
+                addr = self.next_mb(addr);
                 if addr >= total {
                     break if skip_run.is_some_and(|n| n > 0) { bad() } else { Ok(()) };
                 }
@@ -638,14 +692,36 @@ impl<'a, T: Sample> Decoder<'a, T> {
         let _ = result;
     }
 
+    /// The next macroblock of the slice's slice group.
+    #[inline(always)]
+    pub fn next_mb(&self, addr: usize) -> usize {
+        match self.groups {
+            None => addr + 1,
+            Some(g) => {
+                let own = g[addr];
+                (addr + 1..g.len()).find(|&a| g[a] == own).unwrap_or(g.len())
+            }
+        }
+    }
+
     fn slice_state(&self, index: u32, job: &'a SliceJob<T>) -> Option<SliceState<'a, T>> {
         let h = &job.header;
         let sps = &*self.job.sps;
         let pps = &*self.job.pps;
-        let kind = h.kind;
-        if kind == h264::SP || kind == h264::SI {
+        let switching = (h.kind == h264::SP || h.kind == h264::SI)
+            .then(|| {
+                let qs = 26 + pps.init_qs_minus26 + h.qs_delta;
+                Switching { si: h.kind == h264::SI, switch: h.sp_for_switch, qs }
+            });
+        // SP and SI slices are 8-bit 4:2:0 CAVLC (Extended profile).
+        if switching.is_some_and(|w| pps.cabac || self.cat != 1 || self.qp_off != [0, 0] || !(0..=51).contains(&w.qs)) {
             return None;
         }
+        let kind = match h.kind {
+            h264::SP => h264::P,
+            h264::SI => h264::I,
+            k => k,
+        };
         let lists = &job.lists;
         let mut s = SliceState {
             header: h,
@@ -662,8 +738,13 @@ impl<'a, T: Sample> Decoder<'a, T> {
             dist_scale: Vec::new(),
             col_map: Vec::new(),
             fields: Vec::new(),
+            switching,
         };
-        let lists_used = if kind == h264::B { 2 } else if kind == h264::P { 1 } else { 0 };
+        let lists_used = match kind {
+            h264::B => 2,
+            h264::P => 1,
+            _ => 0,
+        };
         for l in 0..lists_used {
             if lists[l].len() != h.num_ref_idx_minus1[l] as usize + 1 {
                 return None;
@@ -741,7 +822,11 @@ impl<'a, T: Sample> Decoder<'a, T> {
     /// finished.
     pub fn start_mb(&mut self, s: &SliceState<T>, addr: usize) -> Result<()> {
         let (x, y) = (addr % self.width, addr / self.width);
-        if self.mbaff {
+        if self.deferred {
+            if !self.mbaff {
+                self.load_top(x, y);
+            }
+        } else if self.mbaff {
             self.finish_pairs((y >> 1).saturating_sub(1));
         } else {
             self.finish_rows(y);
@@ -783,7 +868,26 @@ impl<'a, T: Sample> Decoder<'a, T> {
         mb.cbp = 0;
         mb.pcm = None;
         mb.bypass = false;
+        mb.raw = false;
+        mb.si = false;
         Ok(())
+    }
+
+    /// With rows left unfinished, the line above the macroblock at (`x`,
+    /// `y`) as intra prediction takes it from the finished rows.
+    fn load_top(&mut self, x: usize, y: usize) {
+        if y == 0 {
+            return;
+        }
+        let planes = if self.cat == 0 { 1 } else { 3 };
+        for p in 0..planes {
+            let (mw, mh, st) = self.geometry(p);
+            let (from, to) = ((x * mw).saturating_sub(1), (x * mw + 2 * mw).min(st));
+            // SAFETY: Nothing is published or otherwise borrowed while rows
+            // are left unfinished.
+            let line = unsafe { self.lines_mut(p, y * mh - 1, y * mh) };
+            self.scratch.top[p][from..to].copy_from_slice(&line[from..to]);
+        }
     }
 
     /// After parsing: motion, reconstruction, and the macroblock's data kept.
@@ -808,6 +912,9 @@ impl<'a, T: Sample> Decoder<'a, T> {
         }
         if self.field {
             self.cur.flags |= FIELD;
+        }
+        if s.switching.is_some() {
+            self.cur.flags |= SWITCHING | if self.mb.si { SI_MB } else { 0 };
         }
         if kind == Kind::Pcm {
             self.cur.qp = 0;
@@ -1312,6 +1419,9 @@ impl<'a, T: Sample> Decoder<'a, T> {
             return self.pcm();
         }
         let intra = matches!(kind, Kind::INxN | Kind::I16);
+        if s.switching.is_some() && (self.mb.si || !intra) {
+            return self.switching_mb(s);
+        }
         if intra {
             for p in 0..self.luma_planes() {
                 self.intra_luma(s, p)?;
@@ -1335,7 +1445,10 @@ impl<'a, T: Sample> Decoder<'a, T> {
     fn pcm(&mut self) -> Result<()> {
         let at = self.mb.pcm.ok_or(Error::Bad)?;
         let job = self.job.slices.get(self.cur.slice as usize).ok_or(Error::Bad)?;
-        let data = &job.data[1..];
+        let data = match &self.parts {
+            Some(parts) => parts.intra,
+            None => &job.data[1..],
+        };
         let depth = self.pic.format.depth.map(|d| d as usize);
         let planes = if self.cat == 0 { 1 } else { 3 };
         let need = self.pcm_bytes();
@@ -1369,17 +1482,24 @@ impl<'a, T: Sample> Decoder<'a, T> {
 
     /// Whether a neighbouring macroblock's samples may be used for intra
     /// prediction.
-    fn intra_ok(&self, s: &SliceState<T>, n: usize) -> bool {
+    pub fn intra_ok(&self, s: &SliceState<T>, n: usize) -> bool {
         match self.nb(n) {
-            Some(m) => !s.constrained_intra || m.intra(),
+            Some(m) => !s.constrained_intra || self.constrained_ok(m),
             None => false,
         }
+    }
+
+    /// Whether constrained intra prediction may use macroblock `m`: an
+    /// intra one, SI only for SI macroblocks (8.3.1.2).
+    #[inline(always)]
+    pub fn constrained_ok(&self, m: &MbInfo) -> bool {
+        m.intra() && (m.flags & SI_MB == 0 || self.mb.si)
     }
 
     /// The edge samples of a block of plane `p` at sample (`bx`, `by`) in
     /// the macroblock, `N` wide, from the macroblock row `rows`.
     #[allow(clippy::too_many_arguments)]
-    fn luma_edges<const N: usize, const N2: usize>(
+    pub(super) fn luma_edges<const N: usize, const N2: usize>(
         &self,
         s: &SliceState<T>,
         p: usize,
@@ -1542,6 +1662,13 @@ impl<'a, T: Sample> Decoder<'a, T> {
 
     /// Chroma prediction of 4:2:0 and 4:2:2, then the residual.
     fn intra_chroma(&mut self, s: &SliceState<T>) {
+        self.intra_chroma_pred(s);
+        let mode = self.mb.chroma_mode;
+        self.residual_chroma((mode == 1 || mode == 2).then(|| 2 - mode));
+    }
+
+    /// Chroma prediction of 4:2:0 and 4:2:2 alone.
+    pub fn intra_chroma_pred(&mut self, s: &SliceState<T>) {
         if self.ch == 16 {
             self.intra_chroma_sized::<16>(s);
         } else {
@@ -1577,8 +1704,6 @@ impl<'a, T: Sample> Decoder<'a, T> {
             }
             intra::chroma::<T, H, 8>(self.mb.chroma_mode, &e, &mut rows[x..], cs, max);
         }
-        let mode = self.mb.chroma_mode;
-        self.residual_chroma((mode == 1 || mode == 2).then(|| 2 - mode));
     }
 
     /// [`intra_chroma`](Self::intra_chroma) in MBAFF frames, where half
@@ -1610,7 +1735,6 @@ impl<'a, T: Sample> Decoder<'a, T> {
                 }
             }
         }
-        self.residual_chroma((mode == 1 || mode == 2).then(|| 2 - mode));
     }
 
     fn residual_luma(&mut self, p: usize) {
@@ -1687,7 +1811,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
 
     /// Inter prediction of the macroblock from the motion in `cur`, by the
     /// largest blocks sharing motion.
-    fn inter_pred(&mut self, s: &SliceState<T>) {
+    pub(super) fn inter_pred(&mut self, s: &SliceState<T>) {
         let mut blocks: [(usize, usize, usize, usize); 16] = [(0, 0, 0, 0); 16];
         let mut n = 0;
         let same = |c: &MbInfo, a: usize, b: usize| {
@@ -2031,6 +2155,7 @@ impl<T: Sample> Decoder<'_, T> {
                     mb.shape = [P16X16, P16X8, P8X16, P8X8, P8X8][t as usize];
                     mb.preds = [L0; 4];
                     mb.ref0 = t == 4;
+                    mb.raw = s.switching.is_some();
                     return Ok(());
                 }
                 t - 5
@@ -2055,6 +2180,15 @@ impl<T: Sample> Decoder<'_, T> {
                     return Ok(());
                 }
                 t - 23
+            }
+            _ if s.switching.is_some_and(|w| w.si) => {
+                if t == 0 {
+                    // SI: predicted like Intra_4x4 (Table 7-12).
+                    mb.kind = Kind::INxN;
+                    (mb.si, mb.raw) = (true, true);
+                    return Ok(());
+                }
+                t - 1
             }
             _ => t,
         };
@@ -2152,7 +2286,7 @@ impl<T: Sample> Decoder<'_, T> {
         }
         self.qp = (self.qp + dqp + 52 + 2 * off) % (52 + off) - off;
         self.last_dqp = dqp != 0;
-        self.mb.bypass = self.lossless && self.qp + off == 0;
+        self.mb.bypass = self.lossless && self.qp + off == 0 || self.mb.raw;
         Ok(())
     }
 
@@ -2182,7 +2316,7 @@ fn add_mvd(mvp: [i16; 2], mvd: [i32; 2]) -> Result<[i16; 2]> {
 }
 
 /// Whether a 4x4 or 8x8 prediction mode has the samples it needs.
-fn mode_ok<T, const N: usize, const N2: usize>(mode: u8, e: &Edges<T, N, N2>) -> bool {
+pub(super) fn mode_ok<T, const N: usize, const N2: usize>(mode: u8, e: &Edges<T, N, N2>) -> bool {
     match mode {
         0 | 3 | 7 => e.has_top,
         1 | 8 => e.has_left,

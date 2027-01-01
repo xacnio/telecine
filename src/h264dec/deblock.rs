@@ -1,7 +1,7 @@
 //! The deblocking filter (8.7) for frame and field pictures, one
 //! macroblock row at a time.
 
-use super::picture::{MbInfo, Sample, CONCEALED, FIELD, INTRA, TRANSFORM_8X8};
+use super::picture::{MbInfo, Sample, CONCEALED, FIELD, INTRA, SWITCHING, TRANSFORM_8X8};
 use super::tables::{qp_chroma, ALPHA, BETA, TC0};
 
 /// What deblocking needs of a slice.
@@ -74,7 +74,7 @@ fn far(a: [i16; 2], b: [i16; 2], ylim: i32) -> bool {
 /// `q`; `strong` for a macroblock edge intra macroblocks filter with bS 4.
 #[allow(clippy::too_many_arguments)]
 fn strength(p: &MbInfo, pids: &[[u32; 2]; 4], bp: usize, q: &MbInfo, qids: &[[u32; 2]; 4], bq: usize, strong: bool, ylim: i32) -> u8 {
-    if p.flags & INTRA != 0 || q.flags & INTRA != 0 {
+    if (p.flags | q.flags) & (INTRA | SWITCHING) != 0 {
         return if strong { 4 } else { 3 };
     }
     let far = |a, b| far(a, b, ylim);
@@ -223,7 +223,7 @@ pub(super) fn filter_row<T: Sample>(rows: &mut Rows<T>, width: usize, row: &[MbI
         // Strengths of the four vertical then four horizontal edges. 4:2:2
         // chroma filters across the luma edges 8x8 transforms skip.
         let mut bs = [[[0u8; 4]; 4]; 2];
-        if q.flags & INTRA != 0 {
+        if q.flags & (INTRA | SWITCHING) != 0 {
             let inner = if t8 && cat != 2 { [0, 0, 3, 0] } else { [0, 3, 3, 3] };
             for e in 0..4 {
                 bs[0][e] = [inner[e]; 4];
@@ -377,7 +377,7 @@ fn filter_mbaff_mb<T: Sample>(
     let qf = field(q);
     let ylim = if qf { 2 } else { 4 };
     let t8 = q.flags & TRANSFORM_8X8 != 0;
-    let intra = |m: &MbInfo| m.flags & INTRA != 0;
+    let intra = |m: &MbInfo| m.flags & (INTRA | SWITCHING) != 0;
     let qids = ref_ids_of(q, Some(b), slices);
     // Lines of the macroblock are `k` picture lines apart.
     let k = 1 + qf as usize;

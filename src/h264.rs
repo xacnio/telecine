@@ -4,6 +4,10 @@
 use crate::bitstream::{rbsp, Bits};
 
 pub(crate) const SLICE: u8 = 1;
+/// Slice data partitions A, B and C (Extended profile).
+pub(crate) const PARTITION_A: u8 = 2;
+pub(crate) const PARTITION_B: u8 = 3;
+pub(crate) const PARTITION_C: u8 = 4;
 pub(crate) const IDR: u8 = 5;
 pub(crate) const SPS: u8 = 7;
 pub(crate) const PPS: u8 = 8;
@@ -18,6 +22,7 @@ pub(crate) fn ref_idc(nal: &[u8]) -> u8 {
     nal.first().map_or(0, |b| (b >> 5) & 3)
 }
 
+/// A slice, not a data partition.
 pub(crate) fn is_slice(kind: u8) -> bool {
     kind == SLICE || kind == IDR
 }
@@ -351,6 +356,25 @@ pub(crate) struct Pps {
     pub transform_8x8: bool,
     /// Lists as coded; empty when the PPS has none.
     pub scaling: Vec<Coded>,
+    /// Slice groups (FMO), when there are more than one.
+    pub slice_groups: Option<std::sync::Arc<SliceGroups>>,
+}
+
+/// How a PPS divides pictures into slice groups.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SliceGroups {
+    pub count: u32,
+    /// slice_group_map_type, 0 to 6.
+    pub map_type: u32,
+    /// run_length_minus1 of each group (type 0).
+    pub run_length_minus1: Vec<u32>,
+    /// top_left and bottom_right of each group but the last (type 2).
+    pub rects: Vec<(u32, u32)>,
+    /// slice_group_change_direction_flag and SliceGroupChangeRate (types 3 to 5).
+    pub change_direction: bool,
+    pub change_rate: u32,
+    /// slice_group_id of each map unit (type 6).
+    pub ids: Vec<u8>,
 }
 
 impl Pps {
@@ -374,23 +398,47 @@ fn more_data(b: &Bits, data: &[u8]) -> bool {
     b.position() < stop
 }
 
-/// The id of a PPS NAL unit that uses slice groups (FMO).
-pub(crate) fn fmo_pps(nal: &[u8]) -> Option<u32> {
-    let data = rbsp(nal.get(1..)?);
-    let b = &mut Bits::new(&data);
-    let id = b.ue()?;
-    b.ue()?;
-    b.skip(2);
-    (b.ue()? != 0).then_some(id)
+/// `(id, set)` of a PPS NAL unit. FMO (slice groups) is refused.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn pps(nal: &[u8]) -> Option<(u32, Pps)> {
+    pps_for(nal, 1).filter(|p| p.1.slice_groups.is_none())
 }
 
-/// `(id, set)` of a PPS NAL unit. FMO (slice groups) is refused.
-pub(crate) fn pps(nal: &[u8]) -> Option<(u32, Pps)> {
-    pps_for(nal, 1)
+fn slice_groups(b: &mut Bits) -> Option<Option<SliceGroups>> {
+    let count = b.ue_max(7)? + 1;
+    if count == 1 {
+        return Some(None);
+    }
+    let mut g = SliceGroups { count, map_type: b.ue_max(6)?, change_rate: 1, ..Default::default() };
+    match g.map_type {
+        0 => {
+            for _ in 0..count {
+                g.run_length_minus1.push(b.ue()?);
+            }
+        }
+        2 => {
+            for _ in 1..count {
+                g.rects.push((b.ue()?, b.ue()?));
+            }
+        }
+        3..=5 => {
+            g.change_direction = b.bit()? == 1;
+            g.change_rate = b.ue()?.checked_add(1)?;
+        }
+        6 => {
+            let units = b.ue_max(1 << 22)? + 1;
+            let size = 32 - (count - 1).leading_zeros();
+            for _ in 0..units {
+                g.ids.push(b.bits(size)? as u8);
+            }
+        }
+        _ => {}
+    }
+    Some(Some(g))
 }
 
 /// [`pps`] for a sequence of chroma_format_idc `chroma_format`, which
-/// decides how many 8x8 scaling lists the PPS codes.
+/// decides how many 8x8 scaling lists the PPS codes; slice groups taken.
 pub(crate) fn pps_for(nal: &[u8], chroma_format: u32) -> Option<(u32, Pps)> {
     let data = rbsp(nal.get(1..)?);
     let b = &mut Bits::new(&data);
@@ -398,9 +446,7 @@ pub(crate) fn pps_for(nal: &[u8], chroma_format: u32) -> Option<(u32, Pps)> {
     let sps = b.ue()?;
     let cabac = b.bit()? == 1;
     let bottom_field_pic_order_in_frame_present = b.bit()? == 1;
-    if b.ue()? != 0 {
-        return None;
-    }
+    let slice_groups = slice_groups(b)?.map(std::sync::Arc::new);
     let num_ref_idx_l0_minus1 = b.ue()?;
     let num_ref_idx_l1_minus1 = b.ue()?;
     let weighted_pred = b.bit()? == 1;
@@ -428,6 +474,7 @@ pub(crate) fn pps_for(nal: &[u8], chroma_format: u32) -> Option<(u32, Pps)> {
         redundant_pic_cnt_present,
         transform_8x8: false,
         scaling: Vec::new(),
+        slice_groups,
     };
     if more_data(b, &data) {
         pps.transform_8x8 = b.bit()? == 1;
@@ -462,7 +509,6 @@ pub(crate) fn colour_plane(nal: &[u8]) -> Option<u32> {
 pub(crate) const P: u32 = 0;
 pub(crate) const B: u32 = 1;
 pub(crate) const I: u32 = 2;
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) const SP: u32 = 3;
 pub(crate) const SI: u32 = 4;
 
@@ -523,9 +569,39 @@ pub(crate) struct Slice {
     pub disable_deblocking_filter_idc: u32,
     pub alpha_offset_div2: i32,
     pub beta_offset_div2: i32,
+    /// sp_for_switch_flag and slice_qs_delta of SP and SI slices.
+    pub sp_for_switch: bool,
+    pub qs_delta: i32,
+    /// slice_group_change_cycle of slice group map types 3 to 5.
+    pub slice_group_change_cycle: u32,
+    /// slice_id of a data partition A.
+    pub slice_id: u32,
     /// Bits before `slice_data()`, the NAL header byte included, counted
     /// without emulation prevention bytes.
     pub header_bits: u32,
+}
+
+/// The header of a data partition B or C.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Partition {
+    pub slice_id: u32,
+    pub colour_plane: u32,
+    pub redundant_pic_cnt: u32,
+    /// Bits before `slice_data()`, as [`Slice::header_bits`] counts them.
+    pub header_bits: u32,
+}
+
+/// Reads the header of a data partition B or C.
+pub(crate) fn partition(nal: &[u8], sps: &Sps, pps: &Pps) -> Option<Partition> {
+    let data = rbsp(nal.get(1..nal.len().min(16))?);
+    let b = &mut Bits::new(&data);
+    let slice_id = b.ue()?;
+    let colour_plane = if sps.separate_planes { b.bits(2)? as u32 } else { 0 };
+    let redundant_pic_cnt = if pps.redundant_pic_cnt_present { b.ue()? } else { 0 };
+    if b.position() > data.len() * 8 {
+        return None;
+    }
+    Some(Partition { slice_id, colour_plane, redundant_pic_cnt, header_bits: 8 + b.position() as u32 })
 }
 
 fn modifications(b: &mut Bits) -> Option<Vec<(u32, u32)>> {
@@ -552,7 +628,8 @@ fn weights(b: &mut Bits, count: u32, chroma: bool, w: &mut Weights, list: usize)
     Some(())
 }
 
-/// Parses a slice header. FMO slice groups aren't read; their PPS is refused.
+/// Parses a slice header, of a slice or of a data partition A (with its
+/// slice_id).
 pub(crate) fn slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Option<Slice> {
     let idr = nal_type(nal) == IDR;
     let data = rbsp(nal.get(1..)?);
@@ -592,7 +669,7 @@ pub(crate) fn slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Option<Slice> {
         slice.direct_spatial_mv_pred = b.bit()? == 1;
     }
     let (mut l0, mut l1) = (pps.num_ref_idx_l0_minus1, pps.num_ref_idx_l1_minus1);
-    if kind == P || kind == 3 || kind == B {
+    if kind == P || kind == SP || kind == B {
         if b.bit()? == 1 {
             l0 = b.ue()?;
             if kind == B {
@@ -610,7 +687,7 @@ pub(crate) fn slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Option<Slice> {
             slice.modifications[1] = modifications(b)?;
         }
     }
-    if (pps.weighted_pred && (kind == P || kind == 3)) || (pps.weighted_bipred_idc == 1 && kind == B) {
+    if (pps.weighted_pred && (kind == P || kind == SP)) || (pps.weighted_bipred_idc == 1 && kind == B) {
         let chroma = sps.chroma_format != 0 && !sps.separate_planes;
         let mut w = Weights { luma_log2_denom: b.ue_max(7)?, ..Default::default() };
         if chroma {
@@ -652,11 +729,11 @@ pub(crate) fn slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Option<Slice> {
         slice.cabac_init_idc = b.ue_max(2)?;
     }
     slice.qp_delta = b.se()?;
-    if kind == 3 || kind == SI {
-        if kind == 3 {
-            b.skip(1);
+    if kind == SP || kind == SI {
+        if kind == SP {
+            slice.sp_for_switch = b.bit()? == 1;
         }
-        b.se()?;
+        slice.qs_delta = b.se()?;
     }
     if pps.deblocking_filter_control_present {
         slice.disable_deblocking_filter_idc = b.ue_max(2)?;
@@ -664,6 +741,18 @@ pub(crate) fn slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Option<Slice> {
             slice.alpha_offset_div2 = b.se()?;
             slice.beta_offset_div2 = b.se()?;
         }
+    }
+    if let Some(g) = pps.slice_groups.as_deref()
+        && (3..=5).contains(&g.map_type)
+    {
+        // Ceil(Log2(PicSizeInMapUnits / SliceGroupChangeRate + 1)) bits.
+        let units = sps.width_in_mbs as u64 * (sps.height_in_mbs / (2 - sps.frame_mbs_only as u32)) as u64;
+        let rate = g.change_rate as u64;
+        let size = (0..32).find(|&n| rate << n >= units + rate).unwrap_or(32);
+        slice.slice_group_change_cycle = b.bits(size)? as u32;
+    }
+    if nal_type(nal) == PARTITION_A {
+        slice.slice_id = b.ue()?;
     }
     // Past the end means a cut header.
     if b.position() > data.len() * 8 {

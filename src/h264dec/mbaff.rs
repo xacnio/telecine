@@ -142,7 +142,7 @@ impl<T: Sample> Decoder<'_, T> {
             if addr & 1 == 1 && c.terminate() == 1 {
                 return Ok(());
             }
-            addr += 1;
+            addr = self.next_mb(addr);
             if addr >= total {
                 return bad();
             }
@@ -186,7 +186,7 @@ impl<T: Sample> Decoder<'_, T> {
             if r.overrun() {
                 return bad();
             }
-            addr += 1;
+            addr = self.next_mb(addr);
             if addr >= total {
                 return if skip_run.is_some_and(|n| n > 0) { bad() } else { Ok(()) };
             }
@@ -199,7 +199,7 @@ impl<T: Sample> Decoder<'_, T> {
     fn intra_sample(&self, s: &SliceState<T>, p: usize, rows: &[T], xn: i32, yn: i32) -> Option<T> {
         let (mw, mh, st) = self.geometry(p);
         let (pos, _, _, line) = self.neighbour(xn, yn, mw as i32, mh as i32)?;
-        if s.constrained_intra && !self.mbinfo(pos).intra() {
+        if s.constrained_intra && !self.constrained_ok(self.mbinfo(pos)) {
             return None;
         }
         let pair = self.mby >> 1;

@@ -11,12 +11,14 @@ mod cabac;
 mod cabac_mb;
 mod cavlc;
 mod deblock;
+mod fmo;
 mod idct;
 mod inter;
 mod intra;
 mod mbaff;
 mod picture;
 mod slice;
+mod switching;
 mod tables;
 
 use std::collections::VecDeque;
@@ -462,21 +464,28 @@ impl Cpu {
         let poc = field.map_or(p.top.min(p.bottom), |f| [p.top, p.bottom][f]);
         let sps = Arc::new(p.sps.clone());
         let pps = Arc::new(p.pps.clone());
-        let mut slices = Vec::with_capacity(p.slices.len());
-        let mut filters = Vec::with_capacity(p.slices.len());
-        let mut refs_by_slice = Vec::with_capacity(p.slices.len());
+        // Primary slices, then redundant ones by redundant_pic_cnt.
+        let mut units: Vec<&h264::SliceUnit> = p.slices.iter().filter(|u| u.header.is_some()).collect();
+        units.sort_by_key(|u| u.header.as_ref().map_or(0, |h| h.redundant_pic_cnt));
+        let primary = units.iter().take_while(|u| u.header.as_ref().is_some_and(|h| h.redundant_pic_cnt == 0)).count();
+        let groups = pps.slice_groups.as_deref().map(|g| {
+            let cycle = p.header.slice_group_change_cycle;
+            fmo::mb_groups(&p.sps, g, field.is_some(), cycle)
+        });
+        // Slices in any order but without slice groups decode by first macroblock.
+        let key = |u: &&h264::SliceUnit| u.header.as_ref().map_or((0, 0), |h| (h.colour_plane, h.first_mb));
+        if groups.is_none() && !units[..primary].is_sorted_by_key(key) {
+            units[..primary].sort_by_key(key);
+        }
+        let deferred = groups.is_some() || primary < units.len();
+        let mut slices = Vec::with_capacity(units.len());
+        let mut filters = Vec::with_capacity(units.len());
+        let mut refs_by_slice = Vec::with_capacity(units.len());
         let last = Self::typed::<T>(self.last.as_ref(), format);
         // What stands in for a reference that is missing.
         let stand_in = p.refs.iter().find_map(|r| Self::typed::<T>(self.slots.get(r.slot)?.as_ref(), format)).or_else(|| last.clone());
-        for unit in &p.slices {
+        for unit in units {
             let Some(header) = unit.header.clone() else { continue };
-            if header.kind == crate::h264::SP || header.kind == crate::h264::SI {
-                return Err(crate::Error::Unsupported("SP and SI slices (Extended profile) aren't decoded".into()));
-            }
-            // Redundant coded pictures repeat what the primary one has.
-            if header.redundant_pic_cnt > 0 {
-                continue;
-            }
             let mut lists: [Vec<RefPic<T>>; 2] = Default::default();
             let mut complete = true;
             for (l, list) in lists.iter_mut().enumerate() {
@@ -493,8 +502,17 @@ impl Cpu {
             if !complete {
                 continue;
             }
-            let mut data = rbsp(p.nal(unit));
+            let nal = p.nal(unit);
+            let mut data = rbsp(nal);
             data.extend_from_slice(&[0; bits::PADDING]);
+            let partitioned = crate::h264::nal_type(nal) == crate::h264::PARTITION_A;
+            let parts = unit.parts.map(|part| {
+                let nal = &p.data[part?.0..part?.0 + part?.1];
+                let at = crate::h264::partition(nal, &p.sps, &p.pps)?.header_bits as usize - 8;
+                let mut data = rbsp(nal);
+                data.extend_from_slice(&[0; bits::PADDING]);
+                Some((data, at))
+            });
             let ids: [Vec<u32>; 2] = [0, 1].map(|l| lists[l].iter().map(|r| r.key).collect());
             filters.push(deblock::SliceFilter {
                 disable: header.disable_deblocking_filter_idc,
@@ -504,7 +522,7 @@ impl Cpu {
                 refs: ids.clone(),
             });
             refs_by_slice.push(ids);
-            slices.push(SliceJob { header, data, lists });
+            slices.push(SliceJob { header, data, lists, partitioned, parts });
         }
         if p.slot >= self.slots.len() {
             self.slots.resize(p.slot + 1, None);
@@ -531,7 +549,8 @@ impl Cpu {
         };
         let _ = pic.slices[field.unwrap_or(0)].set(refs_by_slice);
         let pocs = [p.top, p.bottom];
-        let job = PictureJob { pic: pic.clone(), sps, pps, field, poc, pocs, slices, filters, fallback: last };
+        let job =
+            PictureJob { pic: pic.clone(), sps, pps, field, poc, pocs, slices, filters, fallback: last, groups, deferred };
         self.last = Some(T::wrap(pic));
         let generation = self.generation.load(Ordering::Acquire);
         let workers = self.workers.get_or_insert_with(|| Workers::start(self.count, self.generation.clone()));
@@ -554,6 +573,7 @@ impl Accel for Cpu {
     const HIGH: bool = true;
     const GAPS: bool = true;
     const FIELDS: bool = true;
+    const EXTENDED: bool = true;
 
     fn fits(&self, layout: &Layout) -> bool {
         self.size == (layout.width as usize / 16, layout.height as usize / 16) && self.bit_depth == layout.bit_depth
@@ -617,27 +637,55 @@ mod tests {
     use crate::bitstream::nal_units;
 
     /// Annex B split into access units: a new one starts at a parameter
-    /// set, delimiter or SEI after a slice, or at a slice whose first
-    /// macroblock is 0.
+    /// set, delimiter or SEI after a slice, or at the first slice of a new
+    /// primary picture (7.4.1.2.4), which may not be its first macroblock's.
     pub(super) fn access_units(data: &[u8]) -> Vec<Vec<u8>> {
+        use crate::h264 as syntax;
         let mut units = Vec::new();
         let mut unit = Vec::new();
         let mut slices = false;
-        let mut separate = false;
+        let (mut sps, mut pps) = (vec![None; 32], vec![None; 256]);
+        let mut current = None;
+        let mut firsts = Vec::new();
         for nal in nal_units(data) {
-            let kind = crate::h264::nal_type(nal);
-            if kind == crate::h264::SPS {
-                separate = crate::h264::sps(nal).is_some_and(|s| s.1.separate_planes);
+            let kind = syntax::nal_type(nal);
+            if kind == syntax::SPS
+                && let Some((id, s)) = syntax::sps(nal)
+            {
+                sps[id as usize & 31] = Some(s);
             }
-            // Colour planes coded apart (4:4:4 streams) start over at 0 too.
-            let plane = crate::h264::colour_plane(nal).unwrap_or(0);
-            let separate = plane > 0 && separate;
-            let first = crate::h264::is_slice(kind) && crate::h264::slice_start(nal).is_some_and(|s| s.0 == 0) && !separate;
+            if kind == syntax::PPS
+                && let Some((id, p)) = syntax::pps_for(nal, 1).or_else(|| syntax::pps_for(nal, 3))
+            {
+                pps[id as usize & 255] = Some(p);
+            }
+            let slice = syntax::is_slice(kind) || kind == syntax::PARTITION_A;
+            let header = slice.then(|| {
+                let id = syntax::slice_start(nal)?.2 as usize;
+                let p = pps.get(id)?.as_ref()?;
+                let h = syntax::slice(nal, sps.get(p.sps as usize)?.as_ref()?, p)?;
+                let idr = (kind == syntax::IDR).then_some(h.idr_pic_id);
+                let reference = syntax::ref_idc(nal) != 0;
+                let key = (id, h.frame_num, h.field, h.bottom, reference, idr, h.poc_lsb, h.delta_poc_bottom, h.delta_poc);
+                Some((key, (h.colour_plane, h.first_mb), h.redundant_pic_cnt))
+            });
+            let first = match header.flatten() {
+                Some((key, at, 0)) => {
+                    let new = current != Some(key) || firsts.contains(&at);
+                    if new {
+                        current = Some(key);
+                        firsts.clear();
+                    }
+                    firsts.push(at);
+                    new
+                }
+                _ => false,
+            };
             if slices && (matches!(kind, 6..=9) || first) {
                 units.push(std::mem::take(&mut unit));
                 slices = false;
             }
-            slices |= crate::h264::is_slice(kind);
+            slices |= slice;
             unit.extend_from_slice(&[0, 0, 0, 1]);
             unit.extend_from_slice(nal);
         }
@@ -645,6 +693,22 @@ mod tests {
             units.push(unit);
         }
         units
+    }
+
+    static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Residual bit ranges of each slice decoded while recording, and
+    /// whether their macroblock is intra.
+    static RECORDED: std::sync::Mutex<Vec<Vec<(usize, usize, bool)>>> = std::sync::Mutex::new(Vec::new());
+
+    /// A new slice (`None`), or the residual of a macroblock of the last.
+    pub(super) fn record(range: Option<(usize, usize, bool)>) {
+        if RECORDING.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut log = RECORDED.lock().unwrap();
+            match range {
+                None => log.push(Vec::new()),
+                Some(r) => log.last_mut().unwrap().push(r),
+            }
+        }
     }
 
     /// The pictures of `data`, interlaced ones woven.
@@ -934,6 +998,113 @@ mod tests {
             println!("{name} [{info}]: {} {report}", if ok { "PASS" } else { "FAIL" });
         }
         println!("{passed} of {total} pass");
+    }
+
+    /// The pictures of `data` decoded on one thread, as planes.
+    fn decode_planes(data: &[u8]) -> Vec<Planes> {
+        let mut d = H264Decoder::new().unwrap();
+        d.cpu = Cpu::new(1);
+        let mut frames = Vec::new();
+        for (i, unit) in access_units(data).iter().enumerate() {
+            d.decode(unit, i as i64).unwrap();
+            frames.extend(std::iter::from_fn(|| d.receive_planes()));
+        }
+        d.flush().unwrap();
+        frames.extend(std::iter::from_fn(|| d.receive_planes()));
+        frames
+    }
+
+    /// The CAVLC stream in `TC_H264_PARTITION` (no I_PCM, no constrained
+    /// intra prediction, slices in order) recoded with its non-IDR slices
+    /// as data partitions A, B and C decodes as it did.
+    #[test]
+    #[ignore]
+    fn decodes_data_partitions() {
+        use crate::bit_writer::BitWriter;
+        use crate::h264 as syntax;
+        let data = std::fs::read(std::env::var("TC_H264_PARTITION").expect("TC_H264_PARTITION")).unwrap();
+        RECORDING.store(true, std::sync::atomic::Ordering::Relaxed);
+        let whole = decode_planes(&data);
+        RECORDING.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut records = std::mem::take(&mut *RECORDED.lock().unwrap()).into_iter();
+        let (mut sps, mut pps) = (vec![None; 32], vec![None; 256]);
+        let mut out = Vec::new();
+        let (mut split, mut intra, mut inter) = (0, 0, 0);
+        for nal in nal_units(&data) {
+            let kind = syntax::nal_type(nal);
+            if kind == syntax::SPS {
+                let (id, s) = syntax::sps(nal).unwrap();
+                sps[id as usize] = Some(s);
+            }
+            if kind == syntax::PPS {
+                let (id, p) = syntax::pps_for(nal, 1).unwrap();
+                assert!(!p.constrained_intra_pred && !p.cabac);
+                pps[id as usize] = Some(p);
+            }
+            if !syntax::is_slice(kind) {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(nal);
+                continue;
+            }
+            let p = pps[syntax::slice_start(nal).unwrap().2 as usize].as_ref().unwrap();
+            let h = syntax::slice(nal, sps[p.sps as usize].as_ref().unwrap(), p).unwrap();
+            let ranges = records.next().expect("a slice decoded");
+            if kind == syntax::IDR {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(nal);
+                continue;
+            }
+            let rbsp = crate::bitstream::rbsp(&nal[1..]);
+            let bit = |i: usize| rbsp[i / 8] >> (7 - i % 8) & 1 == 1;
+            let last = rbsp.iter().rposition(|&b| b != 0).unwrap();
+            let stop = last * 8 + 7 - rbsp[last].trailing_zeros() as usize;
+            let end = h.header_bits as usize - 8;
+            let ue = |w: &mut BitWriter, v: u32| {
+                let n = 32 - (v + 1).leading_zeros();
+                w.put(0, n - 1);
+                w.put(v + 1, n);
+            };
+            // Partition A: the header, slice_id, then all but the residual.
+            let mut a = BitWriter::new();
+            (0..end).for_each(|i| a.bit(bit(i)));
+            ue(&mut a, h.first_mb);
+            let mut parts = [BitWriter::new(), BitWriter::new()];
+            for w in &mut parts {
+                ue(w, h.first_mb);
+                if p.redundant_pic_cnt_present {
+                    ue(w, h.redundant_pic_cnt);
+                }
+            }
+            let mut at = end;
+            for &(from, to, is_intra) in &ranges {
+                (at..from).for_each(|i| a.bit(bit(i)));
+                (from..to).for_each(|i| parts[!is_intra as usize].bit(bit(i)));
+                *if is_intra { &mut intra } else { &mut inter } += to - from;
+                at = to;
+            }
+            (at..stop).for_each(|i| a.bit(bit(i)));
+            let header = nal[0] & 0x60;
+            let rest = [syntax::PARTITION_B, syntax::PARTITION_C].into_iter().zip(parts);
+            for (kind, mut w) in [(syntax::PARTITION_A, a)].into_iter().chain(rest) {
+                w.bit(true);
+                out.extend_from_slice(&crate::h264_write::nal(header | kind, &w.finish()));
+            }
+            split += 1;
+        }
+        assert!(records.next().is_none());
+        let parted = decode_planes(&out);
+        let pictures = whole.len();
+        println!("{split} slices partitioned, {intra} bits of intra residual and {inter} of inter, {pictures} pictures");
+        assert_eq!(parted.len(), whole.len());
+        for (i, (a, b)) in parted.iter().zip(&whole).enumerate() {
+            assert!(a.planes == b.planes, "picture {i} differs");
+        }
+        // Without partitions C, the pictures still come, without inter residual.
+        let lost: Vec<u8> = nal_units(&out)
+            .filter(|n| syntax::nal_type(n) != syntax::PARTITION_C)
+            .flat_map(|n| [&[0, 0, 0, 1][..], n].concat())
+            .collect();
+        assert_eq!(decode_planes(&lost).len(), whole.len());
     }
 
     /// Decodes the H.264 in the file `TC_H264_SPEED` (MPEG-TS, MP4 or MKV)

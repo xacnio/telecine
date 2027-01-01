@@ -66,6 +66,12 @@ pub(crate) trait Accel {
     /// two pictures in one slot, the second with [`h264::Picture::second`].
     const FIELDS: bool = false;
 
+    /// Whether it takes H.264 slice groups (FMO), slices of a picture in
+    /// any order, redundant slices, data partitions and SP and SI slices.
+    /// Slices of a picture come as they are: a redundant one after its
+    /// primary picture's, partitions B and C with [`h264::SliceUnit::parts`].
+    const EXTENDED: bool = false;
+
     /// Whether the decoder and surfaces for `layout` are made.
     fn fits(&self, layout: &Layout) -> bool;
 

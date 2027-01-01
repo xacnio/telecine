@@ -264,6 +264,10 @@ pub(super) const TRANSFORM_8X8: u16 = 64;
 pub(super) const CONCEALED: u16 = 128;
 /// B_8x8 or P_8x8: the sub-macroblock partitions count for mvd context.
 pub(super) const SPLIT: u16 = 256;
+/// In an SP or SI slice: deblocked as intra macroblocks are.
+pub(super) const SWITCHING: u16 = 1024;
+/// An SI macroblock.
+pub(super) const SI_MB: u16 = 2048;
 
 /// coded_block_flag bit of the DC block of plane `p` (Intra_16x16 DC for
 /// luma, and for 4:4:4 chroma, chroma DC otherwise).

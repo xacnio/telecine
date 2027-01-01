@@ -97,6 +97,9 @@ pub(crate) struct SliceUnit {
     /// picture's lists take fields: twice the place, plus 1 for the bottom
     /// field.
     pub lists: [Vec<Option<usize>>; 2],
+    /// Data partitions B and C of a partition A, as [`at`](Self::at) and
+    /// [`len`](Self::len) give the slice.
+    pub parts: [Option<(usize, usize)>; 2],
 }
 
 /// A picture ready for the GPU.
@@ -144,8 +147,52 @@ impl Picture {
         }
         let lists = header.as_ref().map(|h| ref_lists(self, h)).unwrap_or_default();
         self.data.extend_from_slice(&[0, 0, 1]);
-        self.slices.push(SliceUnit { at: self.data.len(), len: nal.len(), header, lists });
+        self.slices.push(SliceUnit { at: self.data.len(), len: nal.len(), header, lists, parts: [None; 2] });
         self.data.extend_from_slice(nal);
+    }
+
+    /// Partition B or C to the partition A it goes with.
+    fn attach(&mut self, nal: &[u8]) {
+        let Some(p) = h264::partition(nal, &self.sps, &self.pps) else { return };
+        let k = (h264::nal_type(nal) - h264::PARTITION_B) as usize;
+        let found = self.slices.iter().rposition(|s| {
+            s.header.as_ref().is_some_and(|h| {
+                (h.slice_id, h.colour_plane, h.redundant_pic_cnt) == (p.slice_id, p.colour_plane, p.redundant_pic_cnt)
+            }) && h264::nal_type(&self.data[s.at..]) == h264::PARTITION_A
+        });
+        if let Some(i) = found
+            && self.slices[i].parts[k].is_none()
+        {
+            self.data.extend_from_slice(&[0, 0, 1]);
+            self.slices[i].parts[k] = Some((self.data.len(), nal.len()));
+            self.data.extend_from_slice(nal);
+        }
+    }
+}
+
+/// What tells a primary coded picture from the next (7.4.1.2.4).
+#[derive(Clone, PartialEq)]
+struct PictureId {
+    pps: u32,
+    frame_num: u32,
+    field: bool,
+    bottom: bool,
+    reference: bool,
+    idr: Option<u32>,
+    poc: (u32, i32, [i32; 2]),
+}
+
+impl PictureId {
+    fn of(nal: &[u8], pps: u32, h: &Slice) -> Self {
+        Self {
+            pps,
+            frame_num: h.frame_num,
+            field: h.field,
+            bottom: h.bottom,
+            reference: h264::ref_idc(nal) != 0,
+            idr: (h264::nal_type(nal) == h264::IDR).then_some(h.idr_pic_id),
+            poc: (h.poc_lsb, h.delta_poc_bottom, h.delta_poc),
+        }
     }
 }
 
@@ -169,8 +216,11 @@ pub(crate) struct State {
     pps: Vec<Option<Pps>>,
     /// Each PPS as sent: 4:4:4 sequences read more scaling lists from it.
     pps_nals: Vec<Vec<u8>>,
-    /// PPS ids last sent with slice groups (FMO), which aren't decoded.
+    /// PPS ids last sent with slice groups (FMO).
     fmo: Vec<bool>,
+    /// With [`Accel::EXTENDED`]: the picture the last slice belonged to,
+    /// and the first macroblocks (with colour planes) of its slices.
+    current: Option<(PictureId, Vec<(u32, u32)>)>,
     dpb: Vec<Frame>,
     pending: Option<Pending>,
     open: Option<Open>,
@@ -198,6 +248,7 @@ impl Default for State {
             pps: vec![None; 256],
             pps_nals: vec![Vec::new(); 256],
             fmo: vec![false; 256],
+            current: None,
             dpb: Vec::new(),
             pending: None,
             open: None,
@@ -220,6 +271,7 @@ impl State {
     pub fn reset(&mut self) {
         self.pending = None;
         self.open = None;
+        self.current = None;
         self.dpb.clear();
         self.fresh = true;
         self.skip_before = None;
@@ -235,23 +287,25 @@ impl State {
                 }
             }
             h264::PPS => {
-                if let Some((id, pps)) = h264::pps(nal).or_else(|| h264::pps_for(nal, 3))
+                if let Some((id, pps)) = h264::pps_for(nal, 1).or_else(|| h264::pps_for(nal, 3))
                     && let Some(slot) = self.pps.get_mut(id as usize)
                 {
+                    self.fmo[id as usize] = pps.slice_groups.is_some();
                     *slot = Some(pps);
-                    self.fmo[id as usize] = false;
                     self.pps_nals[id as usize] = nal.to_vec();
-                } else if let Some(id) = h264::fmo_pps(nal)
-                    && let Some(slot) = self.pps.get_mut(id as usize)
-                {
-                    *slot = None;
-                    self.fmo[id as usize] = true;
                 }
             }
             h264::END_OF_SEQUENCE => {
                 self.finish(accel)?;
                 self.open = None;
+                self.current = None;
                 self.fresh = true;
+            }
+            kind if A::EXTENDED && (h264::is_slice(kind) || kind == h264::PARTITION_A) => self.slice(accel, nal, time)?,
+            h264::PARTITION_B | h264::PARTITION_C if A::EXTENDED => {
+                if let Some(pending) = &mut self.pending {
+                    pending.picture.attach(nal);
+                }
             }
             kind if h264::is_slice(kind) => {
                 let Some((first_mb, _, pps_id)) = h264::slice_start(nal) else {
@@ -273,10 +327,48 @@ impl State {
         Ok(())
     }
 
+    /// A slice or partition A with [`Accel::EXTENDED`]: a new picture starts
+    /// at a slice whose header tells a new primary picture, or that starts
+    /// where one of the picture's slices did. Redundant slices join the
+    /// picture before them.
+    fn slice<A: Accel>(&mut self, accel: &mut A, nal: &[u8], time: i64) -> Result<()> {
+        let Some((_, _, pps_id)) = h264::slice_start(nal) else {
+            return Ok(());
+        };
+        let Some(pps) = self.pps.get(pps_id as usize).and_then(|p| p.as_ref()) else {
+            return Ok(());
+        };
+        let Some(sps) = self.sps.get(pps.sps as usize).and_then(|s| s.as_ref()) else {
+            return Ok(());
+        };
+        let Some(header) = h264::slice(nal, sps, pps) else {
+            return Ok(());
+        };
+        let id = PictureId::of(nal, pps_id, &header);
+        let first = (header.colour_plane, header.first_mb);
+        let new = header.redundant_pic_cnt == 0
+            && self.current.as_ref().is_none_or(|(current, firsts)| *current != id || firsts.contains(&first));
+        if new {
+            self.current = Some((id, Vec::new()));
+            self.finish(accel)?;
+            self.start(accel, nal, time)?;
+        }
+        if let Some((_, firsts)) = &mut self.current
+            && header.redundant_pic_cnt == 0
+        {
+            firsts.push(first);
+        }
+        if let Some(pending) = &mut self.pending {
+            pending.picture.push(nal, A::LONG_SLICES);
+        }
+        Ok(())
+    }
+
     /// Ends the stream: every waiting frame is shown.
     pub fn flush<A: Accel>(&mut self, accel: &mut A) -> Result<()> {
         self.finish(accel)?;
         self.open = None;
+        self.current = None;
         while self.bump(accel) {}
         self.dpb.clear();
         Ok(())
@@ -291,7 +383,7 @@ impl State {
         let Some((_, slice_type, pps_id)) = h264::slice_start(nal) else {
             return Ok(());
         };
-        if self.fmo.get(pps_id as usize) == Some(&true) {
+        if !A::EXTENDED && self.fmo.get(pps_id as usize) == Some(&true) {
             return Err(Error::Unsupported("H.264 slice groups (FMO) aren't decoded".into()));
         }
         let Some(pps) = self.pps.get(pps_id as usize).and_then(Clone::clone) else {

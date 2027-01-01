@@ -123,7 +123,7 @@ impl<T: Sample> Decoder<'_, T> {
             let (mb, b) = self.locate(x, y)?;
             Some(match mb {
                 None => self.cur.totals[16 * p + b] as i32,
-                Some(a) => self.mbinfo(a).totals[16 * p + b] as i32,
+                Some(a) => self.total_of(a, 16 * p + b),
             })
         };
         average(count(bx - 1, by), count(bx, by - 1))
@@ -137,10 +137,17 @@ impl<T: Sample> Decoder<'_, T> {
             let at = 16 * (1 + p) + b;
             Some(match mb {
                 None => self.cur.totals[at] as i32,
-                Some(a) => self.mbinfo(a).totals[at] as i32,
+                Some(a) => self.total_of(a, at),
             })
         };
         average(total(true), total(false))
+    }
+
+    /// TotalCoeff of block `at` of macroblock `a` as nC counts it.
+    #[inline(always)]
+    fn total_of(&self, a: usize, at: usize) -> i32 {
+        let m = self.mbinfo(a);
+        if self.nc_intra && !m.intra() { 0 } else { m.totals[at] as i32 }
     }
 
     /// One macroblock, or one skipped by a run. Returns whether the slice
@@ -185,10 +192,18 @@ impl<T: Sample> Decoder<'_, T> {
         self.set_type(s, t)?;
         let kind = self.mb.kind;
         if kind == Kind::Pcm {
-            let pos = r.position().div_ceil(8);
+            let len = self.pcm_bytes() * 8;
+            let skip = |r: &mut Reader| {
+                let pos = r.position().div_ceil(8);
+                r.skip((pos * 8 + len - r.position()) as u32);
+                pos
+            };
+            // Samples of a partitioned slice are in partition B.
+            let pos = match &mut self.parts {
+                Some(parts) => skip(parts.readers[0].as_mut().ok_or(Error::Bad)?),
+                None => skip(r),
+            };
             self.mb.pcm = Some(pos);
-            let len = self.pcm_bytes();
-            r.skip((pos * 8 + len * 8 - r.position()) as u32);
             self.last_dqp = false;
             return Ok(r.more_rbsp_data());
         }
@@ -243,11 +258,39 @@ impl<T: Sample> Decoder<'_, T> {
         if self.mb.cbp != 0 || kind == Kind::I16 {
             let dqp = r.se();
             self.apply_qp_delta(dqp)?;
-            self.residual(s, r)?;
+            if self.parts.is_some() {
+                self.partitioned_residual(s)?;
+            } else {
+                #[cfg(test)]
+                let from = r.position();
+                self.residual(s, r)?;
+                #[cfg(test)]
+                super::tests::record(Some((from, r.position(), matches!(kind, Kind::INxN | Kind::I16))));
+            }
         } else {
             self.last_dqp = false;
         }
         Ok(r.more_rbsp_data())
+    }
+
+    /// The residual from partition B for intra macroblocks, C for inter
+    /// ones; none when that partition is lost.
+    fn partitioned_residual(&mut self, s: &SliceState<T>) -> Result<()> {
+        let intra = matches!(self.mb.kind, Kind::INxN | Kind::I16);
+        let k = !intra as usize;
+        self.nc_intra = intra && s.constrained_intra;
+        let reader = self.parts.as_mut().and_then(|p| p.readers[k].take());
+        let Some(mut r) = reader else {
+            self.finish_residual();
+            self.nc_intra = false;
+            return Ok(());
+        };
+        let out = self.residual(s, &mut r);
+        self.nc_intra = false;
+        if let Some(p) = self.parts.as_mut() {
+            p.readers[k] = Some(r);
+        }
+        out
     }
 
     fn residual(&mut self, s: &SliceState<T>, r: &mut Reader) -> Result<()> {
