@@ -1,15 +1,19 @@
 //! Video decoding through VA-API: H.264 (up to High, 8-bit 4:2:0,
-//! progressive), HEVC (Main and Main 10) and VP9 (profiles 0 and 2). The
-//! codecs in `hwdec` parse headers, keep the reference pictures and order
-//! the output; this side fills VA-API's buffers and reads the pictures
-//! back.
+//! progressive), HEVC (Main and Main 10), VP8, VP9 (profiles 0 and 2) and
+//! MPEG-2 (4:2:0, interlaced too). The codecs in `hwdec` parse headers, keep
+//! the reference pictures and order the output; this side fills VA-API's
+//! buffers and reads the pictures back. Interlaced pictures are
+//! deinterlaced on the CPU, as the CPU decoders do it.
 
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_void};
 
 use super::super::va_ffi::*;
 use super::{bytes_of, libraries, params, Display};
+use crate::bitstream::Signal;
+use crate::deinterlace::{lone_field, progressive};
 use crate::error::{Error, Result};
+use crate::h264dec::Frame;
 use crate::hwdec::{self, Accel, Shown};
 use crate::VideoCodec;
 
@@ -36,6 +40,11 @@ pub(crate) struct VaFrame {
     pub matrix: u8,
     pub primaries: u8,
     pub transfer: u8,
+    /// Two fields from different times woven together.
+    pub interlaced: bool,
+    pub top_field_first: bool,
+    /// The fields decoded: 1 top, 2 bottom, 3 both.
+    pub fields: u8,
     /// The surface the picture was decoded to, valid until the next
     /// [`VaDecoder::receive`]; `VA_INVALID_ID` once its surfaces are gone.
     pub surface: u32,
@@ -56,6 +65,8 @@ fn profiles(codec: VideoCodec, bit_depth: u8) -> &'static [c_int] {
         (VideoCodec::Hevc, 10) => &[VA_PROFILE_HEVC_MAIN10],
         (VideoCodec::Vp9, 8) => &[VA_PROFILE_VP9_PROFILE0],
         (VideoCodec::Vp9, 10) => &[VA_PROFILE_VP9_PROFILE2],
+        (VideoCodec::Vp8, 8) => &[VA_PROFILE_VP8_VERSION0_3],
+        (VideoCodec::Mpeg2, 8) => &[VA_PROFILE_MPEG2_MAIN, VA_PROFILE_MPEG2_SIMPLE],
         _ => &[],
     }
 }
@@ -245,6 +256,9 @@ impl Va {
                 matrix: shown.signal.matrix,
                 primaries: shown.signal.primaries,
                 transfer: shown.signal.transfer,
+                interlaced: shown.interlaced,
+                top_field_first: shown.top_field_first,
+                fields: shown.fields,
                 surface,
             })
         }
@@ -379,6 +393,29 @@ impl Accel for Va {
         let parameters = [(VA_PICTURE_PARAMETER_BUFFER, bytes_of(&b.picture))];
         self.submit(picture.slot, &parameters, &[(bytes_of(&b.slice), &picture.data)])
     }
+
+    fn mpeg2(&mut self, picture: &hwdec::mpeg2::Picture) -> Result<()> {
+        // MPEG-1 differs in its vectors and dequantization, which VA-API has no flags for.
+        if picture.sequence.mpeg1 {
+            return Err(Error::Unsupported("VA-API doesn't decode MPEG-1".into()));
+        }
+        let b = params::mpeg2(picture, &|slot| self.surface(slot));
+        let slices: Vec<(&[u8], &[u8])> =
+            b.slices.iter().map(|s| (bytes_of(&s.params), &picture.data[s.data.clone()])).collect();
+        let parameters =
+            [(VA_PICTURE_PARAMETER_BUFFER, bytes_of(&b.picture)), (VA_IQ_MATRIX_BUFFER, bytes_of(&b.matrix))];
+        self.submit(picture.slot, &parameters, &slices)
+    }
+
+    fn vp8(&mut self, picture: &hwdec::vp8::Picture) -> Result<()> {
+        let b = params::vp8(picture, &|slot| self.surface(slot));
+        let parameters = [
+            (VA_PICTURE_PARAMETER_BUFFER, bytes_of(&b.picture)),
+            (VA_IQ_MATRIX_BUFFER, bytes_of(&b.matrix)),
+            (VA_PROBABILITY_BUFFER, bytes_of(&b.probs)),
+        ];
+        self.submit(picture.slot, &parameters, &[(bytes_of(&b.slice), &picture.data)])
+    }
 }
 
 impl Drop for Va {
@@ -390,12 +427,16 @@ impl Drop for Va {
 
 /// A video decoder on the first GPU whose VA-API driver decodes the codec.
 ///
-/// Feed it access units (or VP9 frames as WebM holds them) with
+/// Feed it access units (or VP8 and VP9 frames as WebM holds them) with
 /// [`decode`](Self::decode) and take the pictures in display order with
 /// [`receive`](Self::receive) until it returns `None`.
 pub(crate) struct VaDecoder {
     accel: Va,
     codec: hwdec::Decoder,
+    deinterlace: bool,
+    /// The last interlaced frame as it was decoded, woven, to tell moving
+    /// areas from still ones in the next.
+    prev: Option<Frame>,
 }
 
 // SAFETY: The display and its objects are used by one thread at a time.
@@ -429,7 +470,7 @@ impl VaDecoder {
                 va,
             })
         })?;
-        Ok(Self { accel, codec: state })
+        Ok(Self { accel, codec: state, deinterlace: true, prev: None })
     }
 
     /// What it runs on, such as "VA-API H.264 decoder (Intel iHD driver ...)".
@@ -439,7 +480,9 @@ impl VaDecoder {
 
     /// Takes the decoder configuration record from the container (`avcC`
     /// or `hvcC`): its parameter sets, and from then on access units come
-    /// with length prefixes instead of start codes. VP9's is ignored.
+    /// with length prefixes instead of start codes; for MPEG-2 the record
+    /// is the sequence header the container keeps apart. VP8's and VP9's
+    /// are ignored.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
         self.codec.configure(&mut self.accel, record)
     }
@@ -461,10 +504,66 @@ impl VaDecoder {
         self.accel.ready.clear();
         self.accel.held = None;
         self.codec.reset();
+        self.prev = None;
+    }
+
+    /// Whether interlaced pictures come out deinterlaced (the default), or
+    /// as their two fields woven together.
+    pub fn set_deinterlace(&mut self, on: bool) {
+        self.deinterlace = on;
+        self.prev = None;
     }
 
     /// The next picture in display order, if one is ready.
     pub fn receive(&mut self) -> Option<VaFrame> {
+        let frame = self.next()?;
+        if !frame.interlaced || frame.bit_depth > 8 {
+            self.prev = None;
+            return Some(frame);
+        }
+        Some(if self.deinterlace { self.weave(frame) } else { frame })
+    }
+
+    /// One progressive frame from an interlaced one, the whole surface
+    /// deinterlaced, with the other field rebuilt where only one came.
+    fn weave(&mut self, f: VaFrame) -> VaFrame {
+        let rows = f.luma.len().checked_div(f.stride).unwrap_or(0);
+        let mut data = f.luma;
+        data.extend_from_slice(&f.chroma);
+        let signal = Signal {
+            sample_aspect: f.sample_aspect,
+            full_range: f.full_range,
+            matrix: f.matrix,
+            primaries: f.primaries,
+            transfer: f.transfer,
+        };
+        let woven = Frame {
+            data,
+            stride: f.stride,
+            rows,
+            width: f.stride as u32,
+            height: rows as u32,
+            time: f.time,
+            signal,
+            bit_depth: 8,
+            interlaced: true,
+            top_field_first: f.top_field_first,
+        };
+        let mut out = if f.fields != 3 {
+            self.prev = None;
+            lone_field(woven, f.fields & 2 != 0)
+        } else {
+            let prev = self.prev.take().filter(|p| (p.stride, p.rows) == (woven.stride, woven.rows));
+            let out = progressive(&woven, prev.as_ref());
+            self.prev = Some(woven);
+            out
+        };
+        let chroma = out.data.split_off(f.stride * rows);
+        VaFrame { luma: out.data, chroma, interlaced: false, surface: VA_INVALID_ID, ..f }
+    }
+
+    /// The next picture as decoded.
+    fn next(&mut self) -> Option<VaFrame> {
         let accel = &mut self.accel;
         accel.held = None;
         while let Some(ready) = accel.ready.pop_front() {

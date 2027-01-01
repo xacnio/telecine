@@ -88,8 +88,8 @@ pub(crate) trait Backend: Send {
     fn flush(&mut self) -> Result<()>;
     fn reset(&mut self);
     fn receive(&mut self) -> Option<DecodedFrame>;
-    /// Whether interlaced pictures come out deinterlaced; only the CPU's
-    /// H.264, MPEG-2 and ProRes decoders do it.
+    /// Whether interlaced pictures come out deinterlaced; the CPU's H.264,
+    /// MPEG-2 and ProRes decoders do it, and VA-API's MPEG-2.
     fn set_deinterlace(&mut self, _on: bool) {}
 }
 
@@ -131,7 +131,12 @@ impl Backend for crate::linux::va::decode::VaDecoder {
         frame.matrix = f.matrix;
         frame.primaries = f.primaries;
         frame.transfer = f.transfer;
+        frame.interlaced = f.interlaced;
+        frame.top_field_first = f.top_field_first;
         Some(frame)
+    }
+    fn set_deinterlace(&mut self, on: bool) {
+        crate::linux::va::decode::VaDecoder::set_deinterlace(self, on)
     }
 }
 
@@ -279,9 +284,10 @@ struct Trial {
 
 /// Video decoding with the system's GPU decoder, NVDEC or VA-API on Linux
 /// and VideoToolbox on macOS, or on the CPU: H.264, HEVC (Main and Main 10),
-/// VP9 and AV1, 4:2:0, and VP8, MPEG-1/MPEG-2 and ProRes on the CPU.
-/// Interlaced H.264, MPEG-2 and ProRes the CPU decodes come out deinterlaced
-/// unless [`set_deinterlace`](Self::set_deinterlace) says otherwise.
+/// VP9 and AV1, 4:2:0, VA-API's VP8 and MPEG-2 and VideoToolbox's
+/// progressive MPEG-2 too, and every codec, MPEG-1 and ProRes included, on
+/// the CPU. Interlaced H.264, MPEG-2 and ProRes come out deinterlaced unless
+/// [`set_deinterlace`](Self::set_deinterlace) says otherwise.
 ///
 /// Feed it access units, or VP8, VP9 and AV1 frames as their containers hold
 /// them, with [`decode`](Self::decode), then take the pictures that are

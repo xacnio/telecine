@@ -1,8 +1,8 @@
 //! The parts of libva's `va.h`, `va_enc_h264.h`, `va_enc_hevc.h`,
-//! `va_enc_av1.h`, `va_dec_hevc.h` and `va_dec_vp9.h` the encoders and the
-//! decoders use. Bit fields are packed by hand, first field in the lowest
-//! bits. The encoders' structures are the same from libva 2.14 (AV1's
-//! first) to 2.22.
+//! `va_enc_av1.h`, `va_dec_hevc.h`, `va_dec_vp8.h` and `va_dec_vp9.h` the
+//! encoders and the decoders use. Bit fields are packed by hand, first field
+//! in the lowest bits. The encoders' structures are the same from libva
+//! 2.14 (AV1's first) to 2.22.
 
 #![allow(non_snake_case, dead_code)]
 
@@ -23,9 +23,12 @@ pub const VA_PADDING_LOW: usize = 4;
 pub const VA_PADDING_MEDIUM: usize = 8;
 pub const VA_PADDING_HIGH: usize = 16;
 
+pub const VA_PROFILE_MPEG2_SIMPLE: c_int = 0;
+pub const VA_PROFILE_MPEG2_MAIN: c_int = 1;
 pub const VA_PROFILE_H264_MAIN: c_int = 6;
 pub const VA_PROFILE_H264_HIGH: c_int = 7;
 pub const VA_PROFILE_H264_CONSTRAINED_BASELINE: c_int = 13;
+pub const VA_PROFILE_VP8_VERSION0_3: c_int = 14;
 pub const VA_PROFILE_HEVC_MAIN: c_int = 17;
 pub const VA_PROFILE_HEVC_MAIN10: c_int = 18;
 pub const VA_PROFILE_VP9_PROFILE0: c_int = 19;
@@ -61,6 +64,7 @@ pub const VA_PICTURE_PARAMETER_BUFFER: c_int = 0;
 pub const VA_IQ_MATRIX_BUFFER: c_int = 1;
 pub const VA_SLICE_PARAMETER_BUFFER: c_int = 4;
 pub const VA_SLICE_DATA_BUFFER: c_int = 5;
+pub const VA_PROBABILITY_BUFFER: c_int = 13;
 pub const VA_SLICE_DATA_FLAG_ALL: u32 = 0;
 
 pub const VA_ENC_CODED_BUFFER: c_int = 21;
@@ -531,6 +535,115 @@ pub struct VASliceParameterBufferVP9 {
     pub slice_data_offset: u32,
     pub slice_data_flag: u32,
     pub seg_param: [VASegmentParameterVP9; 8],
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAPictureParameterBufferMPEG2 {
+    pub horizontal_size: u16,
+    pub vertical_size: u16,
+    pub forward_reference_picture: VASurfaceID,
+    pub backward_reference_picture: VASurfaceID,
+    pub picture_coding_type: i32,
+    /// Forward horizontal, forward vertical, backward horizontal, backward
+    /// vertical, 4 bits each from the top.
+    pub f_code: i32,
+    /// intra_dc_precision:2, picture_structure:2, top_field_first:1,
+    /// frame_pred_frame_dct:1, concealment_motion_vectors:1,
+    /// q_scale_type:1, intra_vlc_format:1, alternate_scan:1,
+    /// repeat_first_field:1, progressive_frame:1, is_first_field:1.
+    pub picture_coding_extension: u32,
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAIQMatrixBufferMPEG2 {
+    pub load_intra_quantiser_matrix: i32,
+    pub load_non_intra_quantiser_matrix: i32,
+    pub load_chroma_intra_quantiser_matrix: i32,
+    pub load_chroma_non_intra_quantiser_matrix: i32,
+    /// Intra and non-intra luma, then chroma, in zigzag order.
+    pub matrices: [[u8; 64]; 4],
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VASliceParameterBufferMPEG2 {
+    pub slice_data_size: u32,
+    pub slice_data_offset: u32,
+    pub slice_data_flag: u32,
+    pub macroblock_offset: u32,
+    pub slice_horizontal_position: u32,
+    pub slice_vertical_position: u32,
+    pub quantiser_scale_code: i32,
+    pub intra_slice_flag: i32,
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VABoolCoderContextVPX {
+    pub range: u8,
+    pub value: u8,
+    pub count: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAPictureParameterBufferVP8 {
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub last_ref_frame: VASurfaceID,
+    pub golden_ref_frame: VASurfaceID,
+    pub alt_ref_frame: VASurfaceID,
+    pub out_of_loop_frame: VASurfaceID,
+    /// key_frame:1 (0 for a key frame), version:3, segmentation_enabled:1,
+    /// update_mb_segmentation_map:1, update_segment_feature_data:1,
+    /// filter_type:1, sharpness_level:3, loop_filter_adj_enable:1,
+    /// mode_ref_lf_delta_update:1, sign_bias_golden:1,
+    /// sign_bias_alternate:1, mb_no_coeff_skip:1, loop_filter_disable:1.
+    pub pic_fields: u32,
+    pub mb_segment_tree_probs: [u8; 3],
+    pub loop_filter_level: [u8; 4],
+    pub loop_filter_deltas_ref_frame: [i8; 4],
+    pub loop_filter_deltas_mode: [i8; 4],
+    pub prob_skip_false: u8,
+    pub prob_intra: u8,
+    pub prob_last: u8,
+    pub prob_gf: u8,
+    pub y_mode_probs: [u8; 4],
+    pub uv_mode_probs: [u8; 3],
+    pub mv_probs: [[u8; 19]; 2],
+    pub bool_coder_ctx: VABoolCoderContextVPX,
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VASliceParameterBufferVP8 {
+    pub slice_data_size: u32,
+    pub slice_data_offset: u32,
+    pub slice_data_flag: u32,
+    pub macroblock_offset: u32,
+    pub num_of_partitions: u8,
+    pub partition_size: [u32; 9],
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAProbabilityDataBufferVP8 {
+    pub dct_coeff_probs: [[[[u8; 11]; 3]; 8]; 4],
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAIQMatrixBufferVP8 {
+    pub quantization_index: [[u16; 6]; 4],
     pub va_reserved: [u32; VA_PADDING_LOW],
 }
 
@@ -1031,6 +1144,26 @@ mod tests {
         assert_eq!(offset_of!(VASegmentParameterVP9, luma_ac_quant_scale), 10);
         assert_eq!(size_of::<VASliceParameterBufferVP9>(), 316);
         assert_eq!(offset_of!(VASliceParameterBufferVP9, seg_param), 12);
+        assert_eq!(size_of::<VAPictureParameterBufferMPEG2>(), 40);
+        assert_eq!(offset_of!(VAPictureParameterBufferMPEG2, picture_coding_type), 12);
+        assert_eq!(offset_of!(VAPictureParameterBufferMPEG2, picture_coding_extension), 20);
+        assert_eq!(size_of::<VAIQMatrixBufferMPEG2>(), 288);
+        assert_eq!(offset_of!(VAIQMatrixBufferMPEG2, matrices), 16);
+        assert_eq!(size_of::<VASliceParameterBufferMPEG2>(), 48);
+        assert_eq!(offset_of!(VASliceParameterBufferMPEG2, intra_slice_flag), 28);
+        assert_eq!(size_of::<VAPictureParameterBufferVP8>(), 112);
+        assert_eq!(offset_of!(VAPictureParameterBufferVP8, pic_fields), 24);
+        assert_eq!(offset_of!(VAPictureParameterBufferVP8, loop_filter_level), 31);
+        assert_eq!(offset_of!(VAPictureParameterBufferVP8, prob_skip_false), 43);
+        assert_eq!(offset_of!(VAPictureParameterBufferVP8, y_mode_probs), 47);
+        assert_eq!(offset_of!(VAPictureParameterBufferVP8, mv_probs), 54);
+        assert_eq!(offset_of!(VAPictureParameterBufferVP8, bool_coder_ctx), 92);
+        assert_eq!(offset_of!(VAPictureParameterBufferVP8, va_reserved), 96);
+        assert_eq!(size_of::<VASliceParameterBufferVP8>(), 72);
+        assert_eq!(offset_of!(VASliceParameterBufferVP8, num_of_partitions), 16);
+        assert_eq!(offset_of!(VASliceParameterBufferVP8, partition_size), 20);
+        assert_eq!(size_of::<VAProbabilityDataBufferVP8>(), 1072);
+        assert_eq!(size_of::<VAIQMatrixBufferVP8>(), 64);
     }
 
     const SEQ: usize = 1132;

@@ -1,11 +1,11 @@
 //! VA-API's parameter buffers for the pictures `hwdec` hands over. Slices
 //! go in one at a time: a parameter buffer, then a data buffer holding the
-//! NAL unit without its start code.
+//! NAL unit without its start code, or an MPEG-2 slice with its own.
 
 use std::ops::Range;
 
 use super::super::va_ffi::*;
-use crate::hwdec::{h264, hevc, vp9};
+use crate::hwdec::{h264, hevc, mpeg2, vp8, vp9};
 
 /// A slice's parameters and where its data is in the picture's.
 pub(super) struct SliceParams<T> {
@@ -519,6 +519,137 @@ pub(super) fn vp9(picture: &vp9::Picture, surface: &dyn Fn(usize) -> VASurfaceID
     Box::new(Vp9 { picture: p, slice: s })
 }
 
+pub(super) struct Mpeg2 {
+    pub picture: VAPictureParameterBufferMPEG2,
+    pub matrix: VAIQMatrixBufferMPEG2,
+    pub slices: Vec<SliceParams<VASliceParameterBufferMPEG2>>,
+}
+
+/// Everything VA-API needs to decode an MPEG-2 frame or field picture.
+pub(super) fn mpeg2(picture: &mpeg2::Picture, surface: &dyn Fn(usize) -> VASurfaceID) -> Box<Mpeg2> {
+    let (seq, h) = (&picture.sequence, &picture.header);
+    let reference = |slot: Option<usize>| slot.map_or(VA_INVALID_ID, surface);
+    let mut p = zeroed::<VAPictureParameterBufferMPEG2>();
+    p.horizontal_size = seq.width as u16;
+    p.vertical_size = seq.height as u16;
+    p.forward_reference_picture = if h.kind == crate::mpeg2::I { VA_INVALID_ID } else { reference(picture.forward) };
+    p.backward_reference_picture = if h.kind == crate::mpeg2::B { reference(picture.backward) } else { VA_INVALID_ID };
+    p.picture_coding_type = h.kind as i32;
+    p.f_code = h.f_code.as_flattened().iter().fold(0, |all, &code| all << 4 | (code & 15) as i32);
+    p.picture_coding_extension = h.intra_dc_precision as u32 & 3
+        | (h.structure as u32 & 3) << 2
+        | flag(h.top_field_first, 4)
+        | flag(h.frame_pred_frame_dct, 5)
+        | flag(h.concealment, 6)
+        | flag(h.q_scale_type, 7)
+        | flag(h.intra_vlc, 8)
+        | flag(h.alternate_scan, 9)
+        | flag(h.repeat_first_field, 10)
+        | flag(h.progressive_frame, 11)
+        | flag(!picture.second_field, 12);
+
+    let mut m = zeroed::<VAIQMatrixBufferMPEG2>();
+    (m.load_intra_quantiser_matrix, m.load_non_intra_quantiser_matrix) = (1, 1);
+    (m.load_chroma_intra_quantiser_matrix, m.load_chroma_non_intra_quantiser_matrix) = (1, 1);
+    let zigzag = crate::mpeg2::places(false);
+    m.matrices = picture.quant.map(|q| zigzag.map(|place| q[place as usize]));
+
+    let slices = picture
+        .slices
+        .iter()
+        .map(|slice| {
+            let mut s = zeroed::<VASliceParameterBufferMPEG2>();
+            s.slice_data_size = slice.size as u32;
+            s.slice_data_flag = VA_SLICE_DATA_FLAG_ALL;
+            // Counted from the start code.
+            s.macroblock_offset = 32 + slice.head.bits as u32;
+            s.slice_horizontal_position = (slice.head.column % picture.mb_width) as u32;
+            s.slice_vertical_position = (slice.head.row + slice.head.column / picture.mb_width) as u32;
+            s.quantiser_scale_code = slice.head.quantiser as i32;
+            s.intra_slice_flag = slice.head.intra as i32;
+            SliceParams { params: s, data: slice.offset..slice.offset + slice.size }
+        })
+        .collect();
+    Box::new(Mpeg2 { picture: p, matrix: m, slices })
+}
+
+pub(super) struct Vp8 {
+    pub picture: VAPictureParameterBufferVP8,
+    pub matrix: VAIQMatrixBufferVP8,
+    pub probs: VAProbabilityDataBufferVP8,
+    pub slice: VASliceParameterBufferVP8,
+}
+
+/// Everything VA-API needs to decode a VP8 frame; its data is the whole
+/// frame, the first partition starting after the uncompressed header.
+pub(super) fn vp8(picture: &vp8::Picture, surface: &dyn Fn(usize) -> VASurfaceID) -> Box<Vp8> {
+    let h = &picture.header;
+    let seg = &h.segmentation;
+    let mut p = zeroed::<VAPictureParameterBufferVP8>();
+    p.frame_width = picture.width;
+    p.frame_height = picture.height;
+    let [last, golden, altref] = picture.refs.map(|r| r.map_or(VA_INVALID_ID, surface));
+    (p.last_ref_frame, p.golden_ref_frame, p.alt_ref_frame) = (last, golden, altref);
+    p.out_of_loop_frame = VA_INVALID_ID;
+    p.pic_fields = flag(!h.key, 0)
+        | (h.version as u32 & 7) << 1
+        | flag(seg.enabled, 4)
+        | flag(seg.update_map, 5)
+        | flag(seg.update_data, 6)
+        | flag(h.simple_filter, 7)
+        | (h.sharpness as u32 & 7) << 8
+        | flag(h.deltas, 11)
+        | flag(h.deltas_update, 12)
+        | flag(h.sign_bias[2], 13)
+        | flag(h.sign_bias[3], 14)
+        | flag(h.skip_prob.is_some(), 15)
+        | flag(h.level == 0, 16);
+    p.mb_segment_tree_probs = seg.probs;
+    // A segment's value replaces or adjusts the frame's.
+    let by_segment = |base: i32, value: i32| match (seg.enabled, seg.absolute) {
+        (false, _) => base,
+        (true, true) => value,
+        (true, false) => base + value,
+    };
+    p.loop_filter_level = seg.filter.map(|f| by_segment(h.level as i32, f).clamp(0, 63) as u8);
+    p.loop_filter_deltas_ref_frame = h.ref_delta.map(|d| d as i8);
+    p.loop_filter_deltas_mode = h.mode_delta.map(|d| d as i8);
+    p.prob_skip_false = h.skip_prob.unwrap_or(0);
+    p.prob_intra = h.prob_intra;
+    p.prob_last = h.prob_last;
+    p.prob_gf = h.prob_golden;
+    p.y_mode_probs = h.probs.ymode;
+    p.uv_mode_probs = h.probs.uvmode;
+    p.mv_probs = h.probs.mv;
+    let (bits, range, value) = picture.macroblocks;
+    // Bits of `value` left for the first macroblock's byte.
+    p.bool_coder_ctx = VABoolCoderContextVPX { range, value, count: (7 - (bits + 7) % 8) as u8 };
+
+    let mut m = zeroed::<VAIQMatrixBufferVP8>();
+    for (i, row) in m.quantization_index.iter_mut().enumerate() {
+        let q = by_segment(h.qi, seg.quant[i]);
+        row[0] = q.clamp(0, 127) as u16;
+        for (to, delta) in row[1..].iter_mut().zip(h.qd) {
+            *to = (q + delta).clamp(0, 127) as u16;
+        }
+    }
+    let mut probs = zeroed::<VAProbabilityDataBufferVP8>();
+    probs.dct_coeff_probs = h.probs.coeff;
+
+    let mut s = zeroed::<VASliceParameterBufferVP8>();
+    s.slice_data_size = picture.data.len() as u32;
+    s.slice_data_offset = h.first_at as u32;
+    s.slice_data_flag = VA_SLICE_DATA_FLAG_ALL;
+    s.macroblock_offset = bits as u32;
+    s.num_of_partitions = h.partitions.len() as u8 + 1;
+    // The first partition's bytes from the one the decoder is in.
+    s.partition_size[0] = h.first_size.saturating_sub(bits.div_ceil(8)) as u32;
+    for (to, &(_, size)) in s.partition_size[1..].iter_mut().zip(&h.partitions) {
+        *to = size as u32;
+    }
+    Box::new(Vp8 { picture: p, matrix: m, probs, slice: s })
+}
+
 // Dequantization tables, 8-bit then 10-bit, from the VP9 bitstream
 // specification (8.6.1).
 const DC_Q: [[u16; 256]; 2] = [
@@ -630,6 +761,70 @@ mod tests {
                 p.TopFieldOrderCnt
             })
             .collect()
+    }
+
+    /// Every picture of the MPEG-2 clip's 4:2:0 part: its references by
+    /// kind, its flags, matrices in zigzag order and the slices' places.
+    #[test]
+    fn fills_mpeg2_buffers() {
+        let clip = crate::mpeg2dec::tests::CLIP;
+        let second = (4..clip.len() - 4).find(|&i| clip[i..i + 4] == [0, 0, 1, crate::mpeg2::SEQUENCE]).unwrap();
+        let accel = decode(VideoCodec::Mpeg2, &clip[..second]);
+        assert_eq!(accel.mpeg2.len(), 8);
+        for picture in &accel.mpeg2 {
+            let (h, b) = (&picture.header, mpeg2(picture, &surface));
+            let p = &b.picture;
+            assert_eq!((p.horizontal_size, p.vertical_size, p.picture_coding_type), (64, 48, h.kind as i32));
+            assert_eq!(p.forward_reference_picture != VA_INVALID_ID, h.kind != crate::mpeg2::I);
+            assert_eq!(p.backward_reference_picture != VA_INVALID_ID, h.kind == crate::mpeg2::B);
+            assert_eq!(p.picture_coding_extension >> 2 & 3, h.structure as u32);
+            assert_eq!(p.picture_coding_extension >> 12 & 1, !picture.second_field as u32);
+            assert_eq!(p.f_code & 15, h.f_code[1][1] as i32);
+            let q = &b.matrix.matrices;
+            let natural = &picture.quant;
+            assert_eq!((q[0][0], q[0][1], q[0][2], q[1][3]), (natural[0][0], natural[0][1], natural[0][8], natural[1][16]));
+            let rows = if h.structure == crate::mpeg2::FRAME { picture.mb_height } else { picture.mb_height / 2 };
+            for s in &b.slices {
+                let (v, data) = (&s.params, &picture.data[s.data.clone()]);
+                assert_eq!(data[..3], [0, 0, 1]);
+                assert_eq!(v.slice_vertical_position + 1, data[3] as u32);
+                assert!(v.slice_vertical_position < rows as u32);
+                assert!(v.slice_horizontal_position < picture.mb_width as u32);
+                assert!(v.macroblock_offset > 32 + 5 && (1..32).contains(&v.quantiser_scale_code));
+                assert_eq!((v.slice_data_offset, v.slice_data_size as usize), (0, data.len()));
+            }
+        }
+    }
+
+    /// The key frame and an inter frame of the VP8 clip: references,
+    /// quantizer indices and partitions.
+    #[test]
+    fn fills_vp8_buffers() {
+        let mut accel = Recorder::default();
+        let mut decoder = Decoder::new(VideoCodec::Vp8).unwrap();
+        for frame in crate::webp::vp8::tests::ivf(crate::vp8dec::tests::CLIP).into_iter().take(2) {
+            decoder.decode(&mut accel, frame, 0).unwrap();
+        }
+        for (i, picture) in accel.vp8.iter().enumerate() {
+            let (h, b) = (&picture.header, vp8(picture, &surface));
+            let p = &b.picture;
+            assert_eq!((p.frame_width, p.frame_height, p.pic_fields & 1), (71, 45, i as u32));
+            let refs = [p.last_ref_frame, p.golden_ref_frame, p.alt_ref_frame];
+            assert!(refs.iter().all(|&r| r == if i == 0 { VA_INVALID_ID } else { surface(accel.vp8[0].slot) }));
+            assert_eq!(p.loop_filter_level[0], h.level);
+            let q = b.matrix.quantization_index[0];
+            assert_eq!(q[0] as i32, h.qi);
+            assert!(q[1..].iter().zip(h.qd).all(|(&q, d)| q as i32 == (h.qi + d).clamp(0, 127)));
+            assert_eq!(b.probs.dct_coeff_probs, h.probs.coeff);
+            let (s, (bits, _, _)) = (&b.slice, picture.macroblocks);
+            assert_eq!(s.slice_data_offset, if i == 0 { 10 } else { 3 });
+            assert_eq!(s.num_of_partitions as usize, h.partitions.len() + 1);
+            assert_eq!(s.partition_size[0] as usize + bits.div_ceil(8), h.first_size);
+            let parts: u32 = s.partition_size[1..].iter().sum();
+            let end = (3 * h.partitions.len()).saturating_sub(3);
+            assert_eq!(s.slice_data_offset as usize + h.first_size + end + parts as usize, s.slice_data_size as usize);
+            assert_eq!(p.bool_coder_ctx.count as usize, (8 - bits % 8) % 8);
+        }
     }
 
     #[test]
