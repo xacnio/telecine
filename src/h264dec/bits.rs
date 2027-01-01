@@ -91,10 +91,6 @@ impl<'a> Reader<'a> {
     pub fn more_rbsp_data(&self) -> bool {
         self.pos < self.stop
     }
-
-    pub fn byte_aligned(&self) -> bool {
-        self.pos & 7 == 0
-    }
 }
 
 /// A prefix code: a table read by the first [`FIRST`] bits, with second

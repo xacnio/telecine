@@ -15,9 +15,10 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_L
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
     ID3D11VideoDecoder, ID3D11VideoDecoderOutputView, ID3D11VideoDevice, D3D11_BIND_DECODER, D3D11_BOX,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
     D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEX2D_VDOV,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_WRITE, D3D11_SDK_VERSION, D3D11_TEX2D_VDOV,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VDOV_DIMENSION_TEXTURE2D,
     D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, D3D11_VIDEO_DECODER_BUFFER_DESC,
     D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX, D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS,
@@ -329,7 +330,9 @@ impl Accel for Dxva {
 
 /// Video decoding on the GPU through D3D11, for H.264 (up to High, 8-bit
 /// 4:2:0, progressive), HEVC (Main and Main 10), VP9 (profile 0) and AV1
-/// (Main, 8 and 10-bit 4:2:0) on any GPU whose driver decodes them.
+/// (Main, 8 and 10-bit 4:2:0) on any GPU whose driver decodes them. H.264
+/// the GPU doesn't decode, or turns down on its first pictures, goes to
+/// this crate's own decoder on the CPU, and its pictures to the GPU.
 ///
 /// Feed it access units, VP9 frames as WebM holds them or AV1 temporal
 /// units, with [`decode`](Self::decode), then take the
@@ -352,8 +355,109 @@ impl Accel for Dxva {
 /// # Ok(()) }
 /// ```
 pub struct VideoDecoder {
-    accel: Dxva,
-    codec: hwdec::Decoder,
+    inner: Inner,
+    device: ID3D11Device,
+    record: Vec<u8>,
+    /// While the GPU decoder has shown nothing, what it was given, for the
+    /// CPU decoder to start again from.
+    trial: Option<Vec<Given>>,
+}
+
+/// A unit and its time, or `None` for a flush.
+type Given = Option<(Vec<u8>, i64)>;
+
+/// Units at most kept while the GPU decoder is on trial.
+const TRIAL_UNITS: usize = 32;
+
+enum Inner {
+    Gpu { accel: Dxva, codec: hwdec::Decoder },
+    Cpu(Box<Cpu>),
+}
+
+/// This crate's H.264 decoder, its pictures copied to textures in turn.
+struct Cpu {
+    decoder: crate::h264dec::H264Decoder,
+    upload: Option<Upload>,
+    next: usize,
+}
+
+/// A staging texture pictures are written to, and the textures they are
+/// copied to in turn.
+struct Upload {
+    size: (u32, u32),
+    staging: ID3D11Texture2D,
+    textures: Vec<ID3D11Texture2D>,
+}
+
+/// Textures pictures go to: one stays while the next ones are written.
+const UPLOAD_TEXTURES: usize = 4;
+
+impl Cpu {
+    fn new() -> Result<Self> {
+        Ok(Self { decoder: crate::h264dec::H264Decoder::new()?, upload: None, next: 0 })
+    }
+
+    /// Puts a picture in the next texture.
+    fn upload(&mut self, device: &ID3D11Device, f: &crate::h264dec::Frame) -> Result<ID3D11Texture2D> {
+        let (w, h) = (f.width, f.height);
+        if self.upload.as_ref().is_none_or(|u| u.size != (w, h)) {
+            self.upload = None;
+            let desc = |usage, bind: i32, access: i32| D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: usage,
+                BindFlags: bind as u32,
+                CPUAccessFlags: access as u32,
+                ..Default::default()
+            };
+            let create = |desc: &D3D11_TEXTURE2D_DESC| -> Result<ID3D11Texture2D> {
+                let mut texture = None;
+                // SAFETY: Texture creation on a live device.
+                unsafe { device.CreateTexture2D(desc, None, Some(&mut texture)) }.context("Creating a picture texture")?;
+                texture.ok_or(Error::Unsupported("D3D11 returned no texture".into()))
+            };
+            let staging = create(&desc(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_WRITE.0))?;
+            // The video processor takes NV12 that can be a render target;
+            // where it can't, shaders still read it.
+            let bound = D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0;
+            let shown = |bind| create(&desc(D3D11_USAGE_DEFAULT, bind, 0));
+            let (first, bind) = match shown(bound) {
+                Ok(texture) => (texture, bound),
+                Err(_) => (shown(D3D11_BIND_SHADER_RESOURCE.0)?, D3D11_BIND_SHADER_RESOURCE.0),
+            };
+            let mut textures = vec![first];
+            for _ in 1..UPLOAD_TEXTURES {
+                textures.push(shown(bind)?);
+            }
+            self.upload = Some(Upload { size: (w, h), staging, textures });
+        }
+        let Some(upload) = &self.upload else { unreachable!() };
+        let texture = upload.textures[self.next].clone();
+        self.next = (self.next + 1) % UPLOAD_TEXTURES;
+        let (w, h, stride) = (w as usize, h as usize, f.stride);
+        let chroma = &f.data[stride * f.rows..];
+        // SAFETY: The mapped rows are written within the pitch and height D3D11 reports.
+        unsafe {
+            let context = device.GetImmediateContext()?;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&upload.staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped)).context("Writing a decoded frame")?;
+            let pitch = mapped.RowPitch as usize;
+            let all = std::slice::from_raw_parts_mut(mapped.pData.cast::<u8>(), pitch * h * 3 / 2);
+            for row in 0..h {
+                all[row * pitch..][..w].copy_from_slice(&f.data[row * stride..][..w]);
+            }
+            for row in 0..h / 2 {
+                all[(h + row) * pitch..][..w].copy_from_slice(&chroma[row * stride..][..w]);
+            }
+            context.Unmap(&upload.staging, 0);
+            context.CopyResource(&texture, &upload.staging);
+        }
+        Ok(texture)
+    }
 }
 
 // SAFETY: The device is free-threaded and the immediate context is only used
@@ -404,16 +508,47 @@ impl DecodedFrame {
 
 impl VideoDecoder {
     /// A decoder for `codec` on `device`, which needs
-    /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`. Share the device between threads
-    /// only with its multithread protection on.
+    /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`: the GPU's, or for H.264 the
+    /// CPU's where the GPU has none. Share the device between threads only
+    /// with its multithread protection on.
     pub fn new(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
+        match Self::gpu(device, codec) {
+            Ok(mut decoder) => {
+                if codec == VideoCodec::H264 {
+                    decoder.trial = Some(Vec::new());
+                }
+                Ok(decoder)
+            }
+            Err(_) if codec == VideoCodec::H264 => Self::cpu(device, codec),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// A decoder for `codec` on the GPU only.
+    pub(crate) fn gpu(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
         let engine = match codec {
             VideoCodec::H264 => Engine::new(device, &D3D11_DECODER_PROFILE_H264_VLD_NOFGT, "H.264")?,
             VideoCodec::Hevc => Engine::new(device, &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, "HEVC")?,
             VideoCodec::Vp9 => Engine::new(device, &D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, "VP9")?,
             VideoCodec::Av1 => Engine::new(device, &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, "AV1")?,
         };
-        Ok(Self { accel: Dxva { engine, output: Output::default() }, codec: hwdec::Decoder::new(codec)? })
+        let inner = Inner::Gpu { accel: Dxva { engine, output: Output::default() }, codec: hwdec::Decoder::new(codec)? };
+        Ok(Self { inner, device: device.clone(), record: Vec::new(), trial: None })
+    }
+
+    /// A decoder for `codec` on the CPU: this crate's own, for H.264 only
+    /// (up to High, 8-bit 4:2:0, progressive). Its pictures are copied to
+    /// textures on `device`.
+    pub fn cpu(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
+        if codec != VideoCodec::H264 {
+            return Err(Error::Unsupported(format!("{codec:?} has no CPU decoder on Windows")));
+        }
+        Ok(Self { inner: Inner::Cpu(Box::new(Cpu::new()?)), device: device.clone(), record: Vec::new(), trial: None })
+    }
+
+    /// Whether the CPU decodes, rather than the GPU.
+    pub fn is_cpu(&self) -> bool {
+        matches!(self.inner, Inner::Cpu(_))
     }
 
     /// Takes the decoder configuration record from the container (`avcC`
@@ -421,7 +556,12 @@ impl VideoDecoder {
     /// with length prefixes instead of start codes. From an `av1C` the
     /// sequence header is taken. VP9 needs none; its record is ignored.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
-        self.codec.configure(&mut self.accel, record)
+        self.record = record.to_vec();
+        let result = match &mut self.inner {
+            Inner::Gpu { accel, codec } => codec.configure(accel, record),
+            Inner::Cpu(cpu) => cpu.decoder.configure(record),
+        };
+        self.on_trial(result)
     }
 
     /// Decodes one access unit: Annex B, or length-prefixed after
@@ -429,50 +569,121 @@ impl VideoDecoder {
     /// New parameter sets in the stream take effect at the next keyframe,
     /// sizes included.
     pub fn decode(&mut self, data: &[u8], time: i64) -> Result<()> {
-        self.codec.decode(&mut self.accel, data, time)
+        if let Some(trial) = &mut self.trial {
+            trial.push(Some((data.to_vec(), time)));
+            if trial.len() > TRIAL_UNITS {
+                self.trial = None;
+            }
+        }
+        let result = match &mut self.inner {
+            Inner::Gpu { accel, codec } => codec.decode(accel, data, time),
+            Inner::Cpu(cpu) => cpu.decoder.decode(data, time),
+        };
+        self.on_trial(result)
     }
 
     /// Ends the stream: every picture still held becomes ready.
     pub fn flush(&mut self) -> Result<()> {
-        self.codec.flush(&mut self.accel)
+        if let Some(trial) = &mut self.trial {
+            trial.push(None);
+        }
+        let result = match &mut self.inner {
+            Inner::Gpu { accel, codec } => codec.flush(accel),
+            Inner::Cpu(cpu) => cpu.decoder.flush(),
+        };
+        self.on_trial(result)
     }
 
     /// Forgets every picture, for a seek or a switch to another stream.
     /// Parameter sets and the configuration stay; decoding starts again at
     /// the next keyframe.
     pub fn reset(&mut self) {
-        self.accel.output = Output::default();
-        self.codec.reset();
+        match &mut self.inner {
+            Inner::Gpu { accel, codec } => {
+                accel.output = Output::default();
+                codec.reset();
+            }
+            Inner::Cpu(cpu) => cpu.decoder.reset(),
+        }
+        if let Some(trial) = &mut self.trial {
+            trial.clear();
+        }
     }
 
     /// The next picture in display order, if one is ready.
     pub fn receive(&mut self) -> Option<DecodedFrame> {
-        let output = &mut self.accel.output;
-        let Some(ready) = output.ready.pop_front() else {
-            output.held = None;
-            return None;
+        let frame = match &mut self.inner {
+            Inner::Gpu { accel, .. } => {
+                let output = &mut accel.output;
+                let Some(ready) = output.ready.pop_front() else {
+                    output.held = None;
+                    return None;
+                };
+                output.held = Some((ready.generation, ready.slot));
+                let (x, y, width, height) = ready.shown.area;
+                DecodedFrame {
+                    texture: ready.texture,
+                    index: ready.slot as u32,
+                    x,
+                    y,
+                    width,
+                    height,
+                    time: ready.time,
+                    sample_aspect: ready.shown.signal.sample_aspect,
+                    full_range: ready.shown.signal.full_range,
+                    matrix: ready.shown.signal.matrix,
+                    primaries: ready.shown.signal.primaries,
+                    transfer: ready.shown.signal.transfer,
+                    bit_depth: ready.shown.bit_depth,
+                }
+            }
+            Inner::Cpu(cpu) => {
+                let f = cpu.decoder.receive()?;
+                // A picture that can't go to the GPU is left out.
+                let texture = cpu.upload(&self.device, &f).ok()?;
+                DecodedFrame {
+                    texture,
+                    index: 0,
+                    x: 0,
+                    y: 0,
+                    width: f.width,
+                    height: f.height,
+                    time: f.time,
+                    sample_aspect: f.signal.sample_aspect,
+                    full_range: f.signal.full_range,
+                    matrix: f.signal.matrix,
+                    primaries: f.signal.primaries,
+                    transfer: f.signal.transfer,
+                    bit_depth: 8,
+                }
+            }
         };
-        output.held = Some((ready.generation, ready.slot));
-        let (x, y, width, height) = ready.shown.area;
-        Some(DecodedFrame {
-            texture: ready.texture,
-            index: ready.slot as u32,
-            x,
-            y,
-            width,
-            height,
-            time: ready.time,
-            sample_aspect: ready.shown.signal.sample_aspect,
-            full_range: ready.shown.signal.full_range,
-            matrix: ready.shown.signal.matrix,
-            primaries: ready.shown.signal.primaries,
-            transfer: ready.shown.signal.transfer,
-            bit_depth: ready.shown.bit_depth,
-        })
+        self.trial = None;
+        Some(frame)
     }
 
+    /// Whether a picture is ready; for the GPU's decoding only.
     fn has_ready(&self) -> bool {
-        !self.accel.output.ready.is_empty()
+        matches!(&self.inner, Inner::Gpu { accel, .. } if !accel.output.ready.is_empty())
+    }
+
+    /// While on trial, a GPU that turns the stream down hands it to the CPU.
+    fn on_trial(&mut self, result: Result<()>) -> Result<()> {
+        let Err(first) = result else { return Ok(()) };
+        let Some(units) = self.trial.take() else { return Err(first) };
+        let mut cpu = Box::new(Cpu::new()?);
+        if !self.record.is_empty() {
+            cpu.decoder.configure(&self.record)?;
+        }
+        self.inner = Inner::Cpu(cpu);
+        let Inner::Cpu(cpu) = &mut self.inner else { unreachable!() };
+        for unit in units {
+            match unit {
+                Some((data, time)) => cpu.decoder.decode(&data, time)?,
+                None => cpu.decoder.flush()?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -599,7 +810,7 @@ impl D3d11va {
             Some(device) => device.clone(),
             None => video_device()?,
         };
-        Ok(Self { decoder: VideoDecoder::new(&device, codec)?, reader: FrameReader::new(), size, shown: Vec::new() })
+        Ok(Self { decoder: VideoDecoder::gpu(&device, codec)?, reader: FrameReader::new(), size, shown: Vec::new() })
     }
 
     /// Forgets every picture, for a seek.
@@ -914,6 +1125,116 @@ pub(crate) mod tests {
             eprintln!("{}: {frames} frames, mean difference {mean:.2}, worst {worst}", path.file_name().unwrap().to_string_lossy());
             assert_eq!(frames, reference.len() / frame_size);
             assert!(if exact { mean < 0.6 && worst <= 2 } else { mean < 20.0 });
+        }
+    }
+
+    /// A device on the CPU's software rasterizer, which decodes no video.
+    fn warp_device() -> ID3D11Device {
+        let mut made = None;
+        // SAFETY: Plain device creation; the out pointer is valid.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                Default::default(),
+                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut made),
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        made.unwrap()
+    }
+
+    /// Every picture of `units` as NV12 bytes.
+    fn pictures(decoder: &mut VideoDecoder, units: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let mut reader = FrameReader::new();
+        let mut out = Vec::new();
+        for (i, unit) in units.iter().enumerate() {
+            decoder.decode(unit, i as i64).unwrap();
+            while let Some(frame) = decoder.receive() {
+                out.push(reader.nv12(&frame).unwrap());
+            }
+        }
+        decoder.flush().unwrap();
+        while let Some(frame) = decoder.receive() {
+            out.push(reader.nv12(&frame).unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_h264_on_the_cpu_without_a_gpu_decoder() {
+        let units = access_units(include_bytes!("../hwdec/testdata/a.264"));
+        let device = warp_device();
+        let mut decoder = VideoDecoder::new(&device, VideoCodec::H264).unwrap();
+        assert!(decoder.is_cpu());
+        let got = pictures(&mut decoder, &units);
+        assert_eq!(got.len(), units.len());
+        // The same pictures as the CPU decoder gives by itself.
+        let mut cpu = crate::h264dec::H264Decoder::new().unwrap();
+        let mut direct = Vec::new();
+        for (i, unit) in units.iter().enumerate() {
+            cpu.decode(unit, i as i64).unwrap();
+            direct.extend(std::iter::from_fn(|| cpu.receive()));
+        }
+        cpu.flush().unwrap();
+        direct.extend(std::iter::from_fn(|| cpu.receive()));
+        for (got, f) in got.iter().zip(&direct) {
+            let (w, h) = (f.width as usize, f.height as usize);
+            let mut tight = Vec::new();
+            for row in 0..h {
+                tight.extend_from_slice(&f.data[row * f.stride..][..w]);
+            }
+            for row in 0..h / 2 {
+                tight.extend_from_slice(&f.data[(f.rows + row) * f.stride..][..w]);
+            }
+            assert!(*got == tight);
+        }
+        assert!(VideoDecoder::new(&device, VideoCodec::Hevc).is_err());
+    }
+
+    /// The CPU's pictures match the GPU's, and the video processor the
+    /// player draws with takes them.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn cpu_pictures_match_the_gpu() {
+        let units = access_units(include_bytes!("../hwdec/testdata/a.264"));
+        let device = video_device().unwrap();
+        let mut gpu = VideoDecoder::new(&device, VideoCodec::H264).unwrap();
+        assert!(!gpu.is_cpu());
+        let mut cpu = VideoDecoder::cpu(&device, VideoCodec::H264).unwrap();
+        let (a, b) = (pictures(&mut gpu, &units), pictures(&mut cpu, &units));
+        assert_eq!(a.len(), units.len());
+        assert!(a == b);
+        cpu.decode(&units[0], 0).unwrap();
+        cpu.flush().unwrap();
+        let frame = cpu.receive().unwrap();
+        // SAFETY: Video processor objects on a live device.
+        unsafe {
+            use windows::Win32::Graphics::Direct3D11::*;
+            let video: ID3D11VideoDevice = device.cast().unwrap();
+            let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputWidth: frame.width,
+                InputHeight: frame.height,
+                OutputWidth: frame.width,
+                OutputHeight: frame.height,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                ..Default::default()
+            };
+            let enumerator = video.CreateVideoProcessorEnumerator(&content).unwrap();
+            let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: frame.index } },
+            };
+            let mut view = None;
+            video.CreateVideoProcessorInputView(&frame.texture, &enumerator, &desc, Some(&mut view)).unwrap();
+            assert!(view.is_some());
         }
     }
 

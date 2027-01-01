@@ -59,8 +59,7 @@ mod hevc;
 // Whole slice headers are for VA-API and the CPU decoder.
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 mod hwdec;
-// H.264 on the CPU, for Linux and macOS; tested everywhere.
-#[cfg_attr(windows, allow(dead_code))]
+// H.264 on the CPU where the GPU can't decode it.
 mod h264dec;
 #[cfg(feature = "hls")]
 mod hls;

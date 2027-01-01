@@ -25,10 +25,6 @@ impl<T> Shared<T> {
         Self { ptr: v.as_mut_ptr(), len: v.len(), cap: v.capacity() }
     }
 
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
     /// # Safety
     ///
     /// No thread writes `range` while the slice lives.

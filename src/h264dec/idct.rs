@@ -36,17 +36,6 @@ pub(super) fn add4x4(dst: &mut [u8], stride: usize, c: &mut [i16; 16]) {
     *c = [0; 16];
 }
 
-/// Only the DC coefficient: every sample moves by the same amount.
-pub(super) fn add4x4_dc(dst: &mut [u8], stride: usize, c: &mut [i16; 16]) {
-    let dc = (c[0] as i32 + 32) >> 6;
-    c[0] = 0;
-    for row in dst.chunks_mut(stride).take(4) {
-        for p in &mut row[..4] {
-            *p = clip(*p as i32 + dc);
-        }
-    }
-}
-
 /// The 8x8 inverse transform of `c` (raster order) added to `dst`. `c`
 /// is left zeroed.
 pub(super) fn add8x8(dst: &mut [u8], stride: usize, c: &mut [i16; 64]) {
@@ -88,16 +77,6 @@ pub(super) fn add8x8(dst: &mut [u8], stride: usize, c: &mut [i16; 64]) {
         }
     }
     *c = [0; 64];
-}
-
-pub(super) fn add8x8_dc(dst: &mut [u8], stride: usize, c: &mut [i16; 64]) {
-    let dc = (c[0] as i32 + 32) >> 6;
-    c[0] = 0;
-    for row in dst.chunks_mut(stride).take(8) {
-        for p in &mut row[..8] {
-            *p = clip(*p as i32 + dc);
-        }
-    }
 }
 
 /// The Intra_16x16 luma DC transform (8-320) of `c`, raster order,

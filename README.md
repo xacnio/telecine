@@ -76,10 +76,11 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 **On Windows**
 
-- `VideoDecoder` has no CPU path yet: a stream the GPU doesn't decode fails
-  there (export still uses Media Foundation and NVDEC). D3D11 takes VP9 only
-  as 8-bit 4:2:0 and AV1 only as Main (8 and 10-bit 4:2:0). Opening AVIF
-  without the Store extension needs a GPU that decodes AV1.
+- `VideoDecoder` has a CPU path for H.264 only: HEVC, VP9 or AV1 the GPU
+  doesn't decode fails there (export still uses Media Foundation and NVDEC).
+  D3D11 takes VP9 only as 8-bit 4:2:0 and AV1 only as Main (8 and 10-bit
+  4:2:0). Opening AVIF without the Store extension needs a GPU that decodes
+  AV1.
 
 **On every system**
 
@@ -171,7 +172,7 @@ display order with their colour information (BT.601, BT.709, BT.2020, PQ, HLG):
 
 | System | Tried in turn | Pictures come as |
 |---|---|---|
-| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP9 | NV12 or P010 textures, nothing copied |
+| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP9; then the CPU for H.264 | NV12 or P010 textures, nothing copied from the GPU |
 | Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP9), the CPU | NV12 or P010 in memory |
 | macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it), the CPU | NV12 or P010 in memory |
 
@@ -179,8 +180,9 @@ On the CPU, H.264 is decoded by a decoder of this crate (progressive 8-bit
 4:2:0, Baseline to High, bit-exact on the conformance streams it takes, about
 twice real time for 1080p60 on one core and faster with more). On Linux, HEVC,
 VP9 and AV1 use the system's libde265, libvpx and libdav1d, loaded when first
-needed. When a GPU decoder turns a stream down before its first picture, the
-next one takes over from the start. `FrameReader` turns any of these pictures
+needed. On Windows, CPU pictures are copied to NV12 textures on your device,
+so they draw like the GPU's. When a GPU decoder turns a stream down before its
+first picture, the next one takes over from the start. `FrameReader` turns any of these pictures
 into scaled BGRA, HDR tone mapped to SDR.
 
 ### Playback and decoding
