@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 
 use super::cabac::{Counter, Sink, ONE};
-use super::quant::{forward, quantise, reconstruct, satd, Quant};
+use super::quant::{forward, quantise, reconstruct, satd, skip_forward, Quant};
 use super::syntax::*;
 use crate::hevcdec::intra::{self, Tools, DC, PLANAR};
 use crate::hevcdec::tables::*;
@@ -99,21 +99,38 @@ struct Luma {
     nxn: bool,
     /// Four transform blocks rather than one.
     split: bool,
-    /// cbf and levels of each transform block, in z-order.
-    blocks: Vec<(bool, Vec<i16>)>,
+    /// Each transform block, in z-order.
+    blocks: Vec<Block>,
 }
 
-/// A chroma coding: intra_chroma_pred_mode and, for each block, the cbf
-/// and levels of Cb and Cr.
+/// A coded transform block: cbf, transform_skip_flag and levels.
+#[derive(Clone, Default)]
+struct Block {
+    cbf: bool,
+    skip: bool,
+    levels: Vec<i16>,
+}
+
+impl Block {
+    /// Adds the block's residual_coding() to `e`, when it has levels.
+    fn write(&self, e: &mut Counter, log2: u32, chroma: bool, mode: u32) {
+        if self.cbf {
+            residual(e, &self.levels, log2, chroma, scan_idx(log2, chroma, mode), true, self.skip);
+        }
+    }
+}
+
+/// A chroma coding: intra_chroma_pred_mode and, for each block, Cb and Cr.
 struct Chroma {
     idx: u8,
     dist: u64,
-    blocks: Vec<[(bool, Vec<i16>); 2]>,
+    blocks: Vec<[Block; 2]>,
 }
 
 /// Buffers of [`Worker::code_block`].
 struct Scratch {
     pred: [u16; 32 * 32],
+    diff: [i32; 32 * 32],
     res: [i32; 32 * 32],
     coef: [i32; 32 * 32],
     levels: [i16; 32 * 32],
@@ -130,7 +147,8 @@ pub(super) struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     pub fn new(f: &'a Frame, est: Counter) -> Self {
-        let scratch = Box::new(Scratch { pred: [0; 1024], res: [0; 1024], coef: [0; 1024], levels: [0; 1024] });
+        let scratch =
+            Box::new(Scratch { pred: [0; 1024], diff: [0; 1024], res: [0; 1024], coef: [0; 1024], levels: [0; 1024] });
         Self { f, est, sqrt_lambda: f.lambda.sqrt(), scratch: std::cell::RefCell::new(scratch) }
     }
 
@@ -299,25 +317,23 @@ impl<'a> Worker<'a> {
     }
 
     /// Predicts, transforms, quantises and reconstructs one block, leaving
-    /// the reconstruction in the picture: squared error and levels, none
-    /// when no level is left.
-    fn code_block(&self, ci: usize, xc: usize, yc: usize, log2: u32, mode: u32, est: &Counter) -> (u64, Option<Vec<i16>>) {
+    /// the reconstruction in the picture: squared error and the block. A 4x4
+    /// block is also tried without the transform.
+    fn code_block(&self, ci: usize, xc: usize, yc: usize, log2: u32, mode: u32, est: &Counter) -> (u64, Block) {
         let f = self.f;
         let n = 1usize << log2;
         let mut p = [0u16; 4 * 32 + 1];
         self.neighbours(ci, xc, yc, n, &mut p);
         let mut scratch = self.scratch.borrow_mut();
-        let Scratch { pred, res, coef, levels } = &mut **scratch;
-        intra::predict(&mut p[..4 * n + 1], n, mode, Self::tools(ci), 8, pred, n);
+        let s = &mut **scratch;
+        intra::predict(&mut p[..4 * n + 1], n, mode, Self::tools(ci), 8, &mut s.pred, n);
         let stride = f.stride(ci);
         let src = &f.src[ci];
         for y in 0..n {
             for x in 0..n {
-                res[y * n + x] = src[(yc + y) * stride + xc + x] as i32 - pred[y * n + x] as i32;
+                s.diff[y * n + x] = src[(yc + y) * stride + xc + x] as i32 - s.pred[y * n + x] as i32;
             }
         }
-        let dst = ci == 0 && log2 == 2;
-        forward(&res[..n * n], coef, log2, dst);
         let chroma = ci > 0;
         let q = Quant {
             qp: if chroma { f.qpc } else { f.qp },
@@ -327,23 +343,69 @@ impl<'a> Worker<'a> {
             lambda: if chroma { f.lambda / f.weight } else { f.lambda },
             hiding: true,
         };
-        let coded = quantise(&coef[..n * n], levels, &q, est);
-        if coded {
-            reconstruct(&levels[..n * n], res, log2, q.qp, dst);
-        } else {
-            res[..n * n].fill(0);
+        let src = |y: usize| &src[(yc + y) * stride + xc..][..n];
+        let (mut dist, mut block) = Self::trial(s, &q, ci == 0 && log2 == 2, false, est, &src);
+        // Only when the transform left levels: smooth residuals stay with it.
+        if log2 == 2 && block.cbf {
+            let rec: [i32; 16] = s.res[..16].try_into().unwrap();
+            let (d, b) = Self::trial(s, &q, false, true, est, &src);
+            if !b.cbf || Self::cost(d, &b, &q, est) >= Self::cost(dist, &block, &q, est) {
+                s.res[..16].copy_from_slice(&rec);
+            } else {
+                (dist, block) = (d, b);
+            }
         }
-        let mut dist = 0u64;
         for y in 0..n {
             let row = (yc + y) * stride + xc;
             for x in 0..n {
-                let v = (pred[y * n + x] as i32 + res[y * n + x]).clamp(0, 255);
-                let e = src[row + x] as i32 - v;
-                dist += (e * e) as u64;
-                f.rec[ci][row + x].store(v as u16, Relaxed);
+                f.rec[ci][row + x].store(s.res[y * n + x] as u16, Relaxed);
             }
         }
-        (dist, coded.then(|| levels[..n * n].to_vec()))
+        (dist, block)
+    }
+
+    /// Codes the residual in `s.diff` with the DCT, the DST or transform
+    /// skip, leaving the reconstruction in `s.res`.
+    fn trial<'s>(
+        s: &mut Scratch,
+        q: &Quant,
+        dst: bool,
+        skip: bool,
+        est: &Counter,
+        src: &impl Fn(usize) -> &'s [u16],
+    ) -> (u64, Block) {
+        let (log2, n) = (q.log2, 1usize << q.log2);
+        if skip {
+            skip_forward(&s.diff, &mut s.coef);
+        } else {
+            forward(&s.diff[..n * n], &mut s.coef, log2, dst);
+        }
+        let cbf = quantise(&s.coef[..n * n], &mut s.levels, q, est);
+        if cbf {
+            reconstruct(&s.levels[..n * n], &mut s.res, log2, q.qp, dst, skip);
+        } else {
+            s.res[..n * n].fill(0);
+        }
+        let mut dist = 0u64;
+        for y in 0..n {
+            for (x, &o) in src(y).iter().enumerate() {
+                let v = (s.pred[y * n + x] as i32 + s.res[y * n + x]).clamp(0, 255);
+                dist += ((o as i32 - v) * (o as i32 - v)) as u64;
+                s.res[y * n + x] = v;
+            }
+        }
+        let levels = if cbf { s.levels[..n * n].to_vec() } else { Vec::new() };
+        (dist, Block { cbf, skip, levels })
+    }
+
+    /// Rate-distortion cost of a 4x4 block's residual, in squared error.
+    fn cost(dist: u64, b: &Block, q: &Quant, est: &Counter) -> f64 {
+        let mut e = est.clone();
+        e.bits = 0;
+        if b.cbf {
+            residual(&mut e, &b.levels, 2, q.chroma, q.scan, q.hiding, b.skip);
+        }
+        dist as f64 + q.lambda / ONE as f64 * e.bits as f64
     }
 
     /// Bits of coding luma mode `mode` with most probable modes `list`.
@@ -417,7 +479,7 @@ impl<'a> Worker<'a> {
 
     /// Luma of one prediction block with `mode`, in one transform block or
     /// four; the reconstruction is left in the picture.
-    fn luma_blocks(&self, x: usize, y: usize, log2: u32, mode: u32, split: bool, est: &Counter) -> (u64, u64, Vec<(bool, Vec<i16>)>) {
+    fn luma_blocks(&self, x: usize, y: usize, log2: u32, mode: u32, split: bool, est: &Counter) -> (u64, u64, Vec<Block>) {
         let mut e = est.clone();
         let bits0 = e.bits;
         let forced = log2 > 5;
@@ -430,13 +492,11 @@ impl<'a> Worker<'a> {
         let depth = split as usize;
         for &(dx, dy) in &QUADS[..count] {
             let (bx, by) = (x + (dx << l2), y + (dy << l2));
-            let (d, levels) = self.code_block(0, bx, by, l2, mode, &e);
+            let (d, block) = self.code_block(0, bx, by, l2, mode, &e);
             dist += d;
-            e.bin(CBF_LUMA + (depth == 0) as usize, levels.is_some() as u32);
-            if let Some(levels) = &levels {
-                residual(&mut e, levels, l2, false, scan_idx(l2, false, mode), true);
-            }
-            blocks.push((levels.is_some(), levels.unwrap_or_default()));
+            e.bin(CBF_LUMA + (depth == 0) as usize, block.cbf as u32);
+            block.write(&mut e, l2, false, mode);
+            blocks.push(block);
         }
         (dist, e.bits - bits0, blocks)
     }
@@ -491,33 +551,29 @@ impl<'a> Worker<'a> {
         for (i, (dx, dy)) in QUADS.into_iter().enumerate() {
             let (px, py) = (x + 4 * dx, y + 4 * dy);
             let list = mpm(&f.map, px, py);
-            let mut best = (f64::MAX, 0u32, 0u64, None, Vec::new());
+            let mut best = (f64::MAX, 0u32, 0u64, Block::default(), Vec::new());
             for mode in self.rough_modes(px, py, 2, list, &e) {
-                let (dist, levels) = self.code_block(0, px, py, 2, mode, &e);
+                let (dist, block) = self.code_block(0, px, py, 2, mode, &e);
                 let mut c = e.clone();
                 c.bits = 0;
-                c.bin(CBF_LUMA, levels.is_some() as u32);
-                if let Some(levels) = &levels {
-                    residual(&mut c, levels, 2, false, scan_idx(2, false, mode), true);
-                }
+                c.bin(CBF_LUMA, block.cbf as u32);
+                block.write(&mut c, 2, false, mode);
                 let cost = dist as f64 + lambda * (c.bits + Self::mode_bits(&e, list, mode) as u64) as f64;
                 if cost < best.0 {
-                    best = (cost, mode, dist, levels, self.save_plane(0, px, py, 4));
+                    best = (cost, mode, dist, block, self.save_plane(0, px, py, 4));
                 }
             }
-            let (cost, mode, dist, levels, rec) = best;
+            let (cost, mode, dist, block, rec) = best;
             self.restore_plane(0, px, py, 4, &rec);
             let (flag, v, nb) = luma_mode_bins(list, mode);
             e.bin(PREV_INTRA, flag as u32);
             e.bypass(v, nb);
-            e.bin(CBF_LUMA, levels.is_some() as u32);
-            if let Some(levels) = &levels {
-                residual(&mut e, levels, 2, false, scan_idx(2, false, mode), true);
-            }
+            e.bin(CBF_LUMA, block.cbf as u32);
+            block.write(&mut e, 2, false, mode);
             luma.cost += cost;
             luma.dist += dist;
             luma.modes[i] = mode as u8;
-            luma.blocks.push((levels.is_some(), levels.unwrap_or_default()));
+            luma.blocks.push(block);
             f.map.fill(px, py, 4, mode as u8 | depth << 6);
             if luma.cost >= bound {
                 return None;
@@ -564,15 +620,13 @@ impl<'a> Worker<'a> {
             let mut dist = 0;
             let mut coded = Vec::new();
             for &(xc, yc, l2) in &blocks {
-                let mut pair: [(bool, Vec<i16>); 2] = Default::default();
+                let mut pair: [Block; 2] = Default::default();
                 for (k, slot) in pair.iter_mut().enumerate() {
-                    let (d, levels) = self.code_block(1 + k, xc, yc, l2, mode, &e);
+                    let (d, block) = self.code_block(1 + k, xc, yc, l2, mode, &e);
                     dist += d;
-                    e.bin(CBF_CHROMA + depth, levels.is_some() as u32);
-                    if let Some(levels) = &levels {
-                        residual(&mut e, levels, l2, true, scan_idx(l2, true, mode), true);
-                    }
-                    *slot = (levels.is_some(), levels.unwrap_or_default());
+                    e.bin(CBF_CHROMA + depth, block.cbf as u32);
+                    block.write(&mut e, l2, true, mode);
+                    *slot = block;
                 }
                 coded.push(pair);
             }
@@ -627,44 +681,44 @@ impl<'a> Worker<'a> {
 }
 
 /// Builds the transform tree nodes and levels of a CU.
-fn assemble(cu: &mut Cu, split: bool, luma: Vec<(bool, Vec<i16>)>, chroma: Vec<[(bool, Vec<i16>); 2]>) {
+fn assemble(cu: &mut Cu, split: bool, luma: Vec<Block>, chroma: Vec<[Block; 2]>) {
     let log2 = cu.log2;
     let mut coeffs = Vec::new();
-    let mut put = |levels: Vec<i16>, coded: bool| -> u32 {
-        let at = coeffs.len() as u32;
-        if coded {
-            coeffs.extend_from_slice(&levels);
-        }
-        at
+    // Fills the node's cbf, skip and at of component `k` from `b`.
+    let mut put = |node: &mut Node, k: usize, b: Block| {
+        node.at[k] = coeffs.len() as u32;
+        node.cbf[k] = b.cbf;
+        node.skip[k] = b.skip;
+        coeffs.extend_from_slice(&b.levels);
     };
     let mut nodes = Vec::new();
     if !split {
-        let (y, c) = (&luma[0], &chroma[0]);
-        let mut node = Node { log2, split: false, cbf: [y.0, c[0].0, c[1].0], at: [0; 3] };
-        node.at[0] = put(y.1.clone(), y.0);
-        node.at[1] = put(c[0].1.clone(), c[0].0);
-        node.at[2] = put(c[1].1.clone(), c[1].0);
+        let mut node = Node { log2, ..Default::default() };
+        let [c0, c1] = chroma.into_iter().next().expect("one chroma block");
+        put(&mut node, 0, luma.into_iter().next().expect("one luma block"));
+        put(&mut node, 1, c0);
+        put(&mut node, 2, c1);
         nodes.push(node);
     } else if log2 == 3 {
-        let c = &chroma[0];
-        let mut root = Node { log2, split: true, cbf: [false, c[0].0, c[1].0], at: [0; 3] };
-        root.at[1] = put(c[0].1.clone(), c[0].0);
-        root.at[2] = put(c[1].1.clone(), c[1].0);
+        let mut root = Node { log2, split: true, ..Default::default() };
+        let [c0, c1] = chroma.into_iter().next().expect("one chroma block");
+        put(&mut root, 1, c0);
+        put(&mut root, 2, c1);
         nodes.push(root);
-        for (coded, levels) in luma {
-            let at = put(levels, coded);
-            nodes.push(Node { log2: 2, split: false, cbf: [coded, false, false], at: [at, 0, 0] });
+        for b in luma {
+            let mut node = Node { log2: 2, ..Default::default() };
+            put(&mut node, 0, b);
+            nodes.push(node);
         }
     } else {
-        let cb = chroma.iter().any(|c| c[0].0);
-        let cr = chroma.iter().any(|c| c[1].0);
-        nodes.push(Node { log2, split: true, cbf: [false, cb, cr], at: [0; 3] });
-        for ((coded, levels), c) in luma.into_iter().zip(chroma) {
-            let mut node = Node { log2: log2 - 1, split: false, cbf: [coded, c[0].0, c[1].0], at: [0; 3] };
-            node.at[0] = put(levels, coded);
-            let [c0, c1] = c;
-            node.at[1] = put(c0.1, c0.0);
-            node.at[2] = put(c1.1, c1.0);
+        let cb = chroma.iter().any(|c| c[0].cbf);
+        let cr = chroma.iter().any(|c| c[1].cbf);
+        nodes.push(Node { log2, split: true, cbf: [false, cb, cr], ..Default::default() });
+        for (b, [c0, c1]) in luma.into_iter().zip(chroma) {
+            let mut node = Node { log2: log2 - 1, ..Default::default() };
+            put(&mut node, 0, b);
+            put(&mut node, 1, c0);
+            put(&mut node, 2, c1);
             nodes.push(node);
         }
     }

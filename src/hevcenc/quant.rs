@@ -64,9 +64,17 @@ fn line(input: &[i32], si: usize, out: &mut [i32], so: usize, n: usize, shift: u
     }
 }
 
+/// Transform skip's stand-in for [`forward`]: residuals `r` of a 4x4
+/// block scaled as the decoder scales them back (8.6.4.2).
+pub(super) fn skip_forward(r: &[i32], c: &mut [i32]) {
+    for (c, &r) in c[..16].iter_mut().zip(&r[..16]) {
+        *c = r << 5;
+    }
+}
+
 /// Scaling (8.6.2, 8.6.3) and the inverse transform of `levels` into
-/// residuals, as the decoder does them.
-pub(super) fn reconstruct(levels: &[i16], res: &mut [i32], log2: u32, qp: i32, dst: bool) {
+/// residuals, as the decoder does them; `skip` for transform skip.
+pub(super) fn reconstruct(levels: &[i16], res: &mut [i32], log2: u32, qp: i32, dst: bool, skip: bool) {
     let n = 1usize << log2;
     let scale = (LEVEL_SCALE[(qp % 6) as usize] as i64) << (qp / 6);
     let shift = 8 + log2 as i64 - 5;
@@ -82,6 +90,13 @@ pub(super) fn reconstruct(levels: &[i16], res: &mut [i32], log2: u32, qp: i32, d
         };
     }
     if cols == 0 {
+        return;
+    }
+    if skip {
+        // tsShift of 5 + log2, then bdShift of 20 - bitDepth.
+        for r in &mut res[..n * n] {
+            *r = ((*r << (5 + log2)) + (1 << 11)) >> 12;
+        }
         return;
     }
     crate::hevcdec::transform::inverse(res, log2, dst, 12, (-32768, 32767), cols, rows);
@@ -475,7 +490,7 @@ mod tests {
             let levels: Vec<i16> =
                 c.iter().map(|&v| (v.signum() as i64 * ((v.abs() as i64 * QUANT[4] + (1 << (qbits - 1))) >> qbits)) as i16).collect();
             let mut back = vec![0i32; n * n];
-            reconstruct(&levels, &mut back, log2, 4, log2 == 2);
+            reconstruct(&levels, &mut back, log2, 4, log2 == 2, false);
             let error: i32 = r.iter().zip(&back).map(|(a, b)| (a - b).abs()).sum();
             assert!(error as usize <= n * n / 2, "{n}: {error}");
         }

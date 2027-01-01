@@ -6,7 +6,8 @@
 //! size, the 35 luma modes (ranked by SATD, the best few coded for real),
 //! the chroma mode and transform splits are chosen by rate and distortion,
 //! rates counted with the contexts as CABAC adapts them. Levels come from
-//! rate-distortion optimised quantisation with sign data hiding. The
+//! rate-distortion optimised quantisation with sign data hiding; 4x4
+//! blocks may skip the transform when that costs less. The
 //! deblocking filter and sample adaptive offset, its parameters chosen per
 //! CTB, run as the decoder runs them. CTB rows are coded as wavefronts
 //! (entropy_coding_sync), one thread a row.
@@ -279,6 +280,7 @@ fn nal_units(size: (usize, usize), qp: i32, substreams: &[Vec<u8>]) -> Vec<u8> {
     s.temporal_mvp = false;
     s.strong_intra_smoothing = true;
     s.sign_data_hiding = true;
+    s.transform_skip = true;
     s.entropy_sync = true;
     let escaped: Vec<Vec<u8>> = substreams.iter().map(|data| nal_unit(&[], data).split_off(4)).collect();
     let sizes: Vec<u32> = escaped[..escaped.len() - 1].iter().map(|e| e.len() as u32).collect();

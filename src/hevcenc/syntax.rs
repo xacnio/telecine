@@ -23,6 +23,8 @@ pub(super) struct Node {
     pub cbf: [bool; 3],
     /// Where each block's levels start in the CU's `coeffs`.
     pub at: [u32; 3],
+    /// transform_skip_flag of each 4x4 block.
+    pub skip: [bool; 3],
 }
 
 /// An intra coding unit and its levels.
@@ -337,8 +339,12 @@ pub(super) fn remaining_bits(v: u32, rice: u32) -> u32 {
     4 + 2 * ones + 1 + k
 }
 
-/// residual_coding() of levels `c` of a block, in raster order (7.3.8.11).
-pub(super) fn residual<S: Sink>(s: &mut S, c: &[i16], log2: u32, chroma: bool, scan: usize, hiding: bool) {
+/// residual_coding() of levels `c` of a block, in raster order (7.3.8.11);
+/// `skip` is the transform_skip_flag of a 4x4 block.
+pub(super) fn residual<S: Sink>(s: &mut S, c: &[i16], log2: u32, chroma: bool, scan: usize, hiding: bool, skip: bool) {
+    if log2 == 2 {
+        s.bin(TRANSFORM_SKIP + chroma as usize, skip as u32);
+    }
     let n = 1usize << log2;
     let (sub_scan, pos_scan) = scans(log2, scan);
     let side = n / 4;
@@ -571,7 +577,7 @@ pub(super) fn write_cu<S: Sink>(s: &mut S, pic: &Picture, cu: &Cu) {
     }
     let mut nodes = cu.nodes.iter();
     let max_depth = MAX_TU_DEPTH + cu.nxn as u32;
-    write_tree(s, pic, cu, &mut nodes, x, y, cu.log2 as u32, 0, 0, [false; 2], [0; 2], max_depth);
+    write_tree(s, pic, cu, &mut nodes, x, y, cu.log2 as u32, 0, 0, &Node::default(), max_depth);
 }
 
 /// transform_tree() (7.3.8.8) and transform_unit() (7.3.8.10).
@@ -586,8 +592,7 @@ fn write_tree<'a, S: Sink>(
     log2: u32,
     depth: u32,
     blk: usize,
-    parent: [bool; 2],
-    parent_at: [u32; 2],
+    parent: &Node,
     max_depth: u32,
 ) {
     let node = nodes.next().expect("a node for each transform block");
@@ -597,20 +602,21 @@ fn write_tree<'a, S: Sink>(
     } else {
         debug_assert_eq!(node.split, log2 > 5 || (cu.nxn && depth == 0));
     }
-    let (cbf_c, at_c) = if log2 > 2 {
-        for k in 0..2 {
-            if depth == 0 || parent[k] {
-                s.bin(CBF_CHROMA + depth as usize, node.cbf[1 + k] as u32);
+    // Chroma of 4x4 luma blocks is in the 8x8 node above them.
+    let chroma_node = if log2 > 2 {
+        for k in 1..3 {
+            if depth == 0 || parent.cbf[k] {
+                s.bin(CBF_CHROMA + depth as usize, node.cbf[k] as u32);
             }
         }
-        ([node.cbf[1], node.cbf[2]], [node.at[1], node.at[2]])
+        node
     } else {
-        (parent, parent_at)
+        parent
     };
     if node.split {
         let half = 1usize << (log2 - 1);
         for (i, (dx, dy)) in [(0, 0), (half, 0), (0, half), (half, half)].into_iter().enumerate() {
-            write_tree(s, pic, cu, nodes, x + dx, y + dy, log2 - 1, depth + 1, i, cbf_c, at_c, max_depth);
+            write_tree(s, pic, cu, nodes, x + dx, y + dy, log2 - 1, depth + 1, i, node, max_depth);
         }
         return;
     }
@@ -625,16 +631,17 @@ fn write_tree<'a, S: Sink>(
         };
         let mode = cu.luma[part] as u32;
         let at = node.at[0] as usize;
-        residual(s, &cu.coeffs[at..at + n * n], log2, false, scan_idx(log2, false, mode), pic.hiding);
+        residual(s, &cu.coeffs[at..at + n * n], log2, false, scan_idx(log2, false, mode), pic.hiding, node.skip[0]);
     }
     let chroma = if log2 > 2 { Some(log2 - 1) } else if blk == 3 { Some(2) } else { None };
     if let Some(log2c) = chroma {
         let mode = chroma_mode(cu.chroma_idx, cu.luma[0]);
         let nc = 1usize << log2c;
-        for k in 0..2 {
-            if cbf_c[k] {
-                let at = at_c[k] as usize;
-                residual(s, &cu.coeffs[at..at + nc * nc], log2c, true, scan_idx(log2c, true, mode), pic.hiding);
+        for k in 1..3 {
+            if chroma_node.cbf[k] {
+                let at = chroma_node.at[k] as usize;
+                let c = &cu.coeffs[at..at + nc * nc];
+                residual(s, c, log2c, true, scan_idx(log2c, true, mode), pic.hiding, chroma_node.skip[k]);
             }
         }
     }

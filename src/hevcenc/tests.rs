@@ -71,3 +71,20 @@ fn threads_change_nothing() {
     let four = encode(&src, (192, 128), 27, 4).unwrap();
     assert!(one.stream == four.stream);
 }
+
+#[test]
+fn sharp_strokes_decode_as_coded() {
+    // One-pixel strokes on a flat ground, where 4x4 blocks skip the transform.
+    let (w, h) = (96, 64);
+    let mut src = vec![128u8; w * h * 3 / 2];
+    for y in 0..h {
+        for x in 0..w {
+            let stroke = (x * 7 + y * 3) % 11 < 2 || (y % 9 == 4 && x % 13 < 8);
+            src[y * w + x] = if stroke { 20 } else { 230 };
+        }
+    }
+    for qp in [22, 37] {
+        let encoded = encode(&src, (w as u32, h as u32), qp, 1).unwrap();
+        assert!(decode(&encoded.stream) == encoded.output, "QP {qp}");
+    }
+}
