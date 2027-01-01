@@ -3,10 +3,14 @@
 //! system with this crate's own codecs: PNG, JPEG, BMP, TIFF, ICO, GIF and
 //! WebP.
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod heif_decode;
 #[cfg(target_os = "macos")]
 mod imageio;
 #[cfg_attr(windows, allow(dead_code))]
 mod native;
+#[cfg(target_os = "linux")]
+mod raw;
 #[cfg(windows)]
 mod wic;
 
@@ -270,13 +274,19 @@ impl Picture {
     ///
     /// On macOS, what ImageIO reads: JPEG, TIFF, BMP, ICO, HEIC, HEIF, AVIF
     /// (macOS 13 and later), camera raw and more. PNG, WebP, GIF and JPEG XL
-    /// are decoded by this crate, which keeps their transparency exact.
+    /// are decoded by this crate, which keeps their transparency exact. HEIC
+    /// and AVIF that ImageIO can't read go through [`VideoDecoder`] as on
+    /// Linux.
     ///
     /// On Linux, this crate's own codecs: PNG (its first frame if animated),
     /// JPEG (baseline and progressive), BMP, TIFF, ICO, GIF, WebP and JPEG XL. ICC
     /// profiles made of colorants and curves are converted; others are left
-    /// as they are. HEIC, HEIF, AVIF, JPEG XR and camera raw don't
-    /// open there yet.
+    /// as they are. HEIC, HEIF and AVIF are decoded by [`VideoDecoder`], on
+    /// the GPU or with libde265 and libdav1d: 8 and 10-bit 4:2:0, grids and
+    /// transparency included, HDR tone mapped. Camera raw is developed by the
+    /// system's LibRaw, loaded at run time. JPEG XR doesn't open there.
+    ///
+    /// [`VideoDecoder`]: crate::VideoDecoder
     pub fn open(path: &Path) -> Result<Picture> {
         #[cfg(windows)]
         return Self::open_windows(path);
@@ -294,8 +304,10 @@ impl Picture {
     /// On Windows, AVIF and HEIC are encoded on the GPU (AV1 also on the
     /// CPU when built with SVT-AV1), at most 8192 pixels a side. On macOS,
     /// JPEG, TIFF and HEIC are written by ImageIO, AVIF too where it can;
-    /// JPEG XR is not. On Linux, this crate writes all but HEIC, HEIF and
-    /// JPEG XR, and AVIF only when built with SVT-AV1.
+    /// where it can't, AVIF and HEIC go to SVT-AV1 and x265 when built with
+    /// them. JPEG XR is not written there. On Linux, this crate writes all
+    /// but JPEG XR: AVIF when built with SVT-AV1 (the `svt-av1` feature),
+    /// HEIC and HEIF with x265 (the `x265` feature).
     pub fn save(&self, path: &Path) -> Result<()> {
         self.save_with_quality(path, 90)
     }

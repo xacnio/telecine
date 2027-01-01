@@ -85,8 +85,22 @@ pub(super) fn open(path: &Path) -> Result<Picture> {
     if crate::png::is_png(&data) || crate::webp::is_webp(&data) || data.starts_with(b"GIF8") || crate::jxl::is_jxl(&data) {
         return native::decode(&data);
     }
-    // What ImageIO can't read may still be a format this crate's codecs take.
-    decode(&data).or_else(|err| native::decode(&data).map_err(|_| err))
+    // What ImageIO can't read may still be a format this crate's codecs
+    // take; AVIF before macOS 13 goes to the video decoders.
+    decode(&data).or_else(|err| {
+        native::decode(&data).map_err(|own| match native::is_heif(&data) {
+            true => Error::Unsupported(format!("{}; {}", reason(&err), reason(&own))),
+            false => err,
+        })
+    })
+}
+
+/// What an error says, without its kind.
+fn reason(err: &Error) -> String {
+    match err {
+        Error::Unsupported(why) => why.clone(),
+        err => err.to_string(),
+    }
 }
 
 /// A picture through ImageIO: drawn into sRGB, then turned by its orientation.
@@ -168,7 +182,13 @@ pub(super) fn save(picture: &Picture, path: &Path, quality: u8) -> Result<()> {
     if result.is_err() {
         let _ = std::fs::remove_file(path);
     }
-    result
+    match result {
+        // A Mac without the encoder may have the CPU's, when built in.
+        Err(err) if matches!(format, Format::Avif | Format::Heif) => {
+            native::save(picture, path, quality).map_err(|own| Error::Unsupported(format!("{}; {}", reason(&err), reason(&own))))
+        }
+        result => result,
+    }
 }
 
 fn write(picture: &Picture, path: &Path, kind: &std::ffi::CStr, format: Format, quality: u8, opaque: bool) -> Result<()> {

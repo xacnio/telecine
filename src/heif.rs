@@ -4,6 +4,7 @@
 
 use crate::bitstream::Signal;
 use crate::codec::VideoCodec;
+use crate::error::{Error, Result};
 use crate::image::Picture;
 use crate::mux::Boxes;
 
@@ -552,6 +553,210 @@ pub(crate) fn read(file: &[u8]) -> Option<Primary> {
         transforms.push(step);
     }
     Some(Primary { codec, color, alpha, nclx, icc, transforms })
+}
+
+/// One decoded tile as tight 4:2:0 planes of an even size: luma, then
+/// interleaved chroma, each sample scaled to 16 bits.
+pub(crate) struct Tile {
+    pub width: u32,
+    pub height: u32,
+    pub luma: Vec<u16>,
+    pub chroma: Vec<u16>,
+}
+
+/// A decoded coded picture: luma rows of `stride` samples, then half as
+/// many rows of interleaved chroma, each sample scaled to 16 bits.
+pub(crate) struct Planes {
+    /// What the picture shows of the planes, from their top left.
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub luma: Vec<u16>,
+    pub chroma: Vec<u16>,
+    /// Colours the coded stream gives.
+    pub signal: Signal,
+    /// HDR the decoder has already tone mapped to SDR BT.709.
+    pub tone_mapped: bool,
+}
+
+impl Coded {
+    /// The decoded tiles, rows first, put together and cut to the picture's
+    /// size.
+    pub(crate) fn stitch(&self, tiles: Vec<Option<Tile>>, signal: Signal) -> Result<Planes> {
+        let missing = || Error::Unsupported("the decoder gave no picture for a tile".into());
+        let (tw, th) = tiles.first().and_then(|t| t.as_ref()).map(|t| (t.width as usize, t.height as usize)).ok_or_else(missing)?;
+        if tw % 2 != 0 || th % 2 != 0 || tw == 0 || th == 0 {
+            return Err(Error::Unsupported("odd-sized tiles".into()));
+        }
+        let (columns, rows) = (self.grid.0 as usize, self.grid.1 as usize);
+        let (stride, canvas_h) = (columns * tw, rows * th);
+        if (stride * canvas_h) as u64 > crate::image::MAX_PIXELS {
+            return Err(Error::Unsupported(format!("a {stride}x{canvas_h} picture")));
+        }
+        let mut luma = vec![0u16; stride * canvas_h];
+        let mut chroma = vec![0x8000u16; stride * canvas_h / 2];
+        for (n, tile) in tiles.iter().enumerate() {
+            let tile = tile.as_ref().ok_or_else(missing)?;
+            if (tile.width as usize, tile.height as usize) != (tw, th) {
+                return Err(Error::Unsupported("tiles of different sizes".into()));
+            }
+            let (x0, y0) = ((n % columns) * tw, (n / columns) * th);
+            for row in 0..th {
+                luma[(y0 + row) * stride + x0..][..tw].copy_from_slice(&tile.luma[row * tw..][..tw]);
+            }
+            for row in 0..th / 2 {
+                chroma[(y0 / 2 + row) * stride + x0..][..tw].copy_from_slice(&tile.chroma[row * tw..][..tw]);
+            }
+        }
+        // Decoders give even sizes: the item's own size cuts the extra off.
+        let (width, height) = match self.size {
+            (0, _) | (_, 0) => (stride as u32, canvas_h as u32),
+            (w, h) => (w.min(stride as u32), h.min(canvas_h as u32)),
+        };
+        Ok(Planes { width, height, stride, luma, chroma, signal, tone_mapped: false })
+    }
+}
+
+/// The primary picture in sRGB, with its transparency, turned and cut as
+/// the file says, from its coded pictures as `decode` gives them.
+pub(crate) fn picture(primary: &Primary, decode: &mut dyn FnMut(&Coded) -> Result<Planes>) -> Result<Picture> {
+    let mut color = decode(&primary.color)?;
+    // An nclx box comes before what the stream says.
+    let mut signal = color.signal;
+    if let Some(nclx) = primary.nclx.filter(|_| !color.tone_mapped) {
+        signal.full_range = nclx.full_range;
+        for (to, from) in [(&mut signal.matrix, nclx.matrix), (&mut signal.primaries, nclx.primaries), (&mut signal.transfer, nclx.transfer)] {
+            if from != 2 {
+                *to = from;
+            }
+        }
+    }
+    // Unspecified means BT.601, as for JPEG.
+    if signal.matrix == 2 {
+        signal.matrix = 6;
+    }
+    let hdr = matches!(signal.transfer, 16 | 18) && !color.tone_mapped;
+    if hdr {
+        // Tone mapped to SDR BT.709, as HDR video is for showing.
+        let rows = color.luma.len() / color.stride;
+        let p010: Vec<u16> = color.luma.iter().chain(&color.chroma).copied().collect();
+        let sdr = crate::frame::tone_map(&p010, color.stride, rows, signal.transfer == 18, signal.full_range);
+        let (luma, chroma) = sdr.split_at(color.stride * rows);
+        color.luma = luma.iter().map(|&v| (v as u16) << 8).collect();
+        color.chroma = chroma.iter().map(|&v| (v as u16) << 8).collect();
+        signal = Signal { primaries: 1, transfer: 1, matrix: 1, full_range: false, ..signal };
+    }
+    let mut picture = to_bgra(&color, signal.matrix, signal.full_range);
+    match &primary.icc {
+        Some(icc) if !hdr && !color.tone_mapped => picture.convert_profile(icc)?,
+        _ => to_srgb(&mut picture, signal),
+    }
+    // A picture whose alpha can't be decoded still shows, opaque.
+    if let Some(alpha) = primary.alpha.as_ref().and_then(|coded| decode(coded).ok()) {
+        let (w, h) = (picture.width as usize, picture.height as usize);
+        let (aw, ah) = (alpha.width as usize, alpha.height as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v = alpha.luma[(y * ah / h) * alpha.stride + x * aw / w] as f32 / 256.;
+                let a = if alpha.signal.full_range { v } else { (v - 16.) * 255. / 219. };
+                picture.pixels[(y * w + x) * 4 + 3] = a.round().clamp(0., 255.) as u8;
+            }
+        }
+    }
+    for &step in &primary.transforms {
+        picture = match step {
+            Transform::Crop { x, y, width, height } => picture.cropped(x, y, width, height),
+            Transform::Rotate(turns) => picture.rotated((4 - turns as u32) % 4),
+            Transform::Mirror(false) => picture.mirrored(),
+            Transform::Mirror(true) => picture.rotated(2).mirrored(),
+        };
+    }
+    Ok(picture)
+}
+
+/// The NAL length size and parameter sets of an `hvcC` record.
+pub(crate) fn hvcc_units(record: &[u8]) -> Option<(usize, Vec<&[u8]>)> {
+    let length_size = (*record.get(21)? & 3) as usize + 1;
+    let mut units = Vec::new();
+    let mut at = 23;
+    for _ in 0..*record.get(22)? {
+        let count = u16::from_be_bytes(record.get(at + 1..at + 3)?.try_into().ok()?) as usize;
+        at += 3;
+        for _ in 0..count {
+            let size = u16::from_be_bytes(record.get(at..at + 2)?.try_into().ok()?) as usize;
+            units.push(record.get(at + 2..at + 2 + size)?);
+            at += 2 + size;
+        }
+    }
+    (length_size != 3).then_some((length_size, units))
+}
+
+/// The planes as BGRA, chroma upsampled bilinearly from its centre-sited
+/// samples.
+fn to_bgra(planes: &Planes, matrix: u8, full_range: bool) -> Picture {
+    let (kr, kb) = match matrix {
+        1 => (0.2126, 0.0722),
+        4 => (0.30, 0.11),
+        7 => (0.212, 0.087),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.299, 0.114),
+    };
+    let kg = 1. - kr - kb;
+    let (y_scale, y_offset, c_scale) = if full_range { (1., 0., 1.) } else { (255. / 219., 16., 255. / 224.) };
+    let (r_v, g_u, g_v, b_u) =
+        (2. * (1. - kr) * c_scale, 2. * kb * (1. - kb) / kg * c_scale, 2. * kr * (1. - kr) / kg * c_scale, 2. * (1. - kb) * c_scale);
+    let (w, h, stride) = (planes.width as usize, planes.height as usize, planes.stride);
+    let (chroma_w, chroma_h) = (stride / 2, planes.chroma.len() / stride);
+    // The two chroma samples around a pixel and the nearer one's weight in quarters.
+    let near = |i: usize, last: usize| if i.is_multiple_of(2) { (i / 2, (i / 2).saturating_sub(1)) } else { (i / 2, (i / 2 + 1).min(last)) };
+    let mut pixels = vec![0u8; w * h * 4];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    let band = h.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (n, rows) in pixels.chunks_mut(band * w * 4).enumerate() {
+            scope.spawn(move || {
+                for (dy, out) in rows.chunks_mut(w * 4).enumerate() {
+                    let y = n * band + dy;
+                    let (cy, oy) = near(y, chroma_h - 1);
+                    for x in 0..w {
+                        let (cx, ox) = near(x, chroma_w - 1);
+                        let at = |row: usize, column: usize, c: usize| planes.chroma[row * stride + column * 2 + c] as f32 / 256.;
+                        let sample =
+                            |c| (9. * at(cy, cx, c) + 3. * at(cy, ox, c) + 3. * at(oy, cx, c) + at(oy, ox, c)) / 16. - 128.;
+                        let (u, v) = (sample(0), sample(1));
+                        let l = (planes.luma[y * stride + x] as f32 / 256. - y_offset) * y_scale;
+                        let pixel = |value: f32| value.round().clamp(0., 255.) as u8;
+                        out[x * 4..][..4].copy_from_slice(&[pixel(l + b_u * u), pixel(l - g_u * u - g_v * v), pixel(l + r_v * v), 255]);
+                    }
+                }
+            });
+        }
+    });
+    Picture { width: planes.width, height: planes.height, pixels }
+}
+
+/// Display P3 and BT.2020 colours onto sRGB's primaries.
+fn to_srgb(picture: &mut Picture, signal: Signal) {
+    let m = match signal.primaries {
+        12 => [[1.2249, -0.2247, 0.], [-0.0420, 1.0419, 0.], [-0.0197, -0.0786, 1.0979]],
+        9 => [[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]],
+        _ => return,
+    };
+    let srgb = |e: f32| if e <= 0.04045 { e / 12.92 } else { ((e + 0.055) / 1.055).powf(2.4) };
+    let bt709 = |e: f32| if e < 0.081 { e / 4.5 } else { ((e + 0.099) / 1.099).powf(1. / 0.45) };
+    let linear: Vec<f32> = (0..256).map(|i| if signal.transfer == 13 { srgb(i as f32 / 255.) } else { bt709(i as f32 / 255.) }).collect();
+    let encode: Vec<u8> = (0..4096)
+        .map(|i| {
+            let l = i as f32 / 4095.;
+            let e = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1. / 2.4) - 0.055 };
+            (e * 255.).round() as u8
+        })
+        .collect();
+    for p in picture.pixels.as_chunks_mut::<4>().0 {
+        let rgb = [linear[p[2] as usize], linear[p[1] as usize], linear[p[0] as usize]];
+        let out = m.map(|row| encode[((row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2]).clamp(0., 1.) * 4095.).round() as usize]);
+        (p[2], p[1], p[0]) = (out[0], out[1], out[2]);
+    }
 }
 
 /// Smallest side encoders take; smaller pictures are padded.

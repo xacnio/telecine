@@ -41,7 +41,7 @@ lists every gap.
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
 | Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, PCM) | Yes: D3D11, Media Foundation and NVDEC in export | Yes: VideoToolbox, the CPU | Yes: NVDEC, VA-API, the CPU |
 | Export | Yes | Yes: VideoToolbox, SVT-AV1 | Yes: VA-API H.264, x264, x265, SVT-AV1 |
-| Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL; no JPEG XR | Yes, codecs of its own; no HEIC, opening AVIF, camera raw or JPEG XR |
+| Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL; no JPEG XR | Yes, codecs of its own, HEIC and AVIF through the video decoders, camera raw through LibRaw; no JPEG XR |
 | Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
 | Player (`telecine play`) | Yes: D3D11, WASAPI | Yes: AppKit, AudioUnit (not run on a Mac yet) | Yes: X11 (XWayland under Wayland), PulseAudio |
 
@@ -61,7 +61,10 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   `x265` or `svt-av1` feature.
 - HEVC, VP9 and AV1 on the CPU need the system's libde265, libvpx or
   libdav1d installed (on macOS from Homebrew or MacPorts).
-- JPEG XR is not opened or saved. Linux does not open HEIC, AVIF or camera raw.
+- JPEG XR is not opened or saved. Linux saves HEIC only with the `x265`
+  feature and AVIF only with `svt-av1`, and needs LibRaw installed for camera
+  raw. macOS 12 opens AVIF only with libdav1d installed: ImageIO reads it from
+  macOS 13 on.
 - The player runs on Wayland only through XWayland.
 
 **Not tested yet**
@@ -77,8 +80,9 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 - `VideoDecoder` has a CPU path for H.264 and VP8 only: HEVC, VP9 or AV1 the GPU
   doesn't decode fails there (export still uses Media Foundation and NVDEC).
   D3D11 takes VP9 only as 8-bit 4:2:0 and AV1 only as Main (8 and 10-bit
-  4:2:0). Opening AVIF without the Store extension needs a GPU that decodes
-  AV1.
+  4:2:0). So opening AVIF or HEIC without the Store extensions needs a GPU
+  that decodes AV1 or HEVC at the picture's size; small HEVC pictures (under
+  144 pixels a side on NVDEC) can be turned down.
 
 **On every system**
 
@@ -227,8 +231,16 @@ DVB) and MPEG-TS (PGS, DVB); the player shows both kinds.
 `Picture`, `Animation` and `telecine convert` handle these. Windows reads
 through WIC and macOS through ImageIO; PNG, JPEG, WebP, GIF, JPEG XL, BMP, TIFF and
 ICO also have codecs of their own here, which Linux uses. The table is for Windows;
-off Windows, JPEG XR is not supported, and on Linux HEIC, AVIF (opened) and
-camera raw are not yet.
+off Windows, JPEG XR is not supported.
+
+Linux opens HEIC and AVIF through `VideoDecoder` (NVDEC, VA-API, or libde265
+and libdav1d on the CPU): 8 and 10-bit 4:2:0, grids, transparency, turns,
+mirrors and crops, nclx colours and ICC profiles, HDR tone mapped to SDR. It
+saves AVIF with SVT-AV1 (`svt-av1` feature) and HEIC with x265 (`x265`
+feature). Camera raw opens through the system's LibRaw, loaded at run time
+(`libraw23` or `libraw20`), developed to sRGB with the camera's white
+balance. macOS opens what ImageIO can't read of HEIC and AVIF the same way,
+and saves AVIF or HEIC with SVT-AV1 or x265 where ImageIO has no encoder.
 
 | Format | Opened | Saved |
 |---|---|---|
@@ -265,7 +277,8 @@ count.
 - For video decoding on Linux, any of: the NVIDIA driver (libcuda,
   libnvcuvid), a VA-API driver (libva with iHD, i965 or Mesa), and for HEVC,
   VP9 and AV1 on the CPU the libde265, libvpx and libdav1d packages. H.264
-  needs none of them.
+  needs none of them. HEIC and AVIF pictures use the same decoders.
+- For camera raw pictures on Linux: LibRaw (the libraw23 or libraw20 package).
 - For `telecine play` on Linux: an X server (XWayland is fine) and PulseAudio
   or PipeWire's PulseAudio server; fontconfig and FreeType for subtitles,
   which fall back to a built-in font without them.
@@ -449,7 +462,7 @@ Noise suppression uses the `nnnoiseless` crate, a Rust port of RNNoise with
 its trained model, under the BSD-3-Clause license.
 
 NVENC and NVDEC are loaded from the NVIDIA driver at run time, and on Linux
-libva, libde265, libvpx and libdav1d from the system; nothing of them is
+libva, libde265, libvpx, libdav1d and LibRaw from the system; nothing of them is
 distributed. Shipping software that encodes or decodes H.264, HEVC or
 AAC can need patent licenses in some countries; that is up to whoever
 distributes it.

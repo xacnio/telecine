@@ -5,9 +5,11 @@ use std::path::Path;
 
 use super::{Decoded, Format, Picture};
 use crate::error::{Error, Result};
+use crate::VideoCodec;
 
-/// Extensions of camera raw files, which only Windows' and Apple's codecs read.
-const RAW: [&str; 16] = ["arw", "cr2", "cr3", "crw", "dng", "erf", "kdc", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "srw"];
+/// Extensions of camera raw files, which Windows' and Apple's codecs read,
+/// and LibRaw on Linux.
+pub(super) const RAW: [&str; 16] = ["arw", "cr2", "cr3", "crw", "dng", "erf", "kdc", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "srw"];
 
 fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
@@ -16,9 +18,20 @@ fn extension(path: &Path) -> String {
 pub(super) fn open(path: &Path) -> Result<Picture> {
     let ext = extension(path);
     if RAW.contains(&ext.as_str()) {
-        return Err(Error::Unsupported(format!("camera raw pictures (.{ext}) open only on Windows and macOS")));
+        return raw(path);
     }
     decode(&std::fs::read(path)?)
+}
+
+#[cfg(target_os = "linux")]
+fn raw(path: &Path) -> Result<Picture> {
+    super::raw::open(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raw(path: &Path) -> Result<Picture> {
+    let ext = extension(path);
+    Err(Error::Unsupported(format!("camera raw pictures (.{ext}) open here only through the system's codecs")))
 }
 
 /// Whether the file starts like a HEIF file: AVIF, HEIC or HEIF.
@@ -53,7 +66,7 @@ pub(super) fn decode(data: &[u8]) -> Result<Picture> {
     } else if crate::ico::is_ico(data) {
         crate::ico::decode(data)?
     } else if is_heif(data) {
-        return Err(Error::Unsupported("HEIC, HEIF and AVIF pictures open only on Windows and macOS for now".into()));
+        return open_heif(data);
     } else if crate::jxl::is_jxl(data) {
         let animation = crate::jxl::decode(data, 1)?;
         let pixels = animation.frames.into_iter().next().map(|f| f.pixels).unwrap_or_default();
@@ -68,6 +81,17 @@ pub(super) fn decode(data: &[u8]) -> Result<Picture> {
         crate::icc::to_srgb(icc, &mut pixels);
     }
     Ok(Picture { width: decoded.width, height: decoded.height, pixels }.oriented(decoded.orientation))
+}
+
+/// A HEIF picture through the system's video decoders.
+#[cfg(not(windows))]
+fn open_heif(data: &[u8]) -> Result<Picture> {
+    super::heif_decode::open(data)
+}
+
+#[cfg(windows)]
+fn open_heif(data: &[u8]) -> Result<Picture> {
+    crate::still::open_heif(data)
 }
 
 /// Saves by the extension of `path` with this crate's own encoders.
@@ -97,51 +121,71 @@ pub(super) fn encode(picture: &Picture, format: Format, quality: u8) -> Result<V
         Format::Gif => picture.gif(),
         Format::WebP => picture.webp(quality),
         Format::Jxl => picture.jxl(quality),
-        Format::Avif => avif(p, quality),
-        Format::Heif => Err(Error::Unsupported("HEIC and HEIF pictures save only on Windows and macOS".into())),
+        Format::Avif => encode_heif(p, VideoCodec::Av1, quality),
+        Format::Heif => encode_heif(p, VideoCodec::Hevc, quality),
         Format::JpegXr => Err(Error::Unsupported("JPEG XR pictures save only on Windows".into())),
     }
 }
 
-/// An AVIF file through SVT-AV1 on the CPU.
-#[cfg(all(target_os = "linux", feature = "svt-av1"))]
-fn avif(picture: &Picture, quality: u8) -> Result<Vec<u8>> {
+/// An AVIF or HEIC file through the CPU's encoders, SVT-AV1 or x265.
+#[cfg(all(not(windows), any(feature = "svt-av1", feature = "x265")))]
+fn encode_heif(picture: &Picture, codec: VideoCodec, quality: u8) -> Result<Vec<u8>> {
     use crate::heif::{nv12, quantizer, MAX_SIDE, MIN_SIDE};
-    use crate::VideoCodec;
+    use crate::soft::Library;
+    let library = match codec {
+        #[cfg(feature = "svt-av1")]
+        VideoCodec::Av1 => Library::Svt,
+        #[cfg(feature = "x265")]
+        VideoCodec::Hevc => Library::X265,
+        _ => return Err(unbuilt(codec)),
+    };
     let (w, h) = (picture.width, picture.height);
     if w > MAX_SIDE || h > MAX_SIDE {
-        return Err(Error::Unsupported(format!("AVIF pictures are at most {MAX_SIDE} pixels a side here")));
+        return Err(Error::Unsupported(format!("AVIF and HEIC pictures are at most {MAX_SIDE} pixels a side here")));
     }
     let coded = (w.next_multiple_of(2).max(MIN_SIDE), h.next_multiple_of(2).max(MIN_SIDE));
-    let qp = quantizer(VideoCodec::Av1, quality);
-    let color = svt(&nv12(picture, coded, false), coded, qp)?;
+    let qp = quantizer(codec, quality);
+    let color = soft(library, codec, &nv12(picture, coded, false), coded, qp)?;
     // Alpha a little finer than colour: edges show its errors.
-    let alpha = (!picture.opaque()).then(|| svt(&nv12(picture, coded, true), coded, qp.saturating_sub(qp / 6))).transpose()?;
-    Ok(crate::heif::write(VideoCodec::Av1, &color, alpha.as_ref(), (w, h)))
+    let alpha = (!picture.opaque())
+        .then(|| soft(library, codec, &nv12(picture, coded, true), coded, qp.saturating_sub(qp / 6)))
+        .transpose()?;
+    Ok(crate::heif::write(codec, &color, alpha.as_ref(), (w, h)))
 }
 
-/// One NV12 frame through SVT-AV1 at a constant quantizer.
-#[cfg(all(target_os = "linux", feature = "svt-av1"))]
-fn svt(planes: &[u8], coded: (u32, u32), qp: u8) -> Result<crate::heif::Item> {
-    use crate::soft::{Library, Preset, SoftCodec};
-    let mut codec = SoftCodec::new(Library::Svt, coded.0, coded.1, 30, 1, Preset::Medium, (crate::RateControl::ConstantQp(qp), 0))?;
+/// One NV12 frame through a CPU encoder at a constant quantizer.
+#[cfg(all(not(windows), any(feature = "svt-av1", feature = "x265")))]
+fn soft(library: crate::soft::Library, codec: VideoCodec, planes: &[u8], coded: (u32, u32), qp: u8) -> Result<crate::heif::Item> {
+    use crate::soft::{Preset, SoftCodec};
+    let mut encoder = SoftCodec::new(library, coded.0, coded.1, 30, 1, Preset::Medium, (crate::RateControl::ConstantQp(qp), 0))?;
     let (luma, chroma) = planes.split_at(coded.0 as usize * coded.1 as usize);
     let mut packets = Vec::new();
     // SAFETY: The planes hold `coded` luma and half as many chroma rows of
     // `coded.0` bytes each, alive through the call.
-    unsafe { codec.encode(luma.as_ptr(), coded.0 as usize, chroma.as_ptr(), coded.0 as usize, 0, &mut packets)? };
-    while let Some(packet) = codec.drain()? {
+    unsafe { encoder.encode(luma.as_ptr(), coded.0 as usize, chroma.as_ptr(), coded.0 as usize, 0, &mut packets)? };
+    while let Some(packet) = encoder.drain()? {
         packets.push(packet);
     }
-    let packet = packets.into_iter().next().ok_or(Error::Unsupported("SVT-AV1 made no picture".into()))?;
+    let name = library.name();
+    let packet = packets.into_iter().next().ok_or_else(|| Error::Unsupported(format!("{name} made no picture")))?;
     let mut sets = crate::bitstream::ParameterSets { av1_size: Some(coded), ..Default::default() };
     let mut data = Vec::new();
-    crate::bitstream::to_sample(crate::VideoCodec::Av1, &packet.data, &mut sets, &mut data);
-    let config = crate::bitstream::av1c(&sets).ok_or(Error::Unsupported("SVT-AV1 gave no sequence header".into()))?;
+    crate::bitstream::to_sample(codec, &packet.data, &mut sets, &mut data);
+    let config = match codec {
+        VideoCodec::Av1 => crate::bitstream::av1c(&sets),
+        _ => crate::bitstream::hvcc(&sets),
+    }
+    .ok_or_else(|| Error::Unsupported(format!("{name} gave no parameter sets")))?;
     Ok(crate::heif::Item { config, data, coded })
 }
 
-#[cfg(not(all(target_os = "linux", feature = "svt-av1")))]
-fn avif(_picture: &Picture, _quality: u8) -> Result<Vec<u8>> {
-    Err(Error::Unsupported("AVIF pictures save on Windows and macOS, and on Linux when built with the svt-av1 feature".into()))
+#[cfg(not(all(not(windows), any(feature = "svt-av1", feature = "x265"))))]
+fn encode_heif(_picture: &Picture, codec: VideoCodec, _quality: u8) -> Result<Vec<u8>> {
+    Err(unbuilt(codec))
+}
+
+/// Why `codec` can't be saved: the feature its CPU encoder needs.
+fn unbuilt(codec: VideoCodec) -> Error {
+    let (what, feature) = if codec == VideoCodec::Av1 { ("AVIF", "svt-av1") } else { ("HEIC", "x265") };
+    Error::Unsupported(format!("{what} pictures save here only when built with the {feature} feature"))
 }

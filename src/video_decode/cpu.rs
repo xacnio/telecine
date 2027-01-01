@@ -52,15 +52,22 @@ pub(super) struct Planar {
 }
 
 impl Planar {
-    /// The picture as tight NV12, or P010 above 8 bits, cut to even sizes.
+    /// The picture as NV12, or P010 above 8 bits. An odd size shows cut to
+    /// an even one; the planes keep the last column and row and repeat them
+    /// once, for an even size of their own.
     ///
     /// # Safety
     ///
-    /// The planes hold `height` rows (half as many for chroma) of `width`
-    /// samples (half as many for chroma) at their strides.
+    /// The planes hold `height` rows (half as many, rounded up, for chroma)
+    /// of `width` samples (half as many, rounded up, for chroma) at their
+    /// strides.
     pub unsafe fn pack(&self, time: i64, signal: Signal) -> DecodedFrame {
-        let (w, h) = ((self.width & !1).max(2) as usize, (self.height & !1).max(2) as usize);
-        let (w, h) = (w.min(self.width as usize), h.min(self.height as usize));
+        let (width, height) = (self.width as usize, self.height as usize);
+        let shown = |n: usize| if n > 1 { n & !1 } else { n };
+        if width == 0 || height == 0 {
+            return DecodedFrame::from_planes(Vec::new(), 0, 0, 0, 0, self.depth, time);
+        }
+        let (w, h) = (width.next_multiple_of(2), height.next_multiple_of(2));
         let wide = self.depth > 8;
         let bytes = if wide { 2 } else { 1 };
         let stride = w * bytes;
@@ -71,7 +78,8 @@ impl Planar {
         unsafe {
             let row = |plane: Plane, y: usize, len: usize| std::slice::from_raw_parts(plane.data.offset(plane.stride * y as isize), len);
             for (y, out) in luma.chunks_exact_mut(stride).enumerate() {
-                let source = row(self.luma, y, stride);
+                let source = row(self.luma, y.min(height - 1), width * bytes);
+                let (out, pad) = out.split_at_mut(width * bytes);
                 if wide {
                     for (out, sample) in out.as_chunks_mut::<2>().0.iter_mut().zip(source.as_chunks::<2>().0) {
                         *out = (u16::from_ne_bytes(*sample) << shift).to_le_bytes();
@@ -79,6 +87,7 @@ impl Planar {
                 } else {
                     out.copy_from_slice(source);
                 }
+                pad.copy_from_slice(&out[out.len() - pad.len()..]);
             }
             match self.chroma {
                 Some((u, v)) => {
@@ -102,7 +111,7 @@ impl Planar {
                 None => chroma.fill(128),
             }
         }
-        let mut frame = DecodedFrame::from_planes(data, stride, h, w as u32, h as u32, self.depth, time);
+        let mut frame = DecodedFrame::from_planes(data, stride, h, shown(width) as u32, shown(height) as u32, self.depth, time);
         (frame.sample_aspect, frame.full_range, frame.matrix, frame.primaries, frame.transfer) =
             (signal.sample_aspect, signal.full_range, signal.matrix, signal.primaries, signal.transfer);
         frame
