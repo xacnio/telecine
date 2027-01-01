@@ -119,9 +119,8 @@ none.
   carry VP9.
 - The VP8 encoder uses no segmentation and no hidden alternate reference.
   VP8 in MP4 or over RTMP plays in few players; WebM is its container.
-- AVIF saved with the crate's own AV1 encoder (no GPU encoder, no SVT-AV1) is
-  8-bit 4:2:0 and takes a few seconds for 12 megapixels on 16 threads,
-  several times SVT-AV1's time. HEIC from its own HEVC encoder is 8-bit.
+- AVIF and HEIC saved with the crate's own encoders are 8-bit 4:2:0, as the
+  picture pipeline is 8-bit; the AV1 one has no loop restoration.
 - E-AC-3 enhanced coupling is rebuilt from its amplitudes only (its angle
   and chaos fields are reserved in the standard); on the one public sample
   found, about a third of the frames still come out silent.
@@ -314,8 +313,13 @@ below work the same on every system, and Linux uses only those.
 
 HEIF pictures keep nclx colours and ICC profiles; HDR is tone mapped to SDR.
 The crate's HEVC encoder (8-bit 4:2:0 intra, from the H.265 specification)
-makes files 4 to 16% smaller than x265's at the same PSNR and about as fast
-(12 MP in 2.3 s on 16 threads), so it is used even with the `x265` feature.
+makes files about 10% smaller than x265's at the same PSNR and about as fast
+(12 MP in 2.3 s on 16 threads), so it is used even with the `x265` feature;
+4x4 blocks may skip the transform, which saves about a quarter on
+screenshots. Its AV1 encoder, with chroma from luma and rate-distortion
+chosen levels, makes files about 2% smaller than SVT-AV1's preset 4 and 9%
+smaller than preset 6 at the same PSNR, in 2.5 to 4 s for 12 MP on 16
+threads.
 Pictures are turned by their Exif orientation and converted to sRGB when
 opened, and can be cropped, turned and scaled before saving. `telecine
 convert` turns any of the animations into another, with the same timing and
