@@ -129,8 +129,8 @@ mod tuning;
 mod webp;
 mod vp9;
 mod vorbis;
-// What the VideoToolbox decoder does without system calls, tested everywhere.
-#[cfg(any(target_os = "macos", test))]
+// What the VideoToolbox decoder does without system calls, tested everywhere;
+// the AVI demuxer takes its picture order from it.
 #[cfg_attr(windows, allow(dead_code))]
 mod vt_stream;
 #[cfg_attr(windows, allow(dead_code))]

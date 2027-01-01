@@ -25,19 +25,19 @@ enum Kind {
 }
 
 /// One frame's header, read.
-struct Frame {
-    length: usize,
+pub(super) struct Frame {
+    pub length: usize,
     /// Bytes of header before the payload a decoder takes.
-    header: usize,
-    samples: i64,
-    rate: u32,
-    channels: u16,
+    pub header: usize,
+    pub samples: i64,
+    pub rate: u32,
+    pub channels: u16,
     /// The AAC `AudioSpecificConfig`; empty for the others.
-    config: Vec<u8>,
-    codec: AudioCodec,
+    pub config: Vec<u8>,
+    pub codec: AudioCodec,
 }
 
-fn adts(h: &[u8]) -> Option<Frame> {
+pub(super) fn adts(h: &[u8]) -> Option<Frame> {
     if h.len() < 7 || h[0] != 0xff || h[1] & 0xf6 != 0xf0 {
         return None;
     }
@@ -61,7 +61,7 @@ fn adts(h: &[u8]) -> Option<Frame> {
     })
 }
 
-fn mpeg(h: &[u8]) -> Option<Frame> {
+pub(super) fn mpeg(h: &[u8]) -> Option<Frame> {
     if h.len() < 4 || h[0] != 0xff || h[1] & 0xe0 != 0xe0 {
         return None;
     }

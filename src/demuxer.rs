@@ -1,13 +1,15 @@
 //! Packets from a stream as it arrives: MPEG-TS (HLS segments, broadcasts),
 //! MP4 and MOV, fragmented (HLS and DASH segments, live recordings) or not,
-//! WebM or Matroska, MPEG program streams (`.mpg`, `.vob`), and bare MP3,
-//! AAC (ADTS) and MPEG video files, read from any
+//! WebM or Matroska, MPEG program streams (`.mpg`, `.vob`), AVI, FLV, and
+//! bare MP3, AAC (ADTS) and MPEG video files, read from any
 //! [`Read`] without seeking; or from a file that seeks, with seeking to a
 //! time.
 
+mod avi;
 #[cfg(all(test, windows))]
 mod compare;
 mod elementary;
+mod flv;
 mod lossless;
 mod ogg;
 mod ps;
@@ -61,8 +63,9 @@ pub enum TrackKind {
 /// A track of the stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Track {
-    /// The MP4 or Matroska track number, the MPEG-TS PID, or 1 for a bare
-    /// audio file.
+    /// The MP4 or Matroska track number, the MPEG-TS PID, an AVI stream's
+    /// number plus one, an FLV track's place in the order tracks came, or 1
+    /// for a bare audio file.
     pub id: u32,
     /// What it carries.
     pub kind: TrackKind,
@@ -121,8 +124,9 @@ impl Track {
 pub struct Packet {
     /// [`Track::id`] of its track.
     pub track: u32,
-    /// MPEG-TS video: an Annex B access unit. MP4 and Matroska video:
-    /// length-prefixed NAL units as `config` says. VP8: a frame. VP9: a
+    /// MPEG-TS video: an Annex B access unit. MP4, Matroska and FLV video:
+    /// length-prefixed NAL units as `config` says. AVI: either, as `config`
+    /// says (empty for Annex B). VP8: a frame. VP9: a
     /// frame or a superframe. MPEG-1 and MPEG-2 video: a coded frame with
     /// the headers before it. AAC: one raw frame without an ADTS header.
     pub data: Vec<u8>,
@@ -141,8 +145,9 @@ pub struct Packet {
     pub discontinuity: bool,
 }
 
-/// Reads packets from MPEG-TS, MPEG-PS, MP4, MOV, WebM, Matroska or a bare
-/// MP3, AAC (ADTS) or MPEG-1/MPEG-2 video file, told apart by the first bytes.
+/// Reads packets from MPEG-TS, MPEG-PS, MP4, MOV, WebM, Matroska, AVI, FLV
+/// or a bare MP3, AAC (ADTS) or MPEG-1/MPEG-2 video file, told apart by the
+/// first bytes.
 ///
 /// Over a plain [`Read`], an MP4 whose `moov` comes after the media is held
 /// in memory until the `moov` arrives; [`Demuxer::open`] reads it in place.
@@ -220,6 +225,8 @@ enum Format {
     Ogg(Box<ogg::Ogg>),
     /// MPEG program streams and bare MPEG video.
     Ps(Box<ps::Ps>),
+    Avi(Box<avi::Avi>),
+    Flv(Box<flv::Flv>),
 }
 
 /// How far [`Demuxer::new`] reads ahead for the tracks' sizes and formats.
@@ -245,6 +252,10 @@ impl<R: Read> Demuxer<R> {
             Format::Mp4(Box::default())
         } else if mkv {
             Format::Mkv(Box::default())
+        } else if avi::is_avi(&head) {
+            Format::Avi(Box::default())
+        } else if flv::is_flv(&head) {
+            Format::Flv(Box::default())
         } else if ps::is_program(&head) {
             Format::Ps(Box::new(ps::Ps::new(false)))
         } else if ps::is_video(&head) {
@@ -259,7 +270,8 @@ impl<R: Read> Demuxer<R> {
             Format::Audio(Box::new(elementary::Elementary::new(&head)))
         } else {
             return Err(Error::Unsupported(
-                "the stream is none of MPEG-TS, MPEG-PS, MP4, WebM, Ogg, MPEG video, MP3, AAC, AC-3, DTS, WAV or FLAC".into(),
+                "the stream is none of MPEG-TS, MPEG-PS, MP4, WebM, AVI, FLV, Ogg, MPEG video, MP3, AAC, AC-3, DTS, WAV or FLAC"
+                    .into(),
             ));
         };
         // The bytes looked at are handed out again from the start.
@@ -303,6 +315,8 @@ impl<R: Read> Demuxer<R> {
             Format::Flac(flac) => flac.duration,
             Format::Ogg(ogg) => ogg.duration,
             Format::Ps(ps) => ps.duration,
+            Format::Avi(avi) => avi.duration,
+            Format::Flv(flv) => flv.duration,
         }
     }
 
@@ -347,6 +361,8 @@ impl<R: Read> Demuxer<R> {
             Format::Audio(_) | Format::Wav(_) | Format::Flac(_) => !self.tracks.is_empty(),
             Format::Ogg(ogg) => ogg.ready,
             Format::Ps(ps) => ps.settled() && self.tracks.iter().all(complete),
+            Format::Avi(avi) => avi.ready,
+            Format::Flv(flv) => flv.ready(&self.tracks),
         }
     }
 
@@ -365,6 +381,8 @@ impl<R: Read> Demuxer<R> {
             }
             Format::Ogg(ogg) => (ogg.step(&mut self.input, &mut self.tracks, &mut self.queue)?, std::mem::take(&mut ogg.changed)),
             Format::Ps(ps) => (ps.step(&mut self.input, &mut self.tracks, &mut self.queue)?, std::mem::take(&mut ps.changed)),
+            Format::Avi(avi) => (avi.step(&mut self.input, &mut self.tracks, &mut self.queue)?, std::mem::take(&mut avi.changed)),
+            Format::Flv(flv) => (flv.step(&mut self.input, &mut self.tracks, &mut self.queue)?, std::mem::take(&mut flv.changed)),
         };
         if changed {
             self.version += 1;
@@ -380,6 +398,8 @@ impl<R: Read + Seek> Demuxer<R> {
     /// Opens a whole file, or anything else that seeks such as ranged HTTP:
     /// MP4 and MOV are read sample by sample in place, with the `moov`
     /// before or after the media, and [`seek`](Self::seek) works on them.
+    /// AVI seeks by its index, FLV by its tags' keyframe flags, and both
+    /// get their length from the file.
     /// Anything else is read as [`new`](Self::new) reads it.
     pub fn open(mut reader: R) -> Result<Self> {
         let seek: fn(&mut R, u64) -> std::io::Result<u64> = |r, to| r.seek(SeekFrom::Start(to));
@@ -403,8 +423,11 @@ impl<R: Read + Seek> Demuxer<R> {
         if matches!(&demuxer.format, Format::Ts(_)) || matches!(&demuxer.format, Format::Ps(ps) if !ps.bare) {
             demuxer.measure()?;
         }
-        if let Format::Ogg(ogg) = &mut demuxer.format {
-            ogg.measure(&mut demuxer.input, &mut demuxer.tracks)?;
+        match &mut demuxer.format {
+            Format::Ogg(ogg) => ogg.measure(&mut demuxer.input, &mut demuxer.tracks)?,
+            Format::Avi(avi) => avi.index(&mut demuxer.input)?,
+            Format::Flv(flv) => flv.measure(&mut demuxer.input)?,
+            _ => {}
         }
         Ok(demuxer)
     }
@@ -535,16 +558,50 @@ impl<R: Read + Seek> Demuxer<R> {
         Ok(Some(best.0))
     }
 
+    /// [`seek`](Self::seek) for AVI and FLV, whose index gives keyframes by
+    /// their decoding time: a keyframe shown after `time` makes it go to the
+    /// one before.
+    fn seek_by_index(&mut self, time: i64) -> Result<Option<i64>> {
+        let mut before = time;
+        loop {
+            let found = match &mut self.format {
+                Format::Avi(avi) => avi.seek(&mut self.input, before, &self.tracks)?,
+                Format::Flv(flv) => flv.seek(&mut self.input, before, &self.tracks)?,
+                _ => None,
+            };
+            let Some((decoded, track)) = found else { return Ok(None) };
+            self.queue.clear();
+            self.ended = false;
+            self.skip = None;
+            // The keyframe's own time, which its picture order can put later.
+            let first_key = |queue: &VecDeque<Packet>| queue.iter().find(|p| p.track == track && p.keyframe).map(|p| p.pts);
+            let limit = self.input.position.saturating_add(SCAN);
+            while first_key(&self.queue).is_none() && !self.ended && self.input.position < limit {
+                self.step()?;
+            }
+            let key = first_key(&self.queue).unwrap_or(decoded);
+            if key > time && decoded > 0 && decoded <= before {
+                before = decoded - 1;
+                continue;
+            }
+            self.skip = Some(Skip { track, key, found: false });
+            return Ok(Some(key));
+        }
+    }
+
     /// Goes to the last keyframe of the first video track at or before
     /// `time` (100 ns units), or the first keyframe, and returns its time.
     /// Other tracks start there too, audio one frame early so its decoder
     /// gets the first frame right. For MP4, MOV, MPEG-TS, MPEG-PS, Matroska,
-    /// WAV, FLAC and Ogg opened with [`open`](Self::open): MP4 and MOV by their
-    /// index, WAV exactly, the others by reading parts of the file. Reset the
-    /// decoders after it.
+    /// AVI, FLV, WAV, FLAC and Ogg opened with [`open`](Self::open): MP4, MOV
+    /// and AVI by their index, FLV by its keyframes, WAV exactly, the others
+    /// by reading parts of the file. Reset the decoders after it.
     pub fn seek(&mut self, time: i64) -> Result<i64> {
-        let unsupported =
-            || Error::Unsupported("seeking takes MP4, MOV, MPEG-TS, MPEG-PS, Matroska, WAV, FLAC or Ogg opened with Demuxer::open".into());
+        let unsupported = || {
+            Error::Unsupported(
+                "seeking takes MP4, MOV, MPEG-TS, MPEG-PS, Matroska, AVI, FLV, WAV, FLAC or Ogg opened with Demuxer::open".into(),
+            )
+        };
         let lossless = match &mut self.format {
             Format::Wav(wav) => Some(wav.seek(&mut self.input, time)?),
             Format::Flac(flac) => Some(flac.seek(&mut self.input, time)?),
@@ -555,6 +612,9 @@ impl<R: Read + Seek> Demuxer<R> {
             self.queue.clear();
             self.ended = false;
             return at.ok_or_else(unsupported);
+        }
+        if matches!(self.format, Format::Avi(_) | Format::Flv(_)) {
+            return self.seek_by_index(time)?.ok_or_else(unsupported);
         }
         if matches!(&self.format, Format::Ts(_) | Format::Mkv(_)) || matches!(&self.format, Format::Ps(ps) if !ps.bare) {
             return self.seek_by_reading(time)?.ok_or_else(unsupported);
@@ -659,7 +719,9 @@ impl<R: Read> Input<R> {
         if to == self.position {
             return Ok(true);
         }
-        if let Some(seek) = self.seek {
+        // A short way forward is read rather than sought, as a seek drops
+        // what the reader buffered.
+        if let Some(seek) = self.seek.filter(|_| to < self.position || to - self.position > 64 << 10) {
             self.at = self.prefix.len();
             seek(&mut self.reader, to)?;
             self.position = to;

@@ -212,6 +212,16 @@ impl Nals {
         }
     }
 
+    /// Keeps the pictures a start at a keyframe other than IDR would leave
+    /// out, whose references are missing: for their order alone.
+    pub fn keep_leading(mut self) -> Self {
+        match &mut self {
+            Self::Avc(s) => s.keep_leading = true,
+            Self::Hevc(s) => s.keep_leading = true,
+        }
+        self
+    }
+
     /// Ends the picture being collected.
     pub fn finish(&mut self, out: &mut Vec<Picture>) {
         let pending = match self {
@@ -253,6 +263,7 @@ pub(crate) struct Avc {
     /// Started at an I frame that isn't IDR: frames shown before it are left
     /// out until the next IDR, their references are missing.
     skip_before: Option<i32>,
+    keep_leading: bool,
 }
 
 impl Default for Avc {
@@ -267,6 +278,7 @@ impl Default for Avc {
             prev_frame_num_offset: 0,
             fresh: true,
             skip_before: None,
+            keep_leading: false,
         }
     }
 }
@@ -346,7 +358,7 @@ impl Avc {
         let fresh = std::mem::replace(&mut self.fresh, false);
         let (mut top, mut bottom, poc_msb, frame_num_offset) = self.order(&sps, &header, idr, reference);
         let poc = top.min(bottom);
-        if fresh && !idr {
+        if fresh && !idr && !self.keep_leading {
             self.skip_before = Some(poc);
         }
         if self.skip_before.is_some_and(|first| poc < first) {
@@ -464,6 +476,7 @@ pub(crate) struct Hevc {
     /// No picture since the start, a reset or an end of sequence.
     fresh: bool,
     skip_rasl: bool,
+    keep_leading: bool,
     hdr: Hdr,
 }
 
@@ -477,6 +490,7 @@ impl Default for Hevc {
             prev_tid0_poc: 0,
             fresh: true,
             skip_rasl: false,
+            keep_leading: false,
             hdr: Hdr::default(),
         }
     }
@@ -547,7 +561,7 @@ impl Hevc {
         if irap {
             self.skip_rasl = no_rasl_output;
         }
-        if hevc::is_rasl(kind) && self.skip_rasl {
+        if hevc::is_rasl(kind) && self.skip_rasl && !self.keep_leading {
             return;
         }
         let Some(header) = hevc::slice(nal, sps, pps, None) else {

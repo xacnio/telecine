@@ -455,7 +455,7 @@ fn compare_file(path: &Path) -> Vec<String> {
             let name = format!("{kind} {n}");
             let ff_packets = ff.get(&stream.index).map(Vec::as_slice).unwrap_or_default();
             // Elsewhere FFmpeg makes decoding times up when the stream has none.
-            let dts = matches!(extension.as_str(), "mp4" | "mov" | "m4v" | "m4a");
+            let dts = matches!(extension.as_str(), "mp4" | "mov" | "m4v" | "m4a" | "flv");
             let found = compare_packets(&name, &packets, ff_packets, stream, (loose_size && kind == "audio", dts));
             eprintln!("  {name} ({}): {} packets, FFmpeg {}", stream.codec, packets.len(), ff_packets.len());
             problems.extend(found);
@@ -466,7 +466,7 @@ fn compare_file(path: &Path) -> Vec<String> {
             }
         }
     }
-    if matches!(extension.as_str(), "mp4" | "mov" | "m4v") {
+    if matches!(extension.as_str(), "mp4" | "mov" | "m4v" | "avi" | "flv") {
         problems.extend(check_seek(path, &whole));
     }
     for p in &problems {

@@ -591,7 +591,6 @@ pub(crate) fn av1_key(data: &[u8]) -> bool {
 
 /// The bit depth, colours and largest frame size the first AV1 sequence
 /// header in `data` gives.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn av1_format(data: &[u8]) -> Option<(u8, Signal, (u32, u32))> {
     let obu = obus(data).find(|o| o.kind == OBU_SEQUENCE_HEADER)?;
     let h = sequence_header(obu.payload)?;
