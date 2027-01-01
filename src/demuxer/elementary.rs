@@ -1,6 +1,7 @@
 //! Bare audio files: MPEG audio (MP3 and layers I and II), AAC in ADTS
-//! frames, with an ID3v2 tag in front or not, and AC-3 and E-AC-3 sync
-//! frames.
+//! frames, with an ID3v2 tag in front or not, AC-3 and E-AC-3 sync frames,
+//! and DTS frames in 16 or 14-bit words of either byte order, bare, in a
+//! DTS-HD file or as the samples of a WAV file.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -20,6 +21,7 @@ enum Kind {
     Mpeg,
     Aac,
     Ac3,
+    Dts,
 }
 
 /// One frame's header, read.
@@ -110,6 +112,44 @@ fn ac3(h: &[u8]) -> Option<Frame> {
     })
 }
 
+/// A DTS core frame: its length is what the stream stores, 14-bit words
+/// counted as 16.
+fn dts(h: &[u8]) -> Option<Frame> {
+    let packing = crate::dts::Packing::of(h)?;
+    let header = crate::dts::Header::parse(&packing.pack(h.get(..24)?))?;
+    Some(Frame {
+        length: packing.stored(header.size),
+        header: 0,
+        samples: 32 * header.blocks as i64,
+        rate: header.rate,
+        channels: 0,
+        config: Vec::new(),
+        codec: AudioCodec::Dts,
+    })
+}
+
+/// Where the samples of a WAV file start when they are DTS frames rather
+/// than PCM, as on DTS audio CDs.
+pub(super) fn dts_in_wav(head: &[u8]) -> Option<u64> {
+    let mut at = 12;
+    let mut tag = 0;
+    while at + 8 <= head.len() {
+        let size = u32::from_le_bytes(head[at + 4..at + 8].try_into().unwrap()) as usize;
+        match &head[at..at + 4] {
+            b"fmt " => tag = u16::from_le_bytes(head.get(at + 8..at + 10)?.try_into().unwrap()),
+            b"data" => {
+                let data = at + 8;
+                let sync = crate::dts::Packing::of(head.get(data..)?).is_some();
+                // 0x2001: WAVE_FORMAT_DTS.
+                return (tag == 0x2001 || (tag == 1 && sync)).then_some(data as u64);
+            }
+            _ => {}
+        }
+        at += 8 + size + size % 2;
+    }
+    None
+}
+
 /// Bytes of the MPEG audio frame `h` starts, if it starts one.
 pub(crate) fn mpeg_length(h: &[u8]) -> Option<usize> {
     mpeg(h).map(|frame| frame.length)
@@ -168,7 +208,12 @@ pub(super) fn tag_length(head: &[u8]) -> u64 {
 /// Whether `head` starts a bare audio file.
 pub(super) fn detect(head: &[u8]) -> bool {
     // After a tag, the kind shows at the first frame.
-    tag_length(head) > 0 || adts(head).is_some() || mpeg(head).is_some() || ac3(head).is_some()
+    tag_length(head) > 0
+        || adts(head).is_some()
+        || mpeg(head).is_some()
+        || ac3(head).is_some()
+        || dts(head).is_some()
+        || head.starts_with(b"DTSHDHDR")
 }
 
 pub(super) struct Elementary {
@@ -189,7 +234,9 @@ pub(super) struct Elementary {
 
 impl Elementary {
     pub fn new(head: &[u8]) -> Self {
-        Self { changed: false, duration: None, skip: tag_length(head), buffer: Vec::new(), kind: None, samples: 0, first: true, vbr: None }
+        // A WAV file of DTS frames is read from its samples on.
+        let skip = tag_length(head).max(dts_in_wav(head).unwrap_or(0));
+        Self { changed: false, duration: None, skip, buffer: Vec::new(), kind: None, samples: 0, first: true, vbr: None }
     }
 
     /// Reads until `buffer` holds `n` bytes; false if the stream ends first.
@@ -218,19 +265,28 @@ impl Elementary {
             if !self.fill(input, 9)? {
                 return Ok(false);
             }
+            // DTS headers take longer.
+            if matches!(self.kind, None | Some(Kind::Dts)) && crate::dts::Packing::of(&self.buffer).is_some() {
+                self.fill(input, 24)?;
+            }
             let header = match self.kind {
                 Some(Kind::Aac) => adts(&self.buffer),
                 Some(Kind::Mpeg) => mpeg(&self.buffer),
                 Some(Kind::Ac3) => ac3(&self.buffer),
-                None => adts(&self.buffer).or_else(|| mpeg(&self.buffer)).or_else(|| ac3(&self.buffer)),
+                Some(Kind::Dts) => dts(&self.buffer),
+                None => {
+                    let b = &self.buffer;
+                    adts(b).or_else(|| mpeg(b)).or_else(|| ac3(b)).or_else(|| dts(b))
+                }
             };
             let Some(mut frame) = header else {
                 // Lost sync, or a tag or another programme between frames: on
                 // to the next sync byte.
                 let sync = |b: u8| match self.kind {
                     Some(Kind::Ac3) => b == 0x0b,
+                    Some(Kind::Dts) => matches!(b, 0x7f | 0xfe | 0x1f | 0xff),
                     Some(_) => b == 0xff,
-                    None => b == 0xff || b == 0x0b,
+                    None => matches!(b, 0xff | 0x0b | 0x7f | 0xfe | 0x1f),
                 };
                 let next = self.buffer.iter().skip(1).position(|&b| sync(b)).map_or(self.buffer.len(), |i| i + 1);
                 self.buffer.drain(..next);
@@ -242,6 +298,7 @@ impl Elementary {
             let kind = match frame.codec {
                 AudioCodec::Aac => Kind::Aac,
                 AudioCodec::Mp3 => Kind::Mpeg,
+                AudioCodec::Dts => Kind::Dts,
                 _ => Kind::Ac3,
             };
             if kind == Kind::Ac3 {
@@ -263,7 +320,23 @@ impl Elementary {
                 let (_, channels) = crate::ac3::stream_format(&self.buffer[..frame.length]).unwrap_or_default();
                 frame.channels = channels;
             }
-            let data: Vec<u8> = self.buffer.drain(..frame.length).collect();
+            let mut packing = None;
+            if kind == Kind::Dts {
+                // A DTS-HD extension substream goes with the core frame before it.
+                if self.fill(input, frame.length + 16)?
+                    && let Some(size) = crate::dts::hd_size(&self.buffer[frame.length..])
+                    && self.fill(input, frame.length + size)?
+                {
+                    frame.length += size;
+                }
+                packing = crate::dts::Packing::of(&self.buffer);
+            }
+            let mut data: Vec<u8> = self.buffer.drain(..frame.length).collect();
+            // Frames go out as 16-bit big endian words.
+            if let Some(packing) = packing {
+                data = packing.pack(&data).into_owned();
+                frame.channels = crate::dts::stream_format(&data).map_or(0, |(_, channels)| channels);
+            }
             if self.kind.is_none() {
                 self.kind = Some(kind);
             }

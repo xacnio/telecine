@@ -1,6 +1,6 @@
 //! Audio decoding to f32 PCM, optionally converted to another rate and
 //! channel count on the way out. PCM, FLAC, ALAC, Vorbis, AAC (LC, HE-AAC,
-//! HE-AAC v2), MPEG audio, AC-3 and E-AC-3 are decoded here, Opus with libopus; on
+//! HE-AAC v2), MPEG audio, AC-3, E-AC-3 and DTS are decoded here, Opus with libopus; on
 //! Windows, the AAC this decoder doesn't take goes to the decoder Windows
 //! ships.
 
@@ -327,7 +327,7 @@ fn open(codec: AudioCodec, config: &[u8]) -> Result<(IMFTransform, Format, bool)
 }
 
 /// Audio decoding to f32 PCM. PCM, FLAC, ALAC, Vorbis, AAC (LC, HE-AAC,
-/// HE-AAC v2), MPEG audio (MP3, MP2), AC-3 and E-AC-3 are decoded here, Opus with libopus
+/// HE-AAC v2), MPEG audio (MP3, MP2), AC-3, E-AC-3 and DTS are decoded here, Opus with libopus
 /// when built with the `opus` feature. Parametric stereo is decoded in its
 /// baseline form.
 ///
@@ -498,6 +498,7 @@ impl AudioDecoder {
                 let format = match native {
                     Native::Aac(aac) => Some(aac.format()),
                     Native::Ac3(ac3) => ac3.format(),
+                    Native::Dts(dts) => dts.format(),
                     _ => None,
                 };
                 if let Some((rate, channels)) = format
@@ -539,6 +540,7 @@ impl AudioDecoder {
             Backend::Native(Native::Aac(aac)) => aac.decoder.reset(),
             Backend::Native(Native::Vorbis(vorbis)) => vorbis.reset(),
             Backend::Native(Native::Ac3(ac3)) => ac3.reset(),
+            Backend::Native(Native::Dts(dts)) => dts.reset(),
             Backend::Native(Native::Mpeg(mpeg)) => {
                 mpeg.decoder.reset();
                 mpeg.skip = None;
@@ -706,6 +708,7 @@ enum Native {
     Alac(Box<AlacDecoder>),
     Vorbis(Box<crate::vorbis::VorbisDecoder>),
     Ac3(Box<crate::ac3::Ac3Decoder>),
+    Dts(Box<crate::dts::DtsDecoder>),
 }
 
 /// AAC and the length of its last frame, for a broken one.
@@ -784,6 +787,7 @@ impl Native {
                 Self::Vorbis(Box::new(crate::vorbis::VorbisDecoder::new(setup)))
             }
             AudioCodec::Ac3 | AudioCodec::Eac3 => Self::Ac3(Box::new(crate::ac3::Ac3Decoder::new())),
+            AudioCodec::Dts => Self::Dts(Box::new(crate::dts::DtsDecoder::new())),
             _ => return Ok(None),
         }))
     }
@@ -821,6 +825,7 @@ impl Native {
             // A packet with no sync frame is left out; broken frames come out
             // as silence.
             Self::Ac3(ac3) => Ok(ac3.decode(data).unwrap_or_default()),
+            Self::Dts(dts) => Ok(dts.decode(data).unwrap_or_default()),
             Self::Mpeg(mpeg) => {
                 // A packet that isn't MPEG audio is left out.
                 let mut samples = mpeg.decoder.decode(data).unwrap_or_default();

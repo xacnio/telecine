@@ -218,17 +218,17 @@ impl<R: Read> Demuxer<R> {
             Format::Ps(Box::new(ps::Ps::new(false)))
         } else if ps::is_video(&head) {
             Format::Ps(Box::new(ps::Ps::new(true)))
-        } else if lossless::is_wav(&head) {
+        } else if lossless::is_wav(&head) && elementary::dts_in_wav(&head).is_none() {
             Format::Wav(Box::new(lossless::Wav::new()))
         } else if lossless::is_flac(&head) {
             Format::Flac(Box::new(lossless::Flac::new()))
         } else if ogg::is_ogg(&head) {
             Format::Ogg(Box::new(ogg::Ogg::new()))
-        } else if elementary::detect(&head) {
+        } else if elementary::detect(&head) || elementary::dts_in_wav(&head).is_some() {
             Format::Audio(Box::new(elementary::Elementary::new(&head)))
         } else {
             return Err(Error::Unsupported(
-                "the stream is none of MPEG-TS, MPEG-PS, MP4, WebM, Ogg, MPEG video, MP3, AAC, AC-3, WAV or FLAC".into(),
+                "the stream is none of MPEG-TS, MPEG-PS, MP4, WebM, Ogg, MPEG video, MP3, AAC, AC-3, DTS, WAV or FLAC".into(),
             ));
         };
         // The bytes looked at are handed out again from the start.
@@ -721,6 +721,8 @@ enum Content {
     Mpeg,
     /// AC-3 or E-AC-3 sync frames.
     Ac3,
+    /// DTS core frames, each with the DTS-HD extension substream after it.
+    Dts,
     /// Picture subtitles, a packet a PES.
     Subtitles(SubtitleCodec),
 }
@@ -749,6 +751,25 @@ fn ac3_programme(data: &[u8]) -> Option<usize> {
             }
             _ => return Some(length),
         }
+    }
+}
+
+/// Bytes of the DTS frame `data` starts: a core frame and the extension
+/// substream after it, if any. 0 if `data` starts none, `None` if it isn't
+/// all there yet.
+fn dts_frame(data: &[u8]) -> Option<usize> {
+    if data.len() < 16 {
+        return None;
+    }
+    let Some(h) = crate::dts::Header::parse(data) else { return Some(0) };
+    match data.len().checked_sub(h.size)? {
+        0 => Some(h.size),
+        1..16 => None,
+        _ => match crate::dts::hd_size(&data[h.size..]) {
+            Some(size) if data.len() < h.size + size => None,
+            Some(size) => Some(h.size + size),
+            None => Some(h.size),
+        },
     }
 }
 
@@ -1225,6 +1246,46 @@ impl Ts {
                 stream.carry = bytes[at..].to_vec();
                 stream.next_audio = time;
             }
+            Content::Dts => {
+                let mut bytes = std::mem::take(&mut stream.carry);
+                let from_pes = pts.map(|t| (t, 0));
+                let mut time = if bytes.is_empty() { from_pes.or(stream.next_audio) } else { stream.next_audio.or(from_pes) };
+                bytes.extend_from_slice(&data);
+                let mut first = discontinuity;
+                let mut at = 0;
+                while let Some(length) = dts_frame(&bytes[at..]) {
+                    if length == 0 {
+                        at += 1;
+                        continue;
+                    }
+                    let frame = &bytes[at..at + length];
+                    let Some(h) = crate::dts::Header::parse(frame) else { break };
+                    let (rate, count) = crate::dts::stream_format(frame).unwrap_or((h.rate, 2));
+                    if let TrackKind::Audio { sample_rate, channels, .. } = &mut track.kind
+                        && (*sample_rate, *channels) != (rate, count)
+                    {
+                        (*sample_rate, *channels) = (rate, count);
+                        *changed = true;
+                    }
+                    let samples_in = 32 * h.blocks as i64;
+                    let (base, samples) = time.unwrap_or((0, 0));
+                    let t = hns(base) + to_hns(samples, rate);
+                    keys.note(pid as u32, t, stream.pes_at);
+                    queue.push_back(Packet {
+                        track: pid as u32,
+                        data: frame.to_vec(),
+                        pts: t,
+                        dts: t,
+                        duration: to_hns(samples_in, rate),
+                        keyframe: true,
+                        discontinuity: std::mem::take(&mut first),
+                    });
+                    time = Some((base, samples + samples_in));
+                    at += length;
+                }
+                stream.carry = bytes[at..].to_vec();
+                stream.next_audio = time;
+            }
             Content::Ac3 => {
                 let mut bytes = std::mem::take(&mut stream.carry);
                 let from_pes = pts.map(|t| (t, 0));
@@ -1354,6 +1415,7 @@ impl Ts {
             let mut language = None;
             let mut registration = [0u8; 4];
             let mut ac3 = None;
+            let mut dts = false;
             // DVB subtitles: their pages.
             let mut subtitling = None;
             let mut d = 0;
@@ -1367,6 +1429,9 @@ impl Ts {
                     }
                     0x6a => ac3 = Some(AudioCodec::Ac3),
                     0x7a => ac3 = Some(AudioCodec::Eac3),
+                    // The DTS descriptor, or the DTS-HD one among the extension descriptors.
+                    0x7b => dts = true,
+                    0x7f if body.first() == Some(&0x0e) => dts = true,
                     0x59 if body.len() >= 8 => {
                         language = Some(String::from_utf8_lossy(&body[..3]).into_owned()).filter(|l| l != "und");
                         subtitling = Some(body[4..8].to_vec());
@@ -1385,6 +1450,8 @@ impl Ts {
                 0x03 | 0x04 => Content::Mpeg,
                 0x81 | 0x87 => Content::Ac3,
                 0x06 if ac3.is_some() || &registration == b"AC-3" || &registration == b"EAC3" => Content::Ac3,
+                0x82 | 0x85 | 0x86 | 0x88 => Content::Dts,
+                0x06 if dts || matches!(&registration, b"DTS1" | b"DTS2" | b"DTS3") => Content::Dts,
                 0x90 => Content::Subtitles(SubtitleCodec::Pgs),
                 0x06 if subtitling.is_some() => Content::Subtitles(SubtitleCodec::Dvb),
                 _ => continue,
@@ -1405,6 +1472,7 @@ impl Ts {
                 Content::Adts => TrackKind::Audio { codec: AudioCodec::Aac, sample_rate: 0, channels: 0 },
                 Content::Mpeg => TrackKind::Audio { codec: AudioCodec::Mp3, sample_rate: 0, channels: 0 },
                 Content::Ac3 => TrackKind::Audio { codec: ac3, sample_rate: 0, channels: 0 },
+                Content::Dts => TrackKind::Audio { codec: AudioCodec::Dts, sample_rate: 0, channels: 0 },
                 Content::Subtitles(codec) => TrackKind::Subtitle { codec },
             };
             // A stream that stays keeps what was learned of it.

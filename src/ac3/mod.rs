@@ -160,7 +160,7 @@ fn mix_bits(acmod: u8) -> usize {
 
 /// Where a decoded channel plays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Place {
+pub(crate) enum Place {
     L,
     C,
     R,
@@ -225,7 +225,7 @@ fn dependent_places(h: &Header, chanmap: Option<u16>) -> Vec<Place> {
 /// implies: rear surrounds make 7.1 with the surrounds at the sides, a
 /// centre surround makes 6.1, and an LFE makes at least 5.1. A lone
 /// surround goes to both back speakers at -3 dB.
-fn output(places: &[Place]) -> Vec<Vec<(usize, f32)>> {
+pub(crate) fn output(places: &[Place]) -> Vec<Vec<(usize, f32)>> {
     use Place::*;
     const FL: u8 = 0;
     const FR: u8 = 1;

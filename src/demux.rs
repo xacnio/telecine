@@ -372,7 +372,8 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
     // stsd: header, version and flags, entry count, then the entry.
     let entry = children(stbl.get(16..)?).next()?.2;
     let fourcc: [u8; 4] = entry.get(4..8)?.try_into().ok()?;
-    let (media, config) = if matches!(&fourcc, b"mp4a" | b".mp3" | b"Opus" | b"fLaC" | b"alac" | b"ac-3" | b"ec-3") {
+    let sound = [b"mp4a", b".mp3", b"Opus", b"fLaC", b"alac", b"ac-3", b"ec-3", b"dtsc", b"dtsh", b"dtsl", b"dtse"];
+    let (media, config) = if sound.contains(&&fourcc) {
         let mut channels = u16::from_be_bytes(entry.get(24..26)?.try_into().ok()?);
         let mut sample_rate = u32_at(entry, 32)? >> 16;
         // QuickTime sound descriptions grow with their version.
@@ -410,8 +411,12 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
                 }
                 (if eac3 { AudioCodec::Eac3 } else { AudioCodec::Ac3 }, body.to_vec())
             }
+            // The stream's rate and channels come with its first frame.
+            b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => (AudioCodec::Dts, find(boxes, b"ddts")?.get(8..)?.to_vec()),
             _ => match audio_config(esds?.get(12..)?)? {
                 (0x6b | 0x69, _) => (AudioCodec::Mp3, Vec::new()),
+                // DTS and its DTS-HD forms by object type, with no `ddts` box.
+                (0xa9..=0xac, _) => (AudioCodec::Dts, Vec::new()),
                 (_, config) => (AudioCodec::Aac, config),
             },
         };

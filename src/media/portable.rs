@@ -98,6 +98,7 @@ fn audio_name(codec: AudioCodec) -> &'static str {
         AudioCodec::Vorbis => "vorbis",
         AudioCodec::Ac3 => "ac3",
         AudioCodec::Eac3 => "eac3",
+        AudioCodec::Dts => "dts",
     }
 }
 

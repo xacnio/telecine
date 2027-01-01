@@ -293,6 +293,7 @@ impl Mkv {
                 "A_VORBIS" => Some(AudioCodec::Vorbis),
                 "A_AC3" | "A_AC3/BSID9" | "A_AC3/BSID10" => Some(AudioCodec::Ac3),
                 "A_EAC3" => Some(AudioCodec::Eac3),
+                "A_DTS" | "A_DTS/EXPRESS" | "A_DTS/LOSSLESS" => Some(AudioCodec::Dts),
                 _ => None,
             };
             let subtitle = match codec {

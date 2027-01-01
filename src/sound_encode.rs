@@ -90,7 +90,9 @@ impl SoundEncoder {
             #[cfg(not(feature = "opus"))]
             AudioCodec::Opus => return Err(Error::Unsupported("Opus needs the opus feature".into())),
             AudioCodec::Pcm => return Err(Error::Unsupported("nothing encodes PCM".into())),
-            AudioCodec::Alac | AudioCodec::Vorbis | AudioCodec::Ac3 | AudioCodec::Eac3 => return Err(Error::Unsupported(format!("nothing encodes {codec:?}"))),
+            AudioCodec::Alac | AudioCodec::Vorbis | AudioCodec::Ac3 | AudioCodec::Eac3 | AudioCodec::Dts => {
+                return Err(Error::Unsupported(format!("nothing encodes {codec:?}")));
+            }
         };
         Ok(Self::with(backend, codec, sample_rate, channels, bitrate, frame, delay))
     }

@@ -397,6 +397,14 @@ impl Writer<'_> {
                 }
                 AudioCodec::Ac3 => b"ac-3",
                 AudioCodec::Eac3 => b"ec-3",
+                // The sample entry by the stream construction the box tells.
+                AudioCodec::Dts => match audio.config.get(13).map(|b| b >> 1 & 0x1f) {
+                    None => return Err(Error::Unsupported("DTS in MP4 output from anything but MP4".into())),
+                    Some(1 | 2 | 4) => b"dtsc",
+                    Some(17) => b"dtsl",
+                    Some(18) => b"dtse",
+                    Some(_) => b"dtsh",
+                },
             });
             b.zeros(6);
             b.u16(1);
@@ -423,6 +431,11 @@ impl Writer<'_> {
                 AudioCodec::Vorbis => {}
                 AudioCodec::Ac3 | AudioCodec::Eac3 => {
                     let specific = b.open(if audio.codec == AudioCodec::Ac3 { b"dac3" } else { b"dec3" });
+                    b.raw(&audio.config);
+                    b.close(specific);
+                }
+                AudioCodec::Dts => {
+                    let specific = b.open(b"ddts");
                     b.raw(&audio.config);
                     b.close(specific);
                 }
