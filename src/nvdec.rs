@@ -57,8 +57,8 @@ pub enum Decoder {
     /// system memory like NVDEC's.
     D3d11va,
     /// The CPU only, with the decoders of [`VideoDecoder::cpu`](crate::VideoDecoder::cpu):
-    /// this crate's own for H.264, VP8 and VP9; libde265 and libdav1d for
-    /// HEVC and AV1, or where they aren't found the system's decoders in
+    /// this crate's own for H.264, HEVC, VP8, VP9 and AV1; for HEVC's range
+    /// extensions libde265, or where it isn't found the system's decoder in
     /// software.
     Cpu,
 }

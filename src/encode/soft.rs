@@ -546,5 +546,25 @@ mod tests {
         assert!(out.iter().all(|p| p.data.starts_with(&[0x12, 0])));
         assert!(out[0].key && out[30].key);
         assert!(out.windows(2).all(|w| w[0].dts < w[1].dts));
+
+        // The crate's decoder gives the gradient back.
+        let mut decoder = crate::av1dec::Av1Decoder::new();
+        let mut frames = Vec::new();
+        for p in &out {
+            decoder.decode(&p.data, p.pts).unwrap();
+            frames.extend(std::iter::from_fn(|| decoder.receive()));
+        }
+        assert_eq!(frames.len(), 40);
+        for f in &frames {
+            let frame = (f.time / 333_333) as usize;
+            assert_eq!((f.width, f.height), (128, 72));
+            let mut error = 0u64;
+            for (i, &v) in f.luma().iter().enumerate() {
+                let want = ((i % 128 + frame * 3) % 220 + 16) as i64;
+                error += (v as i64 - want).pow(2) as u64;
+            }
+            let psnr = 10.0 * (255.0f64.powi(2) * (128 * 72) as f64 / error.max(1) as f64).log10();
+            assert!(psnr > 30.0, "frame {frame}: {psnr:.1} dB");
+        }
     }
 }

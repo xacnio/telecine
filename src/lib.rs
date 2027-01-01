@@ -23,9 +23,11 @@
 // has for them serve the other systems, and tests there.
 mod aac;
 mod animation;
-// AV1 headers for the D3D11 decoder.
-#[cfg_attr(not(windows), allow(dead_code))]
+// AV1 headers, for the hardware decoders and the one on the CPU.
 mod av1;
+// AV1 decoding on the CPU.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod av1dec;
 mod bit_writer;
 mod bitstream;
 #[cfg_attr(windows, allow(dead_code))]

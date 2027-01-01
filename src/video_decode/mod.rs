@@ -5,7 +5,6 @@
 //! CPU side only, behind its own `VideoDecoder`.
 
 mod cpu;
-mod dav1d;
 mod de265;
 #[cfg(windows)]
 mod mft;
@@ -37,11 +36,11 @@ pub enum Decoder {
     /// VA-API on the GPU only.
     #[cfg(target_os = "linux")]
     VaApi,
-    /// The CPU only: this crate's own decoders for H.264, VP8, VP9 and
-    /// MPEG-2, and the system's libraries, libde265 for HEVC and libdav1d
-    /// for AV1, loaded when first needed. On macOS they are looked for by
-    /// name and in the package managers' folders (`/opt/homebrew/lib`,
-    /// `/usr/local/lib`, `/opt/local/lib`).
+    /// The CPU only: this crate's own decoders for H.264, HEVC, VP8, VP9,
+    /// AV1 and MPEG-2, and the system's libde265 for the HEVC streams the
+    /// own decoder doesn't take, loaded when first needed. On macOS it is
+    /// looked for by name and in the package managers' folders
+    /// (`/opt/homebrew/lib`, `/usr/local/lib`, `/opt/local/lib`).
     Cpu,
     /// VideoToolbox only.
     #[cfg(target_os = "macos")]
@@ -184,7 +183,7 @@ pub(crate) fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
             library(codec, || Ok(Box::new(nal::Units::new(codec, de265::De265::new()?))))
         })?),
         VideoCodec::Vp9 => Box::new(crate::vp9dec::Vp9Decoder::new()),
-        VideoCodec::Av1 => library(codec, || Ok(Box::new(dav1d::Dav1d::new()?)))?,
+        VideoCodec::Av1 => Box::new(crate::av1dec::Av1Decoder::new()),
         VideoCodec::Vp8 => Box::new(crate::vp8dec::Vp8Decoder::new()?),
         VideoCodec::Mpeg2 => Box::new(crate::mpeg2dec::Mpeg2Decoder::new()?),
     })

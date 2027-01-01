@@ -274,9 +274,9 @@ impl Picture {
     /// from the Microsoft Store, more. WebP and JPEG XL, lossy, lossless or
     /// animated (their first frame), are decoded by this crate and need no
     /// extension.
-    /// HEIC, HEIF and AVIF are decoded on the GPU, with their transparency:
-    /// 8-bit 4:2:0 HEVC on any GPU with video decoding, AV1 on NVIDIA's.
-    /// Others go through the Store extensions.
+    /// HEIC, HEIF and AVIF are decoded by [`VideoDecoder`], with their
+    /// transparency: on the GPU where it takes them, else on the CPU. Others
+    /// go through the Store extensions.
     ///
     /// On macOS, what ImageIO reads: JPEG, TIFF, BMP, ICO, HEIC, HEIF, AVIF
     /// (macOS 13 and later), camera raw and more. PNG, WebP, GIF and JPEG XL
@@ -288,7 +288,7 @@ impl Picture {
     /// JPEG (baseline and progressive), BMP, TIFF, ICO, GIF, WebP and JPEG XL. ICC
     /// profiles made of colorants and curves are converted; others are left
     /// as they are. HEIC, HEIF and AVIF are decoded by [`VideoDecoder`], on
-    /// the GPU or with libde265 and libdav1d: 8 and 10-bit 4:2:0, grids and
+    /// the GPU or the CPU: 8 and 10-bit 4:2:0, grids and
     /// transparency included, HDR tone mapped. Camera raw is developed by the
     /// system's LibRaw, loaded at run time.
     ///

@@ -1,6 +1,6 @@
-//! HEVC and AV1 on the CPU with the decoders Windows has, Media
-//! Foundation transforms: those built in and those the Store's video
-//! extensions add. Given no D3D device, they decode in software into memory.
+//! HEVC on the CPU with the decoders Windows has, Media Foundation
+//! transforms: those built in and those the Store's video extensions add.
+//! Given no D3D device, they decode in software into memory.
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
@@ -13,21 +13,20 @@ use super::nal::{NalDecoder, Units};
 use super::{Backend, DecodedFrame};
 use crate::bitstream::Signal;
 use crate::error::{Context, Error, Result};
-use crate::{av1, hevc, VideoCodec};
+use crate::{hevc, VideoCodec};
 
 /// A software decoder of the system's for `codec`.
 pub(super) fn new(codec: VideoCodec) -> Result<Box<dyn Backend>> {
-    Ok(match codec {
-        VideoCodec::Hevc => Box::new(Units::new(codec, Mft::new(codec)?)),
-        _ => Box::new(Mft::new(codec)?),
-    })
+    Ok(Box::new(Units::new(codec, Mft::new(codec)?)))
 }
+
+/// What the error says when Windows has no decoder.
+const MISSING: &str = "Windows has no HEVC decoder";
 
 /// The input subtype for `codec` and what adds a decoder for it.
 fn subtype(codec: VideoCodec) -> Result<(GUID, &'static str)> {
     match codec {
         VideoCodec::Hevc => Ok((MFVideoFormat_HEVC, "the HEVC Video Extensions")),
-        VideoCodec::Av1 => Ok((MFVideoFormat_AV1, "the AV1 Video Extension")),
         _ => Err(Error::Unsupported(format!("no software decoder of the system's is used for {codec:?}"))),
     }
 }
@@ -77,14 +76,9 @@ struct Output {
 pub(super) struct Mft {
     codec: VideoCodec,
     subtype: GUID,
-    missing: &'static str,
     transform: Option<(IMFActivate, IMFTransform)>,
     output: Option<Output>,
-    /// Waiting for a keyframe, after the start or a reset.
-    waiting: bool,
     format: Option<Format>,
-    /// AV1's sequence header OBU as last seen, for a keyframe without one.
-    sequence: Option<(av1::Sequence, Vec<u8>)>,
     ready: VecDeque<DecodedFrame>,
 }
 
@@ -96,22 +90,15 @@ impl Mft {
         let (subtype, adds) = subtype(codec)?;
         crate::mf::startup()?;
         crate::mf::com_any();
-        let missing = match codec {
-            VideoCodec::Hevc => "Windows has no HEVC decoder",
-            _ => "Windows has no AV1 decoder",
-        };
         if decoders(subtype).is_empty() {
-            return Err(Error::Unsupported(format!("{missing} ({adds} add one)")));
+            return Err(Error::Unsupported(format!("{MISSING} ({adds} add one)")));
         }
         Ok(Self {
             codec,
             subtype,
-            missing,
             transform: None,
             output: None,
-            waiting: true,
             format: None,
-            sequence: None,
             ready: VecDeque::new(),
         })
     }
@@ -161,7 +148,7 @@ impl Mft {
                 }
             }
         }
-        let why = if reasons.is_empty() { self.missing.to_string() } else { reasons.join("; ") };
+        let why = if reasons.is_empty() { MISSING.to_string() } else { reasons.join("; ") };
         Err(Error::Unsupported(format!("the system's {:?} decoder didn't start: {why}", self.codec)))
     }
 
@@ -349,98 +336,6 @@ impl Mft {
             Ok(Some(frame))
         }
     }
-
-    /// Notes AV1 sequence headers; with a keyframe, its format.
-    fn av1_key(&mut self, data: &[u8]) -> Option<Format> {
-        let mut key = false;
-        let mut at = 0;
-        for obu in av1::obus(data) {
-            let end = obu.payload.as_ptr() as usize + obu.payload.len() - data.as_ptr() as usize;
-            match obu.kind {
-                av1::OBU_SEQUENCE_HEADER => {
-                    if let Some(sequence) = av1::Sequence::parse(obu.payload) {
-                        self.sequence = Some((sequence, data[at..end].to_vec()));
-                    }
-                }
-                av1::OBU_FRAME | av1::OBU_FRAME_HEADER => {
-                    let reduced = self.sequence.as_ref().is_some_and(|(s, _)| s.reduced);
-                    let first = obu.payload.first().copied().unwrap_or(0xff);
-                    // No shown existing frame, and a frame type of 0.
-                    key |= reduced || first & 0xe0 == 0;
-                }
-                _ => {}
-            }
-            at = end;
-        }
-        let (sequence, _) = self.sequence.as_ref().filter(|_| key)?;
-        let depth = sequence.bit_depth.max(8);
-        Some(Format { width: sequence.max_width, height: sequence.max_height, depth, signal: sequence.signal })
-    }
-}
-
-impl Backend for Mft {
-    fn configure(&mut self, record: &[u8]) -> Result<()> {
-        if self.codec == VideoCodec::Av1 {
-            // The `av1C` record's OBUs follow its first four bytes.
-            self.av1_key(record.get(4..).unwrap_or_default());
-        }
-        Ok(())
-    }
-
-    fn decode(&mut self, data: &[u8], time: i64) -> Result<()> {
-        let key = self.av1_key(data);
-        let Some(format) = key.or(if self.waiting { None } else { self.format }) else { return Ok(()) };
-        self.waiting = false;
-        self.open(format)?;
-        // A keyframe without the sequence header gets the last one.
-        let has_sequence = self.codec == VideoCodec::Av1 && av1::obus(data).any(|obu| obu.kind == av1::OBU_SEQUENCE_HEADER);
-        match &self.sequence {
-            Some((_, header)) if key.is_some() && !has_sequence && self.codec == VideoCodec::Av1 => {
-                let mut unit = Vec::with_capacity(header.len() + data.len());
-                // The temporal delimiter stays first.
-                let split = av1::obus(data)
-                    .next()
-                    .filter(|obu| obu.kind == av1::OBU_TEMPORAL_DELIMITER)
-                    .map_or(0, |obu| obu.payload.as_ptr() as usize + obu.payload.len() - data.as_ptr() as usize);
-                unit.extend_from_slice(&data[..split]);
-                unit.extend_from_slice(header);
-                unit.extend_from_slice(&data[split..]);
-                self.input(&unit, time)
-            }
-            _ => self.input(data, time),
-        }
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        let Some((_, transform)) = &self.transform else { return Ok(()) };
-        // SAFETY: Plain messages to a live transform.
-        unsafe {
-            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            let _ = transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-        }
-        let result = self.pull();
-        if let Some((_, transform)) = &self.transform {
-            // SAFETY: As above.
-            let _ = unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) };
-        }
-        result
-    }
-
-    fn reset(&mut self) {
-        if let Some((_, transform)) = &self.transform {
-            // SAFETY: Plain messages to a live transform.
-            unsafe {
-                let _ = transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-            }
-        }
-        self.waiting = true;
-        self.ready.clear();
-    }
-
-    fn receive(&mut self) -> Option<DecodedFrame> {
-        self.ready.pop_front()
-    }
 }
 
 impl NalDecoder for Mft {
@@ -471,11 +366,29 @@ impl NalDecoder for Mft {
     }
 
     fn flush(&mut self) -> Result<()> {
-        Backend::flush(self)
+        let Some((_, transform)) = &self.transform else { return Ok(()) };
+        // SAFETY: Plain messages to a live transform.
+        unsafe {
+            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+        }
+        let result = self.pull();
+        if let Some((_, transform)) = &self.transform {
+            // SAFETY: As above.
+            let _ = unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) };
+        }
+        result
     }
 
     fn reset(&mut self) {
-        Backend::reset(self);
+        if let Some((_, transform)) = &self.transform {
+            // SAFETY: Plain messages to a live transform.
+            unsafe {
+                let _ = transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            }
+        }
+        self.ready.clear();
     }
 
     fn receive(&mut self) -> Option<DecodedFrame> {
@@ -493,13 +406,13 @@ impl Drop for Mft {
 mod tests {
     use super::*;
 
-    /// Lists the software decoders the system has for HEVC and AV1.
+    /// Lists the software decoders the system has for HEVC.
     #[test]
     #[ignore = "lists what this machine has"]
     fn lists_decoders() {
         crate::mf::startup().unwrap();
         crate::mf::com_any();
-        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+        for codec in [VideoCodec::Hevc] {
             let (subtype, _) = subtype(codec).unwrap();
             for activate in decoders(subtype) {
                 // SAFETY: A string the activation object allocates, freed after.

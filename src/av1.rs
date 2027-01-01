@@ -423,6 +423,8 @@ pub(crate) struct FrameHeader {
     pub tx_mode: u8,
     pub reference_select: bool,
     pub skip_mode: bool,
+    /// `SkipModeFrame`: the references of skip mode blocks.
+    pub skip_mode_frames: [i8; 2],
     pub warped_motion: bool,
     pub reduced_tx_set: bool,
     /// Global motion of LAST to ALTREF at 1 to 7: type, parameters and
@@ -491,6 +493,7 @@ impl Default for FrameHeader {
             tx_mode: 0,
             reference_select: false,
             skip_mode: false,
+            skip_mode_frames: [0; 2],
             warped_motion: false,
             reduced_tx_set: false,
             gm_type: [IDENTITY; 8],
@@ -830,21 +833,37 @@ impl Parser {
         // skip_mode_params
         let mut skip_allowed = false;
         if !intra && h.reference_select && seq.order_hint_bits > 0 {
-            let (mut forward, mut backward): (Option<u32>, Option<u32>) = (None, None);
-            for &i in &h.ref_idx {
-                let hint = refs[i as usize]?.order_hint;
+            // The nearest reference before the frame and after it: index and hint.
+            let mut forward: Option<(usize, u32)> = None;
+            let mut backward: Option<(usize, u32)> = None;
+            for (i, &idx) in h.ref_idx.iter().enumerate() {
+                let hint = refs[idx as usize]?.order_hint;
                 let d = self.relative(hint, h.order_hint);
                 if d < 0 {
-                    if forward.is_none_or(|f| self.relative(hint, f) > 0) {
-                        forward = Some(hint);
+                    if forward.is_none_or(|(_, f)| self.relative(hint, f) > 0) {
+                        forward = Some((i, hint));
                     }
-                } else if d > 0 && backward.is_none_or(|f| self.relative(hint, f) < 0) {
-                    backward = Some(hint);
+                } else if d > 0 && backward.is_none_or(|(_, b)| self.relative(hint, b) < 0) {
+                    backward = Some((i, hint));
                 }
             }
-            if let Some(forward) = forward {
-                skip_allowed = backward.is_some()
-                    || h.ref_idx.iter().any(|&i| refs[i as usize].is_some_and(|r| self.relative(r.order_hint, forward) < 0));
+            let second = match (forward, backward) {
+                (Some(_), Some(b)) => Some(b),
+                (Some((_, f)), None) => {
+                    let mut second: Option<(usize, u32)> = None;
+                    for (i, &idx) in h.ref_idx.iter().enumerate() {
+                        let hint = refs[idx as usize]?.order_hint;
+                        if self.relative(hint, f) < 0 && second.is_none_or(|(_, s)| self.relative(hint, s) > 0) {
+                            second = Some((i, hint));
+                        }
+                    }
+                    second
+                }
+                _ => None,
+            };
+            if let (Some((a, _)), Some((b, _))) = (forward, second) {
+                skip_allowed = true;
+                h.skip_mode_frames = [1 + a.min(b) as i8, 1 + a.max(b) as i8];
             }
         }
         h.skip_mode = skip_allowed && b.bit()? == 1;
