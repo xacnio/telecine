@@ -203,6 +203,7 @@ impl State {
         let bit_depth = match (sps.chroma_format, sps.bit_depth_luma, sps.bit_depth_chroma) {
             (1, 8, 8) => 8,
             (1, 10, 10) => 10,
+            (1, 8..=10, 8..=10) if A::MIXED_DEPTHS => 10,
             _ => return Err(Error::Unsupported("GPU decoding takes 8-bit and 10-bit 4:2:0 HEVC only".into())),
         };
         let Some(header) = hevc::slice(nal, &sps, &pps, None) else {
@@ -216,8 +217,10 @@ impl State {
             count: (sps.max_dec_pic_buffering as usize + 4).clamp(6, 24),
         };
         if no_rasl_output || !accel.fits(&layout) {
-            // Shows what came before and starts over.
-            while self.bump(accel) {}
+            // Shows what came before and starts over; after a CRA, or an IRAP
+            // with no_output_of_prior_pics_flag, what waits is dropped (C.5.2.2).
+            let drop = no_rasl_output && (kind == hevc::CRA || nal.get(2).is_some_and(|b| b & 0x40 != 0));
+            while !drop && self.bump(accel) {}
             self.dpb.clear();
         }
         self.fresh = false;

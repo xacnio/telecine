@@ -1,0 +1,217 @@
+//! Decoded pictures shared between the thread decoding them and the ones
+//! predicting from them: samples, motion and how many rows are final.
+
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+
+/// A buffer one thread writes while others read the parts it is done with.
+/// Callers keep reads and writes apart; [`Picture`] tells them where.
+pub(super) struct Shared<T> {
+    ptr: *mut T,
+    len: usize,
+    cap: usize,
+}
+
+// SAFETY: Access goes through `read` and `write`, whose callers keep the
+// ranges of different threads apart.
+unsafe impl<T: Send> Send for Shared<T> {}
+unsafe impl<T: Send + Sync> Sync for Shared<T> {}
+
+impl<T> Shared<T> {
+    pub fn new(v: Vec<T>) -> Self {
+        let mut v = std::mem::ManuallyDrop::new(v);
+        Self { ptr: v.as_mut_ptr(), len: v.len(), cap: v.capacity() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// # Safety
+    ///
+    /// No thread writes `range` while the slice lives.
+    pub unsafe fn read(&self, range: Range<usize>) -> &[T] {
+        assert!(range.start <= range.end && range.end <= self.len);
+        // SAFETY: In bounds; the caller keeps writers away.
+        unsafe { std::slice::from_raw_parts(self.ptr.add(range.start), range.end - range.start) }
+    }
+
+    /// # Safety
+    ///
+    /// No other slice of `range` lives while this one does.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn write(&self, range: Range<usize>) -> &mut [T] {
+        assert!(range.start <= range.end && range.end <= self.len);
+        // SAFETY: In bounds; the caller keeps everyone else away.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(range.start), range.end - range.start) }
+    }
+
+    pub fn into_vec(self) -> Vec<T> {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: The parts came from a Vec in `new`.
+        unsafe { Vec::from_raw_parts(this.ptr, this.len, this.cap) }
+    }
+}
+
+impl<T> Drop for Shared<T> {
+    fn drop(&mut self) {
+        // SAFETY: The parts came from a Vec in `new`.
+        unsafe { drop(Vec::from_raw_parts(self.ptr, self.len, self.cap)) }
+    }
+}
+
+/// Motion of a 4x4 block: vectors and reference indices of both lists,
+/// -1 for a list it doesn't use; an intra block uses neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Motion {
+    pub mv: [[i16; 2]; 2],
+    pub ref_idx: [i8; 2],
+    /// The slice segment, in its picture, whose lists the indices are in.
+    pub slice: u16,
+}
+
+impl Motion {
+    pub const INTRA: Self = Self { mv: [[0; 2]; 2], ref_idx: [-1; 2], slice: 0 };
+
+    pub fn uses(&self, list: usize) -> bool {
+        self.ref_idx[list] >= 0
+    }
+
+    pub fn intra(&self) -> bool {
+        self.ref_idx[0] < 0 && self.ref_idx[1] < 0
+    }
+
+    /// Same vectors and indices, as merge candidates compare them.
+    pub fn same(&self, o: &Motion) -> bool {
+        self.ref_idx == o.ref_idx
+            && (!self.uses(0) || self.mv[0] == o.mv[0])
+            && (!self.uses(1) || self.mv[1] == o.mv[1])
+    }
+}
+
+/// Reference pictures of one slice segment of a picture, by list: order
+/// count and whether it was a long-term reference. What temporal motion
+/// prediction from this picture maps its reference indices through.
+pub(super) type SliceRefs = [Vec<(i32, bool)>; 2];
+
+pub(super) struct Picture {
+    /// Unique among pictures, for telling references apart.
+    pub id: u32,
+    pub poc: i32,
+    /// Coded size in luma samples.
+    pub width: usize,
+    pub height: usize,
+    pub luma: Shared<u16>,
+    pub cb: Shared<u16>,
+    pub cr: Shared<u16>,
+    /// 4x4 blocks in raster order.
+    pub motion: Shared<Motion>,
+    pub slices: Vec<SliceRefs>,
+    /// Luma rows that are final.
+    rows: AtomicUsize,
+    lock: Mutex<()>,
+    changed: Condvar,
+}
+
+impl Picture {
+    pub fn new(id: u32, poc: i32, width: usize, height: usize, buffers: Option<Buffers>, slices: Vec<SliceRefs>) -> Self {
+        let b = buffers.unwrap_or_else(|| Buffers::new(width, height));
+        Self {
+            id,
+            poc,
+            width,
+            height,
+            luma: Shared::new(b.luma),
+            cb: Shared::new(b.cb),
+            cr: Shared::new(b.cr),
+            motion: Shared::new(b.motion),
+            slices,
+            rows: AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Luma rows that are final.
+    pub fn rows(&self) -> usize {
+        self.rows.load(Ordering::Acquire)
+    }
+
+    pub fn complete(&self) -> bool {
+        self.rows() >= self.height
+    }
+
+    /// Marks `rows` luma rows final.
+    pub fn publish(&self, rows: usize) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.rows.store(rows.min(self.height), Ordering::Release);
+        self.changed.notify_all();
+    }
+
+    /// Waits until `rows` luma rows (at most all) are final.
+    pub fn wait(&self, rows: usize) {
+        let rows = rows.min(self.height);
+        if self.rows() >= rows {
+            return;
+        }
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.rows() < rows {
+            guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// The final luma rows, for prediction.
+    pub fn luma_rows(&self) -> &[u16] {
+        // SAFETY: Rows already published are no longer written.
+        unsafe { self.luma.read(0..self.rows() * self.width) }
+    }
+
+    pub fn chroma_rows(&self, plane: usize) -> &[u16] {
+        let p = if plane == 0 { &self.cb } else { &self.cr };
+        // SAFETY: As for `luma_rows`.
+        unsafe { p.read(0..(self.rows() / 2) * (self.width / 2)) }
+    }
+
+    /// Motion of the 4x4 block at luma `x`, `y`, once its rows are final.
+    pub fn motion_at(&self, x: usize, y: usize) -> Motion {
+        debug_assert!(y < self.rows());
+        let at = (y >> 2) * (self.width >> 2) + (x >> 2);
+        // SAFETY: Published rows are no longer written.
+        unsafe { self.motion.read(at..at + 1)[0] }
+    }
+
+    /// The buffers back, for the next picture, once nothing else holds it.
+    pub fn into_buffers(self) -> Buffers {
+        Buffers {
+            luma: self.luma.into_vec(),
+            cb: self.cb.into_vec(),
+            cr: self.cr.into_vec(),
+            motion: self.motion.into_vec(),
+        }
+    }
+}
+
+/// A picture's allocations, kept for reuse.
+pub(super) struct Buffers {
+    pub luma: Vec<u16>,
+    pub cb: Vec<u16>,
+    pub cr: Vec<u16>,
+    pub motion: Vec<Motion>,
+}
+
+impl Buffers {
+    fn new(width: usize, height: usize) -> Self {
+        let chroma = (width / 2) * (height / 2);
+        Self {
+            luma: vec![0; width * height],
+            cb: vec![0; chroma],
+            cr: vec![0; chroma],
+            motion: vec![Motion::INTRA; (width / 4) * (height / 4)],
+        }
+    }
+
+    pub fn fits(&self, width: usize, height: usize) -> bool {
+        self.luma.len() == width * height && self.motion.len() == (width / 4) * (height / 4)
+    }
+}

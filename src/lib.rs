@@ -62,6 +62,8 @@ mod hevc;
 mod hwdec;
 // H.264 on the CPU where the GPU can't decode it.
 mod h264dec;
+// HEVC on the CPU.
+mod hevcdec;
 // VP8 on the CPU.
 mod vp8dec;
 // VP9 encoding on the CPU.

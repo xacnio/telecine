@@ -53,6 +53,9 @@ pub(crate) trait Accel {
     /// never decoded (8.2.5.2), in slot `usize::MAX`.
     const GAPS: bool = false;
 
+    /// Whether it takes HEVC whose luma and chroma differ in bit depth.
+    const MIXED_DEPTHS: bool = false;
+
     /// Whether the decoder and surfaces for `layout` are made.
     fn fits(&self, layout: &Layout) -> bool;
 

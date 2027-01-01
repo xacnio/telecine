@@ -19,7 +19,7 @@ lists every gap.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
 - **Editing and export**: cut, crop, scale, watermark, join, repair, thumbnails, GIFs.
 - **Video decoding**: H.264, HEVC, VP9 and AV1 on the GPU (D3D11, NVDEC, VA-API, VideoToolbox),
-  and on the CPU: H.264, VP8, VP9, MPEG-1 and MPEG-2 with decoders of its own, HEVC and AV1 with the system's.
+  and on the CPU: H.264, HEVC, VP8, VP9, MPEG-1 and MPEG-2 with decoders of its own, AV1 with the system's.
 - **Pictures**: open and save JPEG, PNG, WebP, JPEG XL, HEIC, AVIF, TIFF and more, with codecs of its own
   for most; animated GIF, WebP, APNG and JPEG XL, and converting between them.
 - **Playback**: read, decode and play files and live streams (HLS, DASH).
@@ -64,8 +64,9 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 - macOS encodes only H.264 and HEVC on the GPU; AV1 needs the `svt-av1`
   feature. Linux encodes only H.264 on the GPU (VA-API); HEVC and AV1 need the
   `x265` or `svt-av1` feature.
-- Decoding HEVC and AV1 on the CPU needs the system's libde265 or libdav1d
-  installed (on macOS from Homebrew or MacPorts).
+- Decoding AV1 on the CPU needs the system's libdav1d installed (on macOS
+  from Homebrew or MacPorts), and so do HEVC's range extensions (4:2:2,
+  4:4:4, 12-bit) with libde265.
 - Linux saves HEIC only with the `x265` feature and AVIF only with
   `svt-av1`, and needs LibRaw installed for camera raw. macOS 12 opens AVIF
   only with libdav1d installed: ImageIO reads it from macOS 13 on.
@@ -89,18 +90,23 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 **On Windows**
 
-- HEVC and AV1 the GPU doesn't decode need libde265 or libdav1d next to the
-  program or on `PATH`, or Windows' own decoders from the Store's video
-  extensions. D3D11 takes VP9 only as 8-bit 4:2:0 and AV1 only as Main (8 and
-  10-bit 4:2:0); other VP9 goes to the CPU. Opening AVIF or HEIC without the
-  Store extensions needs a GPU that decodes AV1 or HEVC at the picture's size
-  (small HEVC pictures, under 144 pixels a side on NVDEC, can be turned down)
-  or those libraries.
+- AV1 the GPU doesn't decode, and HEVC's range extensions, need libdav1d or
+  libde265 next to the program or on `PATH`, or Windows' own decoders from
+  the Store's video extensions. D3D11 takes VP9 only as 8-bit 4:2:0 and AV1
+  only as Main (8 and 10-bit 4:2:0); other VP9 goes to the CPU. Opening AVIF
+  without the Store extensions needs a GPU that decodes AV1 at the picture's
+  size or libdav1d; HEIC goes to the CPU when the GPU turns it down (small
+  pictures, under 144 pixels a side on NVDEC).
 
 **On every system**
 
 - The crate's own H.264 decoder takes progressive 8-bit 4:2:0 only: no
   interlaced video, High 10, 4:2:2 or 4:4:4. GPU decoders may take them.
+- The crate's own HEVC decoder takes Main, Main 10 and Main Still Picture
+  (4:2:0, 8 to 10 bits) only; range extensions go to libde265 where it is
+  installed. It decodes a picture per thread, each picture's CTB rows one
+  after another, so a stream whose pictures all depend on the one before
+  gains little from more threads.
 - Video codecs other than H.264, HEVC, VP8, VP9, AV1, MPEG-1 and MPEG-2
   (MPEG-4 Part 2, VC-1, ProRes and others) are not decoded; VP8 is not
   encoded, and is decoded on the CPU only. MPEG-1 and MPEG-2 are decoded on
@@ -244,7 +250,10 @@ On the CPU, H.264 is decoded by a decoder of this crate (progressive 8-bit
 4:2:0, Baseline to High, bit-exact on the conformance streams it takes, about
 twice real time for 1080p60 on one core and faster with more), and so are VP8
 (bit-exact on the test vectors of RFC 6386, about 200 frames a second for
-1080p on one core), VP9 (profiles 0 to 3, 10 and 12-bit included,
+1080p on one core), HEVC (Main, Main 10 and Main Still Picture, every tool
+of version 1, tiles, wavefronts and PCM included; bit-exact on all 147
+conformance streams of version 1, about 70 frames a second of 1080p on one
+core and 300 on 16), VP9 (profiles 0 to 3, 10 and 12-bit included,
 4:4:4, 4:2:2 and 4:4:0 brought to 4:2:0; bit-exact on libvpx's test vectors;
 about 110 frames a second for 1080p on one core, over 300 on 16 with four
 tile columns), and MPEG-1 and MPEG-2 video (Main and 4:2:2
@@ -252,10 +261,10 @@ profiles, frame and field pictures, every motion type; over 60 dB PSNR
 against a reference decoder, 200 to 400 frames a second for 1080i on one
 core). Interlaced MPEG-2 frames come deinterlaced unless
 `set_deinterlace(false)` asks for the woven fields, which `DecodedFrame` then
-marks. HEVC and AV1 use the system's libde265 and libdav1d, loaded
-when first needed; macOS also looks in `/opt/homebrew/lib`, `/usr/local/lib`
-and `/opt/local/lib`, Windows in the program's folder and on `PATH`
-(`libde265.dll`, `dav1d.dll` or their MinGW names, such as
+marks. AV1 uses the system's libdav1d, and HEVC's range extensions libde265,
+loaded when first needed; macOS also looks in `/opt/homebrew/lib`,
+`/usr/local/lib` and `/opt/local/lib`, Windows in the program's folder and on
+`PATH` (`libde265.dll`, `dav1d.dll` or their MinGW names, such as
 `libdav1d-7.dll`). Without them, Windows decodes with its own decoders in
 software, those of the Store's video extensions. On
 Windows, CPU pictures are copied to NV12 or P010 textures on your device,
@@ -308,8 +317,8 @@ through WIC and macOS through ImageIO; PNG, JPEG, WebP, GIF, JPEG XL, JPEG XR, B
 TIFF and ICO also have codecs of their own here, which Linux uses. The table is for
 Windows.
 
-Linux opens HEIC and AVIF through `VideoDecoder` (NVDEC, VA-API, or libde265
-and libdav1d on the CPU): 8 and 10-bit 4:2:0, grids, transparency, turns,
+Linux opens HEIC and AVIF through `VideoDecoder` (NVDEC, VA-API, or on the
+CPU the crate's own HEVC decoder and libdav1d): 8 and 10-bit 4:2:0, grids, transparency, turns,
 mirrors and crops, nclx colours and ICC profiles, HDR tone mapped to SDR. It
 saves AVIF with SVT-AV1 (`svt-av1` feature) and HEIC with x265 (`x265`
 feature). Camera raw opens through the system's LibRaw, loaded at run time
@@ -322,7 +331,7 @@ and saves AVIF or HEIC with SVT-AV1 or x265 where ImageIO has no encoder.
 | JPEG | Yes | Yes, quality 1 to 100 (90 by default), full colour detail from 90 up; transparency laid over white |
 | PNG | Yes, APNG animations included | Yes, with transparency; animations as APNG |
 | WebP | Yes, with a decoder of its own: lossy, lossless, transparency, animation | Yes, with an encoder of its own: lossy (VP8) with transparency, lossless (VP8L) at quality 100, still or animated |
-| HEIC, HEIF | Yes, through the Store extensions; without them on the GPU, or on the CPU with libde265 (HEVC 8-bit 4:2:0, grids and transparency included) | Yes, through the GPU's HEVC encoder, with transparency, up to 8192 pixels a side |
+| HEIC, HEIF | Yes, through the Store extensions; without them on the GPU, or on the CPU with a decoder of its own (HEVC 8-bit 4:2:0, grids and transparency included) | Yes, through the GPU's HEVC encoder, with transparency, up to 8192 pixels a side |
 | AVIF | Yes, through the Store extensions; without them on GPUs that decode AV1, or on the CPU with libdav1d | Yes, through the GPU's AV1 encoder or SVT-AV1 (`svt-av1` feature), with transparency, up to 8192 pixels a side |
 | GIF | Yes, with a decoder of its own, animation included | Yes, one frame or an animation in up to 255 colours, exact when it has no more (videos become animated GIFs or WebPs through `telecine gif`) |
 | BMP | Yes | Yes; transparency laid over white |
@@ -340,21 +349,22 @@ count.
 ## Requirements
 
 - Windows 10 1903 or later; Windows 11 24H2 for the lowest capture overhead.
-  Process audio capture needs Windows 10 2004. For HEVC and AV1 on PCs whose
-  GPU doesn't decode them: libde265 and libdav1d DLLs, or the Store's video
-  extensions.
+  Process audio capture needs Windows 10 2004. For AV1 on PCs whose GPU
+  doesn't decode it: libdav1d DLLs, or the Store's video extensions (libde265
+  for HEVC's range extensions).
 - A GPU with a video encoder for hardware encoding. AV1 needs an NVIDIA RTX 40,
   AMD RX 7000 or Intel Arc or newer.
 - Rust 1.88 or later and the MSVC toolchain.
-- macOS 12.3 or later for recording on macOS. For HEVC and AV1 on Macs whose
-  GPU doesn't decode them: libde265 and libdav1d (for example
-  `brew install libde265 dav1d`).
+- macOS 12.3 or later for recording on macOS. For AV1 on Macs whose GPU
+  doesn't decode it: libdav1d (for example `brew install dav1d`; libde265 for
+  HEVC's range extensions).
 - X11, or Wayland with xdg-desktop-portal and PipeWire, and PulseAudio or
   PipeWire's PulseAudio server for sound, for recording on Linux.
 - For video decoding on Linux, any of: the NVIDIA driver (libcuda,
-  libnvcuvid), a VA-API driver (libva with iHD, i965 or Mesa), and for HEVC
-  and AV1 on the CPU the libde265 and libdav1d packages. H.264, VP8 and VP9
-  need none of them. HEIC and AVIF pictures use the same decoders.
+  libnvcuvid), a VA-API driver (libva with iHD, i965 or Mesa), and for AV1 on
+  the CPU the libdav1d package (libde265 for HEVC's range extensions). H.264,
+  HEVC, VP8, VP9 and MPEG-2 need none of them. HEIC and AVIF pictures use the
+  same decoders.
 - For camera raw pictures on Linux: LibRaw (the libraw23 or libraw20 package).
 - For `telecine play` on Linux: a Wayland compositor with xdg-shell (used
   when `WAYLAND_DISPLAY` is set, X11 otherwise or when that fails) or an X

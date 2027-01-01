@@ -180,7 +180,9 @@ impl Backend for crate::macos::vt_decode::VtDecoder {
 pub(crate) fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
     Ok(match codec {
         VideoCodec::H264 => Box::new(crate::h264dec::H264Decoder::new()?),
-        VideoCodec::Hevc => library(codec, || Ok(Box::new(nal::Units::new(codec, de265::De265::new()?))))?,
+        VideoCodec::Hevc => Box::new(crate::hevcdec::WithFallback::new(move || {
+            library(codec, || Ok(Box::new(nal::Units::new(codec, de265::De265::new()?))))
+        })?),
         VideoCodec::Vp9 => Box::new(crate::vp9dec::Vp9Decoder::new()),
         VideoCodec::Av1 => library(codec, || Ok(Box::new(dav1d::Dav1d::new()?)))?,
         VideoCodec::Vp8 => Box::new(crate::vp8dec::Vp8Decoder::new()?),

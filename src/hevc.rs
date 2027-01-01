@@ -124,9 +124,10 @@ impl ShortTermRps {
     }
 }
 
-/// Reads `st_ref_pic_set(index)`; `sets` are those read before it. Returns the
-/// set and, when it was predicted, the delta count of the set it came from.
-fn short_term_rps(b: &mut Bits, index: usize, sets: &[ShortTermRps]) -> Option<(ShortTermRps, u32)> {
+/// Reads `st_ref_pic_set(index)`; `sets` are those read before it, of `count`
+/// in the SPS. Returns the set and, when it was predicted, the delta count of
+/// the set it came from.
+fn short_term_rps(b: &mut Bits, index: usize, count: usize, sets: &[ShortTermRps]) -> Option<(ShortTermRps, u32)> {
     let predicted = index != 0 && b.bit()? == 1;
     if !predicted {
         let negative = b.ue()? as usize;
@@ -147,7 +148,7 @@ fn short_term_rps(b: &mut Bits, index: usize, sets: &[ShortTermRps]) -> Option<(
         }
         return Some((rps, 0));
     }
-    let delta_index = if index == sets.len() { b.ue()? as usize + 1 } else { 1 };
+    let delta_index = if index == count { b.ue()? as usize + 1 } else { 1 };
     let sign = b.bit()?;
     let magnitude = b.ue()? as i32 + 1;
     let delta = if sign == 1 { -magnitude } else { magnitude };
@@ -235,6 +236,8 @@ pub(crate) struct Sps {
     pub strong_intra_smoothing: bool,
     /// From the VUI, where there is one.
     pub signal: Signal,
+    /// A range extension tool is on (`sps_range_extension()`).
+    pub range_extension: bool,
 }
 
 impl Sps {
@@ -262,6 +265,77 @@ fn profile_tier_level(b: &mut Bits, sub_layers: u32) -> Option<()> {
     }
     for (profile, level) in present {
         b.skip(88 * profile as usize + 8 * level as usize);
+    }
+    Some(())
+}
+
+/// The VUI after the video signal type, up to its end (E.2.1).
+fn vui_rest(b: &mut Bits, sub_layers: u32) -> Option<()> {
+    if b.bit()? == 1 {
+        b.ue()?;
+        b.ue()?;
+    }
+    b.skip(3);
+    if b.bit()? == 1 {
+        for _ in 0..4 {
+            b.ue()?;
+        }
+    }
+    if b.bit()? == 1 {
+        b.skip(64);
+        if b.bit()? == 1 {
+            b.ue()?;
+        }
+        if b.bit()? == 1 {
+            hrd(b, sub_layers)?;
+        }
+    }
+    if b.bit()? == 1 {
+        b.skip(3);
+        for _ in 0..5 {
+            b.ue()?;
+        }
+    }
+    Some(())
+}
+
+/// Skips `hrd_parameters(1, sub_layers)` (E.2.2).
+fn hrd(b: &mut Bits, sub_layers: u32) -> Option<()> {
+    let nal = b.bit()? == 1;
+    let vcl = b.bit()? == 1;
+    let mut sub_pic = false;
+    if nal || vcl {
+        sub_pic = b.bit()? == 1;
+        if sub_pic {
+            b.skip(8 + 5 + 1 + 5);
+        }
+        b.skip(8);
+        if sub_pic {
+            b.skip(4);
+        }
+        b.skip(15);
+    }
+    for _ in 0..=sub_layers {
+        let general = b.bit()? == 1;
+        let within = general || b.bit()? == 1;
+        let low_delay = if within {
+            b.ue()?;
+            false
+        } else {
+            b.bit()? == 1
+        };
+        let count = if low_delay { 1 } else { b.ue_max(31)? + 1 };
+        for _ in 0..nal as u32 + vcl as u32 {
+            for _ in 0..count {
+                b.ue()?;
+                b.ue()?;
+                if sub_pic {
+                    b.ue()?;
+                    b.ue()?;
+                }
+                b.skip(1);
+            }
+        }
     }
     Some(())
 }
@@ -334,7 +408,7 @@ pub(crate) fn sps(nal: &[u8]) -> Option<(u32, Sps)> {
     }
     let mut short_term = Vec::with_capacity(count);
     for i in 0..count {
-        let (set, _) = short_term_rps(b, i, &short_term)?;
+        let (set, _) = short_term_rps(b, i, count, &short_term)?;
         short_term.push(set);
     }
     let long_term_present = b.bit()? == 1;
@@ -351,7 +425,14 @@ pub(crate) fn sps(nal: &[u8]) -> Option<(u32, Sps)> {
     let temporal_mvp = b.bit()? == 1;
     let strong_intra_smoothing = b.bit()? == 1;
     // A VUI cut short leaves the defaults.
-    let signal = if b.bit() == Some(1) { crate::bitstream::signal(b).unwrap_or_default() } else { Signal::default() };
+    let vui = b.bit() == Some(1);
+    let signal = if vui { crate::bitstream::signal(b).unwrap_or_default() } else { Signal::default() };
+    // Range extension tools, behind the rest of the VUI.
+    let range_extension = (!vui || vui_rest(b, sub_layers).is_some())
+        && b.bit() == Some(1)
+        && b.bit() == Some(1)
+        && b.bits(7).is_some()
+        && b.bits(9).is_some_and(|tools| tools != 0);
     let sps = Sps {
         chroma_format,
         separate_planes,
@@ -379,6 +460,7 @@ pub(crate) fn sps(nal: &[u8]) -> Option<(u32, Sps)> {
         temporal_mvp,
         strong_intra_smoothing,
         signal,
+        range_extension,
     };
     Some((id, sps))
 }
@@ -422,6 +504,8 @@ pub(crate) struct Pps {
     pub lists_modification: bool,
     pub log2_parallel_merge_level: u32,
     pub slice_header_extension: bool,
+    /// A range extension tool is on (`pps_range_extension()`).
+    pub range_extension: bool,
 }
 
 /// `(id, set)` of a PPS NAL unit.
@@ -484,6 +568,16 @@ pub(crate) fn pps(nal: &[u8]) -> Option<(u32, Pps)> {
     p.lists_modification = b.bit()? == 1;
     p.log2_parallel_merge_level = b.ue_max(4)? + 2;
     p.slice_header_extension = b.bit()? == 1;
+    if b.bit() == Some(1) && b.bit() == Some(1) {
+        b.skip(3 + 4);
+        let skip_size = if p.transform_skip { b.ue().unwrap_or(0) } else { 0 };
+        let cross_component = b.bit().unwrap_or(0) == 1;
+        let offset_list = b.bit().unwrap_or(0) == 1;
+        p.range_extension = skip_size != 0 || cross_component || offset_list;
+        if !offset_list {
+            p.range_extension |= b.ue().unwrap_or(0) != 0 || b.ue().unwrap_or(0) != 0;
+        }
+    }
     Some((id, p))
 }
 
@@ -734,7 +828,7 @@ fn rps(b: &mut Bits, sps: &Sps, slice: &mut Slice) -> Option<()> {
     slice.poc_lsb = b.bits(sps.log2_max_poc_lsb)? as u32;
     if b.bit()? == 0 {
         let start = b.position();
-        let (set, deltas) = short_term_rps(b, sps.short_term.len(), &sps.short_term)?;
+        let (set, deltas) = short_term_rps(b, sps.short_term.len(), sps.short_term.len(), &sps.short_term)?;
         slice.short_term_bits = (b.position() - start) as u32;
         slice.short_term_ref_deltas = deltas;
         slice.short_term = set;
@@ -785,7 +879,7 @@ mod tests {
         // inter_ref_pic_set_prediction_flag 1, delta_idx_minus1 0, delta_rps_sign 1,
         // abs_delta_rps_minus1 0, used flags 1 1 1.
         let data = [0b1111_1110u8, 0];
-        let (rps, deltas) = short_term_rps(&mut Bits::new(&data), 1, &[reference]).unwrap();
+        let (rps, deltas) = short_term_rps(&mut Bits::new(&data), 1, 1, &[reference]).unwrap();
         assert_eq!(deltas, 2);
         assert_eq!(rps.before, [(-1, true), (-2, true), (-4, true)]);
         assert!(rps.after.is_empty());
