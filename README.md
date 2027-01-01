@@ -19,7 +19,7 @@ lists every gap.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
 - **Editing and export**: cut, crop, scale, watermark, join, repair, thumbnails, GIFs.
 - **Video decoding**: H.264, HEVC, VP9 and AV1 on the GPU (D3D11, NVDEC, VA-API, VideoToolbox),
-  MPEG-2 and VP8 too on D3D11 and VA-API (and MPEG-1 on D3D11, MPEG-2 on VideoToolbox), and on the CPU: H.264 (Extended to High 4:4:4, 10-bit and interlaced included), HEVC (range extensions included),
+  MPEG-2 and VP8 too on D3D11 and VA-API (and MPEG-1 on D3D11, MPEG-2 and ProRes on VideoToolbox), and on the CPU: H.264 (Extended to High 4:4:4, 10-bit and interlaced included), HEVC (range extensions included),
   VP8, VP9, AV1, MPEG-1, MPEG-2, ProRes and Motion JPEG with decoders of its own.
 - **Pictures**: open and save JPEG, PNG, WebP, JPEG XL, HEIC, AVIF, TIFF and more, with codecs of its own
   for most; animated GIF, WebP, APNG and JPEG XL, and converting between them.
@@ -138,12 +138,14 @@ codec. Without one, or without VA-API, they need the `x264`, `x265` or
   and VideoToolbox (progressive sequences only there), not by NVDEC. A
   stream that turns 4:2:2 after its first pictures stops on the GPU. They
   are not encoded; `PacketRecorder` copies them.
-- ProRes is decoded on the CPU only (not with VideoToolbox on macOS), and
-  comes out as 10-bit 4:2:0: 4444's alpha channel is dropped and its 12 bits
-  are cut to 10. It is not encoded; `PacketRecorder` copies it, alpha
-  included, into MOV and Matroska only (not MP4, MPEG-TS, WebM or RTMP).
-  Samples can be one level apart from other decoders', as
-  RDD 36 leaves the exact IDCT open.
+- ProRes is decoded on the CPU, and on macOS with VideoToolbox first for
+  progressive frames (interlaced ones go to the CPU, which deinterlaces
+  them); VideoToolbox's decoding has been built but not run on a Mac. Either
+  way it comes out as 10-bit 4:2:0: 4444's alpha channel is dropped, as
+  decoded pictures have no alpha plane, and its 12 bits are cut to 10. It is
+  not encoded; `PacketRecorder` copies it, alpha included, into MOV and
+  Matroska only (not MP4, MPEG-TS, WebM or RTMP). Samples can be one level
+  apart from other decoders', as RDD 36 leaves the exact IDCT open.
 - Motion JPEG is decoded on the CPU only (no GPU's JPEG decoder is used):
   baseline and progressive Huffman-coded 8-bit frames, grey or YCbCr (not
   RGB or CMYK; no lossless, arithmetic-coded or 12-bit JPEG), shown as
@@ -318,7 +320,7 @@ display order with their colour information (BT.601, BT.709, BT.2020, PQ, HLG):
 |---|---|---|
 | Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP8, VP9, MPEG-1, MPEG-2; then the CPU (H.264, HEVC, VP8, VP9, AV1, MPEG-1, MPEG-2, ProRes, Motion JPEG) | The GPU's as NV12 or P010 textures, nothing copied from the GPU; the CPU's as NV12 or P010 in memory, and as textures unless turned off |
 | Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP8, VP9, MPEG-2), the CPU | NV12 or P010 in memory |
-| macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it, progressive MPEG-2), the CPU | NV12 or P010 in memory |
+| macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it, progressive MPEG-2 and ProRes), the CPU | NV12 or P010 in memory |
 
 On the CPU, H.264 is decoded by a decoder of this crate (Baseline, Extended
 and Main to High 4:4:4 Predictive: 8 to 14 bits, 4:2:0, 4:2:2 and 4:4:4

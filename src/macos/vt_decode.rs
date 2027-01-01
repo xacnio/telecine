@@ -1,6 +1,6 @@
 //! Video decoding with VideoToolbox: H.264, HEVC (Main and Main 10), VP9
-//! where the system has its decoder (macOS 11 and later) and AV1 where the
-//! hardware decodes it. This side cuts access units into pictures, keeps the
+//! where the system has its decoder (macOS 11 and later), AV1 where the
+//! hardware decodes it, progressive MPEG-2 and progressive ProRes. This side cuts access units into pictures, keeps the
 //! format description in step with the parameter sets and puts the decoded
 //! pictures in display order; VideoToolbox decodes.
 
@@ -221,8 +221,16 @@ fn describe(codec: VideoCodec, key: &FormatKey, hdr: &Hdr) -> Result<Cf> {
                 )
             }
             VideoCodec::Vp8 => return Err(Error::Unsupported("VideoToolbox isn't used for VP8 here".into())),
-            VideoCodec::ProRes => return Err(Error::Unsupported("VideoToolbox isn't used for ProRes here".into())),
             VideoCodec::Mjpeg => return Err(Error::Unsupported("VideoToolbox isn't used for Motion JPEG here".into())),
+            // The profile's code names the codec; frames need nothing else.
+            VideoCodec::ProRes => ffi::CMVideoFormatDescriptionCreate(
+                std::ptr::null(),
+                u32::from_be_bytes(key.sets.first().and_then(|c| c.first_chunk().copied()).unwrap_or(*b"apcn")),
+                key.size.0 as i32,
+                key.size.1 as i32,
+                std::ptr::null(),
+                &mut description,
+            ),
             // The sequence headers come with the samples.
             VideoCodec::Mpeg2 => ffi::CMVideoFormatDescriptionCreate(
                 std::ptr::null(),
@@ -344,6 +352,8 @@ enum Stream {
     Vp9(Vp9),
     Av1(Av1),
     Mpeg2(Box<Mpeg2>),
+    /// ProRes of the profile whose code the configuration gives.
+    ProRes([u8; 4]),
 }
 
 /// MPEG-2 cut into frames, one sample each.
@@ -420,7 +430,7 @@ impl VtDecoder {
                 Stream::Mpeg2(Box::new(Mpeg2 { frames, waiting: Vec::new(), anchors: 0 }))
             }
             VideoCodec::Vp8 => return Err(Error::Unsupported("VideoToolbox isn't used for VP8 here".into())),
-            VideoCodec::ProRes => return Err(Error::Unsupported("VideoToolbox isn't used for ProRes here".into())),
+            VideoCodec::ProRes => Stream::ProRes(*b"apcn"),
             VideoCodec::Mjpeg => return Err(Error::Unsupported("VideoToolbox isn't used for Motion JPEG here".into())),
         };
         Ok(Self {
@@ -447,8 +457,8 @@ impl VtDecoder {
     /// Takes the decoder configuration record from the container: `avcC`
     /// or `hvcC`, whose parameter sets it keeps and after which access units
     /// come with length prefixes instead of start codes; `vpcC`, whose
-    /// colours it keeps; `av1C`; or MPEG-2's sequence header the container
-    /// keeps apart.
+    /// colours it keeps; `av1C`; MPEG-2's sequence header the container
+    /// keeps apart; or ProRes's four-character code.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
         match &mut self.stream {
             Stream::Nals(nals) => {
@@ -462,6 +472,11 @@ impl VtDecoder {
             Stream::Vp9(vp9) => vp9.configure(record),
             Stream::Av1(av1) => av1.configure(record)?,
             Stream::Mpeg2(mpeg2) => mpeg2.frames.push(record, None, None),
+            Stream::ProRes(code) => {
+                if let Some(given) = record.first_chunk().filter(|c| crate::prores::is_prores(*c)) {
+                    *code = *given;
+                }
+            }
         }
         Ok(())
     }
@@ -520,7 +535,39 @@ impl VtDecoder {
                 mpeg2.frames.push(data, Some(time), None);
                 self.mpeg2_frames()
             }
+            Stream::ProRes(code) => {
+                let code = *code;
+                self.prores(code, data, time)
+            }
         }
+    }
+
+    /// Decodes a ProRes frame. Only progressive frames go to VideoToolbox:
+    /// its interlaced pictures wouldn't come deinterlaced as the CPU's do.
+    /// Every profile comes out as 10-bit 4:2:0, as on the CPU, alpha left out.
+    fn prores(&mut self, code: [u8; 4], data: &[u8], time: i64) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let (header, _) = crate::prores::header(data)?;
+        if header.interlace != 0 {
+            return Err(Error::Unsupported("VideoToolbox is used for progressive ProRes only here".into()));
+        }
+        let size = (header.width, header.height);
+        let shown = Shown { coded: size, area: (0, 0, size.0, size.1), signal: header.signal, bit_depth: 10 };
+        let format = FormatKey { sets: vec![code.to_vec()], size, bit_depth: 10, full_range: false };
+        // The frame with its size and `icpf` in front, which Matroska leaves out.
+        let mut sample = std::mem::take(&mut self.scratch);
+        sample.clear();
+        if data.get(4..8) != Some(b"icpf") {
+            sample.extend_from_slice(&(data.len() as u32 + 8).to_be_bytes());
+            sample.extend_from_slice(b"icpf");
+        }
+        sample.extend_from_slice(data);
+        let unit = Unit { key: true, format, hdr: Hdr::default(), data: &sample };
+        let result = self.submit(unit, Some((0, 0)), time, &shown);
+        self.scratch = sample;
+        result
     }
 
     /// Decodes the MPEG-2 frames cut so far. Only progressive 4:2:0
@@ -616,7 +663,7 @@ impl VtDecoder {
         match &mut self.stream {
             Stream::Nals(nals) => nals.reset(),
             Stream::Vp9(vp9) => vp9.reset(),
-            Stream::Av1(_) => {}
+            Stream::Av1(_) | Stream::ProRes(_) => {}
             Stream::Mpeg2(mpeg2) => {
                 mpeg2.frames.reset();
                 mpeg2.waiting.clear();
@@ -1130,6 +1177,52 @@ mod tests {
             return;
         };
         check(&decode(VideoCodec::Hevc, &packets, false), true);
+    }
+
+    /// Progressive ProRes of every profile comes out as the CPU decodes it,
+    /// give or take a few levels of 10 bits; interlaced ProRes is turned down.
+    #[test]
+    #[ignore = "needs a Mac"]
+    fn decodes_prores_as_the_cpu_does() {
+        let files: [&[u8]; 5] = [
+            include_bytes!("../prores/testdata/hq.mov"),
+            include_bytes!("../prores/testdata/proxy.mov"),
+            include_bytes!("../prores/testdata/4444.mov"),
+            include_bytes!("../prores/testdata/xq.mov"),
+            include_bytes!("../prores/testdata/interlaced.mkv"),
+        ];
+        for (i, data) in files.iter().enumerate() {
+            let mut demuxer = crate::Demuxer::open(std::io::Cursor::new(data.to_vec())).unwrap();
+            let video = |t: &&crate::Track| matches!(t.kind, crate::TrackKind::Video { .. });
+            let track = demuxer.tracks().iter().find(video).unwrap().clone();
+            let (mut vt, mut cpu) = (VtDecoder::new(VideoCodec::ProRes).unwrap(), crate::prores::ProResDecoder::new());
+            vt.configure(&track.config).unwrap();
+            while let Some(packet) = demuxer.read().unwrap() {
+                if packet.track != track.id {
+                    continue;
+                }
+                if i == 4 {
+                    assert!(vt.decode(&packet.data, packet.pts).is_err());
+                    break;
+                }
+                vt.decode(&packet.data, packet.pts).unwrap();
+                cpu.decode(&packet.data, packet.pts).unwrap();
+                let (a, b) = (vt.receive().unwrap(), cpu.receive().unwrap());
+                assert_eq!((a.width, a.height, a.bit_depth), (b.width, b.height, 10), "file {i}");
+                let row = a.width as usize * 2;
+                let rows = |plane: &[u8], stride: usize, n: usize| -> Vec<u16> {
+                    let lines = plane.chunks_exact(stride).take(n);
+                    let words = lines.flat_map(|r| r[..row].as_chunks::<2>().0.iter());
+                    words.map(|w| u16::from_le_bytes(*w) >> 6).collect()
+                };
+                let h = a.height as usize;
+                let got = [rows(&a.luma, a.stride, h), rows(&a.chroma, a.stride, h / 2)].concat();
+                let want = [rows(b.luma(), b.stride(), h), rows(b.chroma(), b.stride(), h / 2)].concat();
+                let worst = got.iter().zip(&want).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+                eprintln!("file {i}: {worst} apart at most");
+                assert!(worst <= 8, "file {i}: {worst}");
+            }
+        }
     }
 
     #[test]

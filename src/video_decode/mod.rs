@@ -286,7 +286,7 @@ struct Trial {
 /// Video decoding with the system's GPU decoder, NVDEC or VA-API on Linux
 /// and VideoToolbox on macOS, or on the CPU: H.264, HEVC (Main and Main 10),
 /// VP9 and AV1, 4:2:0, VA-API's VP8 and MPEG-2 and VideoToolbox's
-/// progressive MPEG-2 too, and every codec, MPEG-1, ProRes and
+/// progressive MPEG-2 and ProRes too, and every codec, MPEG-1, ProRes and
 /// Motion JPEG included, on the CPU. Interlaced H.264, MPEG-2 and ProRes and
 /// Motion JPEG's two-field frames come out deinterlaced unless
 /// [`set_deinterlace`](Self::set_deinterlace) says otherwise.
@@ -453,8 +453,9 @@ impl VideoDecoder {
     /// `hvcC` or `av1C`): its parameter sets, and for H.264 and HEVC from
     /// then on access units come with length prefixes instead of start
     /// codes. For MPEG-2 the record is the sequence header the container
-    /// keeps apart and for Motion JPEG the field order the demuxer's track
-    /// gives. VP8, VP9 and ProRes need none; their records are ignored.
+    /// keeps apart, for ProRes its four-character code and for Motion JPEG
+    /// the field order, as the demuxer's track gives them. VP8 and VP9 need
+    /// none; their records are ignored.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
         self.record = record.to_vec();
         match self.backend.configure(record) {
