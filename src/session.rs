@@ -78,6 +78,7 @@ pub struct RecorderBuilder {
     pub(crate) audio_bitrate_kbps: u32,
     pub(crate) audio_rate: u32,
     pub(crate) audio_codec: AudioCodec,
+    pub(crate) flac_bits: u32,
     #[cfg(all(target_os = "linux", any(feature = "x264", feature = "x265", feature = "svt-av1")))]
     pub(crate) preset: crate::Preset,
     #[cfg(target_os = "linux")]
@@ -129,6 +130,7 @@ impl RecorderBuilder {
             audio_bitrate_kbps: 160,
             audio_rate: 48_000,
             audio_codec: AudioCodec::Aac,
+            flac_bits: 24,
         }
     }
 
@@ -345,6 +347,14 @@ impl RecorderBuilder {
     /// [`AudioCodec::Flac`].
     pub fn audio_codec(mut self, codec: AudioCodec) -> Self {
         self.audio_codec = codec;
+        self
+    }
+
+    /// Bits per sample of FLAC tracks: 24 (the default) keeps everything
+    /// the sound is mixed with, 16 makes smaller files, rounded without
+    /// dither. Other values take the nearer of the two.
+    pub fn flac_bits(mut self, bits: u32) -> Self {
+        self.flac_bits = if bits > 20 { 24 } else { 16 };
         self
     }
 
@@ -794,7 +804,7 @@ impl Audio {
         levels: &[Arc<Level>],
         mut open: impl FnMut(&AudioSource) -> Result<Opened>,
     ) -> Result<Self> {
-        let encoder = || Encoder::new(cfg.audio_codec, cfg.audio_rate, 2, cfg.audio_bitrate_kbps);
+        let encoder = || Encoder::with_bits(cfg.audio_codec, cfg.audio_rate, 2, cfg.audio_bitrate_kbps, cfg.flac_bits);
         let mut tracks = Vec::new();
         let weights: Vec<f32> = cfg.audio.iter().filter_map(|a| a.mix).collect();
         let (mix, mix_tx) = if weights.is_empty() {
@@ -993,7 +1003,7 @@ fn pump(
             return Ok(());
         }
         if let Some(denoiser) = &mut outlet.denoiser {
-            denoiser.process_f32(pcm);
+            denoiser.process(pcm);
         }
         let to = outlet.level.current();
         apply_gain(pcm, gain, to);

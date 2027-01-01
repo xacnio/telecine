@@ -88,7 +88,7 @@ impl Export {
                     let encoder = SoundEncoder::new(codec, SAMPLE_RATE, CHANNELS, kbps)?;
                     let reader = Reader::open(&source)?;
                     reader.select(&[stream])?;
-                    reader.audio_as_pcm(stream, SAMPLE_RATE, CHANNELS)?;
+                    reader.audio_as_float_at(stream, SAMPLE_RATE, CHANNELS)?;
                     Ok((encoder, reader))
                 })();
                 let (encoder, reader) = match setup {
@@ -274,8 +274,8 @@ fn audio_track(
 
     let mut written = 0i64;
     let mut packets: Vec<Packet> = Vec::new();
-    let (mut float, mut limited, mut pcm) = (Vec::new(), Vec::new(), Vec::new());
-    let mut encode = |samples: &[i16], packets: &mut Vec<Packet>| -> Result<()> {
+    let (mut float, mut limited) = (Vec::new(), Vec::new());
+    let mut encode = |samples: &[f32], packets: &mut Vec<Packet>| -> Result<()> {
         let pts = (written as i128 * HNS_PER_SEC as i128 / SAMPLE_RATE as i128) as i64;
         encoder.encode(samples, pts, packets)?;
         written += (samples.len() / channels) as i64;
@@ -293,12 +293,11 @@ fn audio_track(
                 to_float(piece, &mut float);
                 limited.clear();
                 limiter.push(&float, &mut limited);
-                to_pcm(&limited, &mut pcm);
-                encode(&pcm, &mut packets)?;
+                encode(&limited, &mut packets)?;
             }
             None => match piece {
                 Piece::Pcm(samples) => encode(samples, &mut packets)?,
-                Piece::Silence(frames) => encode(&vec![0; frames * channels], &mut packets)?,
+                Piece::Silence(frames) => encode(&vec![0.0; frames * channels], &mut packets)?,
             },
         }
         send(&mut packets)
@@ -306,8 +305,7 @@ fn audio_track(
     if let Some(limiter) = &mut limiter {
         limited.clear();
         limiter.finish(&mut limited);
-        to_pcm(&limited, &mut pcm);
-        encode(&pcm, &mut packets)?;
+        encode(&limited, &mut packets)?;
     }
     encoder.drain(&mut packets)?;
     send(&mut packets)
@@ -315,8 +313,8 @@ fn audio_track(
 
 /// Audio of a cut, in order.
 enum Piece<'a> {
-    /// Interleaved samples.
-    Pcm(&'a [i16]),
+    /// Interleaved samples in -1..1.
+    Pcm(&'a [f32]),
     /// Frames of silence, for a gap in the source.
     Silence(usize),
 }
@@ -324,14 +322,9 @@ enum Piece<'a> {
 fn to_float(piece: Piece, out: &mut Vec<f32>) {
     out.clear();
     match piece {
-        Piece::Pcm(samples) => out.extend(samples.iter().map(|&s| s as f32 / 32768.0)),
+        Piece::Pcm(samples) => out.extend_from_slice(samples),
         Piece::Silence(frames) => out.resize(frames * CHANNELS as usize, 0.0),
     }
-}
-
-fn to_pcm(samples: &[f32], out: &mut Vec<i16>) {
-    out.clear();
-    out.extend(samples.iter().map(|&s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16));
 }
 
 /// Reads the part of the track inside `(start, end)`, with silence for gaps,
@@ -365,7 +358,7 @@ fn read_cut(
             written += gap as i64;
         }
         let pcm = reader::with_data(&decoded.sample, |data| {
-            data.as_chunks::<2>().0.iter().map(|&b| i16::from_le_bytes(b)).collect::<Vec<i16>>()
+            data.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect::<Vec<f32>>()
         })?;
         let count = (pcm.len() / channels) as i64;
         // The part inside the cut, on the output's own sample count so it has no gaps.

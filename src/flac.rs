@@ -223,6 +223,7 @@ pub(crate) fn frame_header(number: u64, block: usize, rate: u32, assignment: u8,
 
 /// A frame of 16-bit samples stored as they are: frame `number` of a
 /// fixed-block stream.
+#[cfg(test)]
 pub(crate) fn verbatim_frame(number: u64, samples: &[i16], channels: u16, rate: u32) -> Vec<u8> {
     let channels = channels.clamp(1, 8);
     let block = samples.len() / channels as usize;

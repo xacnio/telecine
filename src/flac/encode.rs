@@ -1,6 +1,6 @@
 //! FLAC encoding (RFC 9639): fixed predictors of order 0 to 4 and LPC up to
 //! order 12, Rice-coded residuals in partitions, and the stereo coding that
-//! comes out smallest.
+//! the fixed predictors estimate smallest.
 
 use super::{crc16, frame_header};
 use crate::bit_writer::BitWriter;
@@ -22,6 +22,8 @@ pub(crate) struct FlacEncoder {
     samples: u64,
     frame_sizes: (u32, u32),
     md5: Md5,
+    /// The analysis window for frames of its length.
+    window: Vec<f64>,
 }
 
 /// How one channel is coded.
@@ -74,6 +76,7 @@ impl FlacEncoder {
             samples: 0,
             frame_sizes: (u32::MAX, 0),
             md5: Md5::new(),
+            window: Vec::new(),
         })
     }
 
@@ -119,37 +122,39 @@ impl FlacEncoder {
                 c.push(s as i64);
             }
         }
+        if self.window.len() != n {
+            self.window = tukey(n);
+        }
+        let window = &self.window;
+        let bits = self.bits;
         let (assignment, plans) = if self.channels == 2 && n > 1 {
-            let (l, r) = (&channels[0], &channels[1]);
-            let side: Vec<i64> = l.iter().zip(r).map(|(a, b)| a - b).collect();
-            let mid: Vec<i64> = l.iter().zip(r).map(|(a, b)| (a + b) >> 1).collect();
-            let pl = plan(l, self.bits);
-            let pr = plan(r, self.bits);
-            let ps = plan(&side, self.bits + 1);
-            let pm = plan(&mid, self.bits);
-            let costs = [pl.bits + pr.bits, pl.bits + ps.bits, ps.bits + pr.bits, pm.bits + ps.bits];
+            let r = channels.pop().unwrap();
+            let l = channels.pop().unwrap();
+            let side: Vec<i64> = l.iter().zip(&r).map(|(a, b)| a - b).collect();
+            let mid: Vec<i64> = l.iter().zip(&r).map(|(a, b)| (a + b) >> 1).collect();
+            // The pairing is picked by the fixed predictors' estimates; only
+            // its two channels are planned in full.
+            let [el, er, es, em] = [&l, &r, &side, &mid].map(|c| best_fixed(c));
+            let costs = [el.1 + er.1, el.1 + es.1, es.1 + er.1, em.1 + es.1];
             let best = (0..4).min_by_key(|&i| costs[i]).unwrap();
-            let (data, plans) = match best {
-                0 => ((1, [l.clone(), r.clone()]), [(pl, self.bits), (pr, self.bits)]),
-                1 => ((8, [l.clone(), side.clone()]), [(pl, self.bits), (ps, self.bits + 1)]),
-                2 => ((9, [side.clone(), r.clone()]), [(ps, self.bits + 1), (pr, self.bits)]),
-                _ => ((10, [mid, side]), [(pm, self.bits), (ps, self.bits + 1)]),
+            let (assignment, pair) = match best {
+                0 => (1, [(l, bits, el.0), (r, bits, er.0)]),
+                1 => (8, [(l, bits, el.0), (side, bits + 1, es.0)]),
+                2 => (9, [(side, bits + 1, es.0), (r, bits, er.0)]),
+                _ => (10, [(mid, bits, em.0), (side, bits + 1, es.0)]),
             };
-            let (assignment, data) = data;
-            (assignment, data.into_iter().zip(plans).map(|(d, (p, b))| (d, p, b)).collect::<Vec<_>>())
+            (assignment, pair.into_iter().map(|(c, b, fixed)| (plan(&c, b, window, fixed), c, b)).collect::<Vec<_>>())
         } else {
             let assignment = self.channels as u8 - 1;
-            (assignment, channels.into_iter().map(|c| {
-                let p = plan(&c, self.bits);
-                (c, p, self.bits)
-            }).collect())
+            let plans = channels.into_iter().map(|c| (plan(&c, bits, window, best_fixed(&c).0), c, bits));
+            (assignment, plans.collect())
         };
 
         let mut w = BitWriter::new();
         for &b in &frame_header(self.frames, n, self.rate, assignment, self.bits) {
             w.put(b as u32, 8);
         }
-        for (data, plan, bits) in &plans {
+        for (plan, data, bits) in &plans {
             write_subframe(&mut w, data, plan, *bits);
         }
         let mut out = w.finish();
@@ -164,8 +169,10 @@ impl FlacEncoder {
     }
 }
 
-/// The cheapest coding of one channel of `bits`-bit samples.
-fn plan(samples: &[i64], bits: u32) -> Plan {
+/// The cheapest coding of one channel of `bits`-bit samples, among the
+/// fixed predictor of order `fixed_order` and the LPC order the prediction
+/// error points to.
+fn plan(samples: &[i64], bits: u32, window: &[f64], fixed_order: usize) -> Plan {
     let n = samples.len();
     let verbatim = Plan { kind: Kind::Verbatim, wasted: 0, residual: Vec::new(), rice: Rice::default(), bits: 8 + n as u64 * bits as u64 };
     if n == 0 {
@@ -188,38 +195,36 @@ fn plan(samples: &[i64], bits: u32) -> Plan {
     let mut best = Plan { bits: header + n as u64 * bits as u64, wasted, ..verbatim };
 
     let mut consider = |kind: Kind, order: usize, residual: Vec<i64>, extra: u64| {
-        if residual.iter().any(|&r| r < i32::MIN as i64 || r > i32::MAX as i64) {
-            return;
-        }
-        let rice = rice(&residual, n, order);
-        let cost = header + order as u64 * bits as u64 + extra + rice_bits(&residual, n, order, &rice);
+        let Some((cost, rice)) = rice(&residual, n, order) else { return };
+        let cost = header + order as u64 * bits as u64 + extra + cost;
         if cost < best.bits {
             best = Plan { kind, wasted, residual, rice, bits: cost };
         }
     };
 
-    for order in 0..=4.min(n - 1) {
-        let residual: Vec<i64> = (order..n)
-            .map(|i| match order {
-                0 => x[i],
-                1 => x[i] - x[i - 1],
-                2 => x[i] - 2 * x[i - 1] + x[i - 2],
-                3 => x[i] - 3 * x[i - 1] + 3 * x[i - 2] - x[i - 3],
-                _ => x[i] - 4 * x[i - 1] + 6 * x[i - 2] - 4 * x[i - 3] + x[i - 4],
-            })
-            .collect();
-        consider(Kind::Fixed(order), order, residual, 0);
-    }
+    let order = fixed_order.min(n - 1);
+    let residual: Vec<i64> = (order..n).map(|i| fixed(x, i, order)).collect();
+    consider(Kind::Fixed(order), order, residual, 0);
 
     let max_order = MAX_LPC.min(n.saturating_sub(1));
     if max_order > 0 && n >= 32 {
-        let lpcs = levinson(x, max_order);
-        for (order, coefs) in lpcs.iter().enumerate().map(|(i, c)| (i + 1, c)) {
-            let Some((q, shift)) = quantize(coefs) else { continue };
-            let residual: Vec<i64> = (order..n)
-                .map(|i| {
-                    let sum: i64 = q.iter().enumerate().map(|(j, &c)| c as i64 * x[i - 1 - j]).sum();
-                    x[i] - (sum >> shift)
+        let (lpcs, errors) = levinson(x, max_order, window);
+        // Bits per residual sample follow the log of the error left: half a
+        // bit less for each halving of its energy.
+        let energy: f64 = window.iter().map(|w| w * w).sum();
+        let cost = |order: usize, error: f64| {
+            let residual = (n - order) as f64 * 0.5 * (error / energy).max(1.0).log2();
+            residual + (order as u32 * (bits + PRECISION)) as f64
+        };
+        let chosen = (1..=errors.len()).min_by(|&a, &b| cost(a, errors[a - 1]).total_cmp(&cost(b, errors[b - 1])));
+        if let Some(order) = chosen
+            && let Some((q, shift)) = quantize(&lpcs[order - 1])
+        {
+            let residual: Vec<i64> = x
+                .windows(order + 1)
+                .map(|w| {
+                    let sum: i64 = w[..order].iter().rev().zip(&q).map(|(&s, &c)| c as i64 * s).sum();
+                    w[order] - (sum >> shift)
                 })
                 .collect();
             let extra = 4 + 5 + order as u64 * PRECISION as u64;
@@ -229,26 +234,82 @@ fn plan(samples: &[i64], bits: u32) -> Plan {
     best
 }
 
-/// Coefficients of every order up to `max`, from the autocorrelation of the
-/// signal under a Tukey window.
-fn levinson(x: &[i64], max: usize) -> Vec<Vec<f64>> {
+/// Residual `i` of the fixed predictor of `order`.
+fn fixed(x: &[i64], i: usize, order: usize) -> i64 {
+    match order {
+        0 => x[i],
+        1 => x[i] - x[i - 1],
+        2 => x[i] - 2 * x[i - 1] + x[i - 2],
+        3 => x[i] - 3 * x[i - 1] + 3 * x[i - 2] - x[i - 3],
+        _ => x[i] - 4 * x[i - 1] + 6 * x[i - 2] - 4 * x[i - 3] + x[i - 4],
+    }
+}
+
+/// The fixed predictor order whose residual Rice codes smallest, and its
+/// estimated bits. All five orders are measured in one pass.
+fn best_fixed(x: &[i64]) -> (usize, u64) {
     let n = x.len();
-    let taper = n / 4;
-    let window = |i: usize| -> f64 {
-        let edge = i.min(n - 1 - i);
-        if edge >= taper || taper == 0 {
-            1.0
+    if n < 2 {
+        return (0, 0);
+    }
+    let top = 4.min(n - 1);
+    let level = partition_order(n, top);
+    let size = n >> level;
+    let mut sums = vec![[0u64; 5]; 1 << level];
+    for (p, part) in sums.iter_mut().enumerate() {
+        let span = (p * size).max(top)..(p + 1) * size;
+        if top == 4 {
+            for w in x[span.start - 4..span.end].windows(5) {
+                let &[e, d, c, b, a] = w else { unreachable!() };
+                part[0] += zigzag(a);
+                part[1] += zigzag(a - b);
+                part[2] += zigzag(a - 2 * b + c);
+                part[3] += zigzag(a - 3 * b + 3 * c - d);
+                part[4] += zigzag(a - 4 * b + 6 * c - 4 * d + e);
+            }
         } else {
-            0.5 - 0.5 * (std::f64::consts::PI * edge as f64 / taper as f64).cos()
+            for i in span {
+                for (order, sum) in part.iter_mut().enumerate().take(top + 1) {
+                    *sum += zigzag(fixed(x, i, order));
+                }
+            }
         }
-    };
-    let w: Vec<f64> = x.iter().enumerate().map(|(i, &s)| s as f64 * window(i)).collect();
-    let r: Vec<f64> = (0..=max).map(|lag| w[lag..].iter().zip(&w).map(|(a, b)| a * b).sum()).collect();
+    }
+    let mut counts = vec![size as u64; 1 << level];
+    counts[0] -= top as u64;
+    (0..=top)
+        .map(|order| (order, partitions(sums.iter().map(|s| s[order]).collect(), counts.clone(), level).0))
+        .min_by_key(|&(_, cost)| cost)
+        .unwrap()
+}
+
+/// A Tukey window over `n` samples, a quarter tapered at each end.
+fn tukey(n: usize) -> Vec<f64> {
+    let taper = n / 4;
+    (0..n)
+        .map(|i| {
+            let edge = i.min(n - 1 - i);
+            if edge >= taper || taper == 0 {
+                1.0
+            } else {
+                0.5 - 0.5 * (std::f64::consts::PI * edge as f64 / taper as f64).cos()
+            }
+        })
+        .collect()
+}
+
+/// Coefficients of every order up to `max`, and the prediction error left
+/// at each, from the autocorrelation of the windowed signal.
+fn levinson(x: &[i64], max: usize, window: &[f64]) -> (Vec<Vec<f64>>, Vec<f64>) {
+    let w: Vec<f64> = x.iter().zip(window).map(|(&s, &w)| s as f64 * w).collect();
+    let r: Vec<f64> = (0..=max).map(|lag| dot(&w[lag..], &w)).collect();
     let mut out = Vec::with_capacity(max);
+    let mut errors = Vec::with_capacity(max);
     if r[0] <= 0.0 {
-        return out;
+        return (out, errors);
     }
     let mut a = vec![0f64; max];
+    let mut prev = vec![0f64; max];
     let mut err = r[0] * (1.0 + 1e-9);
     for i in 0..max {
         let mut k = r[i + 1];
@@ -256,18 +317,33 @@ fn levinson(x: &[i64], max: usize) -> Vec<Vec<f64>> {
             k -= a[j] * r[i - j];
         }
         k /= err;
-        let prev = a.clone();
+        prev.copy_from_slice(&a);
         a[i] = k;
         for j in 0..i {
             a[j] = prev[j] - k * prev[i - 1 - j];
         }
         err *= 1.0 - k * k;
         out.push(a[..=i].to_vec());
+        errors.push(err.max(0.0));
         if err <= 0.0 {
             break;
         }
     }
-    out
+    (out, errors)
+}
+
+/// The dot product of `a` and the start of `b`, in four lanes so it
+/// vectorizes.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let mut lanes = [0f64; 4];
+    let (chunks, rest) = a.as_chunks::<4>();
+    for (c, d) in chunks.iter().zip(b.as_chunks::<4>().0) {
+        for k in 0..4 {
+            lanes[k] += c[k] * d[k];
+        }
+    }
+    let tail: f64 = rest.iter().zip(&b[chunks.len() * 4..]).map(|(x, y)| x * y).sum();
+    lanes.iter().sum::<f64>() + tail
 }
 
 /// Coefficients as `PRECISION`-bit integers and the shift that scales them.
@@ -298,29 +374,50 @@ fn zigzag(r: i64) -> u64 {
     ((r << 1) ^ (r >> 63)) as u64
 }
 
-/// Partition order and parameters for a residual of `n - order` values.
-fn rice(residual: &[i64], n: usize, order: usize) -> Rice {
+/// The finest partition order for `n` samples after `order` warm-up ones.
+fn partition_order(n: usize, order: usize) -> u32 {
     let mut top = 0;
     while top < MAX_PARTITION_ORDER && n.is_multiple_of(1 << (top + 1)) && (n >> (top + 1)) > order {
         top += 1;
     }
+    top
+}
+
+/// Partition order and parameters for a residual of `n - order` values, and
+/// the bits of the residual section, estimated; `None` when a value is out
+/// of the 32-bit range FLAC allows.
+fn rice(residual: &[i64], n: usize, order: usize) -> Option<(u64, Rice)> {
+    let top = partition_order(n, order);
     // Sums of the finest partitions, merged for the coarser orders.
-    let parts = 1usize << top;
     let size = n >> top;
-    let mut sums = vec![0u64; parts];
-    let mut counts = vec![0usize; parts];
-    for (i, &r) in residual.iter().enumerate() {
-        let p = (i + order) / size;
-        sums[p] += zigzag(r);
-        counts[p] += 1;
+    let mut sums = vec![0u64; 1 << top];
+    let mut counts = vec![size as u64; 1 << top];
+    counts[0] -= order as u64;
+    let mut at = 0;
+    for (p, sum) in sums.iter_mut().enumerate() {
+        let count = counts[p] as usize;
+        for &r in &residual[at..at + count] {
+            if r < i32::MIN as i64 || r > i32::MAX as i64 {
+                return None;
+            }
+            *sum += zigzag(r);
+        }
+        at += count;
     }
+    let (cost, rice) = partitions(sums, counts, top);
+    Some((6 + cost, rice))
+}
+
+/// The cheapest partition order up to `top` for residuals whose finest
+/// partitions sum to `sums`, with its estimated bits.
+fn partitions(mut sums: Vec<u64>, mut counts: Vec<u64>, top: u32) -> (u64, Rice) {
     let mut best: Option<(u64, Rice)> = None;
     let mut level = top;
     loop {
         let mut cost = 0u64;
         let mut params = Vec::with_capacity(sums.len());
         for (&sum, &count) in sums.iter().zip(&counts) {
-            let (k, bits) = param(sum, count as u64);
+            let (k, bits) = param(sum, count);
             params.push(k);
             cost += bits;
         }
@@ -336,7 +433,7 @@ fn rice(residual: &[i64], n: usize, order: usize) -> Rice {
         counts = counts.chunks(2).map(|c| c[0] + c[1]).collect();
         level -= 1;
     }
-    best.unwrap().1
+    best.unwrap()
 }
 
 /// The Rice parameter for `count` values summing to `sum`, and the bits it
@@ -355,17 +452,6 @@ fn param(sum: u64, count: u64) -> (u32, u64) {
         }
     }
     best
-}
-
-/// Exact bits of the residual section with these parameters.
-fn rice_bits(residual: &[i64], n: usize, order: usize, rice: &Rice) -> u64 {
-    let size = n >> rice.order;
-    let mut bits = 6 + rice.params.len() as u64 * if rice.wide { 5 } else { 4 };
-    for (i, &r) in residual.iter().enumerate() {
-        let k = rice.params[(i + order) / size];
-        bits += (zigzag(r) >> k) + 1 + k as u64;
-    }
-    bits
 }
 
 fn write_subframe(w: &mut BitWriter, samples: &[i64], plan: &Plan, bits: u32) {
@@ -441,11 +527,18 @@ pub(crate) struct Md5 {
     state: [u32; 4],
     buffer: Vec<u8>,
     length: u64,
+    /// RFC 1321's table T: the sines of 1 to 64.
+    table: [u32; 64],
 }
 
 impl Md5 {
     pub(crate) fn new() -> Self {
-        Self { state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476], buffer: Vec::with_capacity(64), length: 0 }
+        Self {
+            state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
+            buffer: Vec::with_capacity(64),
+            length: 0,
+            table: std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32),
+        }
     }
 
     pub(crate) fn update(&mut self, mut data: &[u8]) {
@@ -487,22 +580,33 @@ impl Md5 {
     fn block(&mut self, block: &[u8; 64]) {
         const SHIFTS: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
         let m: [u32; 16] = std::array::from_fn(|i| u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap()));
-        let [mut a, mut b, mut c, mut d] = self.state;
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            // The sines of RFC 1321's table T.
-            let t = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
-            let rotated = a.wrapping_add(f).wrapping_add(t).wrapping_add(m[g]).rotate_left(SHIFTS[i / 16 * 4 + i % 4]);
-            (a, d, c) = (d, c, b);
-            b = b.wrapping_add(rotated);
+        let t = &self.table;
+        let mut s = self.state;
+        // Each round in a loop of its own, so the compiler unrolls it.
+        let step = |s: &mut [u32; 4], i: usize, f: u32, g: usize| {
+            let [a, b, c, d] = *s;
+            let sum = a.wrapping_add(f).wrapping_add(t[i]).wrapping_add(m[g]);
+            let rotated = sum.rotate_left(SHIFTS[i / 16 * 4 + i % 4]);
+            *s = [d, b.wrapping_add(rotated), b, c];
+        };
+        for i in 0..16 {
+            let [_, b, c, d] = s;
+            step(&mut s, i, (b & c) | (!b & d), i);
         }
-        for (s, v) in self.state.iter_mut().zip([a, b, c, d]) {
-            *s = s.wrapping_add(v);
+        for i in 16..32 {
+            let [_, b, c, d] = s;
+            step(&mut s, i, (d & b) | (!d & c), (5 * i + 1) % 16);
+        }
+        for i in 32..48 {
+            let [_, b, c, d] = s;
+            step(&mut s, i, b ^ c ^ d, (3 * i + 5) % 16);
+        }
+        for i in 48..64 {
+            let [_, b, c, d] = s;
+            step(&mut s, i, c ^ (b | !d), (7 * i) % 16);
+        }
+        for (state, v) in self.state.iter_mut().zip(s) {
+            *state = state.wrapping_add(v);
         }
     }
 }

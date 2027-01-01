@@ -24,10 +24,10 @@ enum Backend {
     #[cfg(target_os = "macos")]
     Toolbox(crate::macos::sound::AacEncoder),
     Mp3(Box<Mp3Encoder>),
-    /// Samples wait for a whole block.
-    Flac { encoder: FlacEncoder, pcm: Vec<i32> },
+    /// Samples wait for a whole block, at `scale` to the sample size.
+    Flac { encoder: Box<FlacEncoder>, pcm: Vec<i32>, scale: f32 },
     #[cfg(feature = "opus")]
-    Opus { encoder: OpusEncoder, pending: Vec<i16>, lookahead: u32 },
+    Opus { encoder: OpusEncoder, pending: Vec<f32>, lookahead: u32 },
 }
 
 /// An encoder for one track, like Windows' `encode::sound::SoundEncoder`.
@@ -49,9 +49,18 @@ pub(crate) struct SoundEncoder {
     frames: Vec<Vec<u8>>,
 }
 
+/// Bits per sample of FLAC unless asked otherwise: the float sound loses nothing.
+pub(crate) const FLAC_BITS: u32 = 24;
+
 impl SoundEncoder {
     pub fn new(codec: AudioCodec, sample_rate: u32, channels: u32, bitrate_kbps: u32) -> Result<Self> {
+        Self::with_bits(codec, sample_rate, channels, bitrate_kbps, FLAC_BITS)
+    }
+
+    /// The same with FLAC samples of `bits`, 16 or 24; other codecs ignore it.
+    pub fn with_bits(codec: AudioCodec, sample_rate: u32, channels: u32, bitrate_kbps: u32, bits: u32) -> Result<Self> {
         let unsupported = |why: &str| Error::Unsupported(format!("{codec:?} at {sample_rate} Hz, {channels} channels: {why}"));
+        let flac_bits = bits;
         let bits = bitrate_kbps * 1000;
         let (backend, bitrate, frame, delay) = match codec {
             AudioCodec::Aac => {
@@ -78,8 +87,10 @@ impl SoundEncoder {
                 (Backend::Mp3(Box::new(encoder)), bitrate, frame, mp3::DELAY)
             }
             AudioCodec::Flac => {
-                let encoder = FlacEncoder::new(sample_rate, channels, 16, crate::flac::encode::BLOCK).map_err(unsupported)?;
-                (Backend::Flac { encoder, pcm: Vec::new() }, 0, crate::flac::encode::BLOCK as u32, 0)
+                let block = crate::flac::encode::BLOCK;
+                let encoder = FlacEncoder::new(sample_rate, channels, flac_bits, block).map_err(unsupported)?;
+                let scale = (1u32 << (flac_bits - 1)) as f32;
+                (Backend::Flac { encoder: Box::new(encoder), pcm: Vec::new(), scale }, 0, block as u32, 0)
             }
             #[cfg(feature = "opus")]
             AudioCodec::Opus => {
@@ -137,29 +148,13 @@ impl SoundEncoder {
         }
     }
 
-    /// Encodes interleaved PCM starting at `pts` (100 ns) and appends
-    /// finished packets.
-    pub fn encode(&mut self, pcm: &[i16], pts: i64, out: &mut Vec<Packet>) -> Result<()> {
+    /// Encodes interleaved samples in -1..1 starting at `pts` (100 ns) and
+    /// appends finished packets.
+    pub fn encode(&mut self, pcm: &[f32], pts: i64, out: &mut Vec<Packet>) -> Result<()> {
         if pcm.is_empty() {
             return Ok(());
         }
         self.start.get_or_insert(pts);
-        match &mut self.backend {
-            Backend::Flac { pcm: pending, .. } => pending.extend(pcm.iter().map(|&s| s as i32)),
-            #[cfg(feature = "opus")]
-            Backend::Opus { pending, .. } => pending.extend_from_slice(pcm),
-            _ => {
-                let floats: Vec<f32> = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
-                return self.encode_float(&floats, out);
-            }
-        }
-        self.run(false, out)
-    }
-
-    /// Encodes interleaved samples in -1..1.
-    fn encode_float(&mut self, pcm: &[f32], out: &mut Vec<Packet>) -> Result<()> {
-        self.start.get_or_insert(0);
-        let to_int = |s: f32| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
         match &mut self.backend {
             Backend::Aac(encoder) => encoder.encode(pcm, &mut self.frames),
             #[cfg(target_os = "macos")]
@@ -174,9 +169,13 @@ impl SoundEncoder {
                 return Ok(());
             }
             Backend::Mp3(encoder) => encoder.encode(pcm, &mut self.frames),
-            Backend::Flac { pcm: pending, .. } => pending.extend(pcm.iter().map(|&s| to_int(s) as i32)),
+            // Rounded without dither, as the other paths to integer samples.
+            Backend::Flac { pcm: pending, scale, .. } => {
+                let scale = *scale;
+                pending.extend(pcm.iter().map(|&s| (s * scale).round().clamp(-scale, scale - 1.0) as i32));
+            }
             #[cfg(feature = "opus")]
-            Backend::Opus { pending, .. } => pending.extend(pcm.iter().map(|&s| to_int(s))),
+            Backend::Opus { pending, .. } => pending.extend(pcm.iter().map(|&s| s.clamp(-1.0, 1.0))),
         }
         self.run(false, out)
     }
@@ -209,7 +208,7 @@ impl SoundEncoder {
     fn run(&mut self, end: bool, out: &mut Vec<Packet>) -> Result<()> {
         let channels = self.channels as usize;
         match &mut self.backend {
-            Backend::Flac { encoder, pcm } => {
+            Backend::Flac { encoder, pcm, .. } => {
                 let block = encoder.block() * channels;
                 let mut used = 0;
                 while pcm.len() - used >= block || (end && used < pcm.len()) {
@@ -223,7 +222,7 @@ impl SoundEncoder {
             Backend::Opus { encoder, pending, .. } => {
                 let size = OPUS_FRAME * channels;
                 if end && !pending.is_empty() {
-                    pending.resize(pending.len().div_ceil(size) * size, 0);
+                    pending.resize(pending.len().div_ceil(size) * size, 0.0);
                 }
                 let mut used = 0;
                 while pending.len() - used >= size {
@@ -248,10 +247,7 @@ impl SoundEncoder {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl crate::session::SoundEncoder for SoundEncoder {
     fn encode(&mut self, pcm: &[f32], out: &mut Vec<Packet>) -> Result<()> {
-        if pcm.is_empty() {
-            return Ok(());
-        }
-        self.encode_float(pcm, out)
+        Self::encode(self, pcm, 0, out)
     }
 
     fn finish(&mut self, out: &mut Vec<Packet>) -> Result<()> {
@@ -269,7 +265,6 @@ mod tests {
     #[test]
     fn every_codec_plays_back() {
         let pcm = stereo("music", 48_000, 1.0);
-        let ints: Vec<i16> = pcm.iter().map(|&s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16).collect();
         let mut codecs = vec![AudioCodec::Aac, AudioCodec::Mp3, AudioCodec::Flac];
         if cfg!(feature = "opus") {
             codecs.push(AudioCodec::Opus);
@@ -278,7 +273,7 @@ mod tests {
             let mut encoder = SoundEncoder::new(codec, 48_000, 2, 192).unwrap();
             let mut packets = Vec::new();
             let mut fed = 0i64;
-            for chunk in ints.chunks(1000) {
+            for chunk in pcm.chunks(1000) {
                 encoder.encode(chunk, 5_000_000 + fed * HNS_PER_SEC / 48_000, &mut packets).unwrap();
                 fed += chunk.len() as i64 / 2;
             }
@@ -312,16 +307,49 @@ mod tests {
                 _ => encoder.delay as usize,
             };
             let quality = snr(&pcm, &decoded, delay, 2);
-            // FLAC is exact to 16 bits.
-            let least = if codec == AudioCodec::Flac { 80.0 } else { 15.0 };
+            // FLAC is exact to 24 bits.
+            let least = if codec == AudioCodec::Flac { 130.0 } else { 15.0 };
             assert!(quality > least, "{codec:?}: {quality:.1} dB");
+        }
+    }
+
+    /// FLAC keeps what the float sound holds at 24 bits, rounds it at 16.
+    #[test]
+    fn flac_at_16_and_24_bits() {
+        let pcm = stereo("tone", 48_000, 0.5);
+        for (bits, least, most) in [(16, 85.0, 100.0), (24, 135.0, 160.0)] {
+            let mut encoder = SoundEncoder::with_bits(AudioCodec::Flac, 48_000, 2, 0, bits).unwrap();
+            let mut packets = Vec::new();
+            for (i, chunk) in pcm.chunks(960).enumerate() {
+                encoder.encode(chunk, i as i64 * 480 * HNS_PER_SEC / 48_000, &mut packets).unwrap();
+            }
+            encoder.drain(&mut packets).unwrap();
+            assert_eq!(crate::flac::StreamInfo::parse(&encoder.config()).unwrap().bits, bits);
+            let track = Track {
+                id: 0,
+                kind: TrackKind::Audio { codec: AudioCodec::Flac, sample_rate: 48_000, channels: 2 },
+                config: encoder.config(),
+                language: None,
+                audio_start: None,
+                audio_end: None,
+            };
+            let mut decoder = AudioDecoder::for_track(&track, None).unwrap();
+            let mut decoded = Vec::new();
+            for packet in &packets {
+                decoder.decode(&packet.data, packet.pts).unwrap();
+                while let Some(frame) = decoder.receive() {
+                    decoded.extend_from_slice(&frame.samples);
+                }
+            }
+            assert_eq!(decoded.len(), pcm.len());
+            let quality = snr(&pcm, &decoded, 0, 2);
+            assert!((least..most).contains(&quality), "{bits} bits: {quality:.1} dB");
         }
     }
 
     #[test]
     fn he_aac_tracks() {
         let pcm = stereo("noise", 48_000, 1.0);
-        let ints: Vec<i16> = pcm.iter().map(|&s| (s * 32768.0).round() as i16).collect();
         for codec in [AudioCodec::HeAac, AudioCodec::HeAacV2] {
             let mut encoder = SoundEncoder::new(codec, 48_000, 2, 32).unwrap();
             // The track is AAC at the output rate, 2048 samples a frame.
@@ -329,7 +357,7 @@ mod tests {
             assert_eq!((track.codec, track.sample_rate, track.frame, track.delay), (AudioCodec::Aac, 48_000, 2048, 3585));
             assert!(crate::aac::sbr_config(&track.config));
             let mut packets = Vec::new();
-            encoder.encode(&ints, 0, &mut packets).unwrap();
+            encoder.encode(&pcm, 0, &mut packets).unwrap();
             encoder.drain(&mut packets).unwrap();
             assert!(packets.windows(2).all(|w| (w[1].pts - w[0].pts - 2048 * HNS_PER_SEC / 48_000).abs() <= 1), "{codec:?}");
             // Every input sample is out after the delay.

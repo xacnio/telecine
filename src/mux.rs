@@ -410,7 +410,9 @@ impl Writer<'_> {
             b.u16(1);
             b.zeros(8);
             b.u16(audio.channels as u16);
-            b.u16(16);
+            // FLAC's sample size as its STREAMINFO says.
+            let flac = (audio.codec == AudioCodec::Flac).then(|| crate::flac::StreamInfo::parse(&audio.config));
+            b.u16(flac.flatten().map_or(16, |info| info.bits) as u16);
             b.u32(0);
             b.u32(audio.sample_rate << 16);
             match audio.codec {

@@ -41,8 +41,9 @@ fn end_of<R: std::io::Read>(demuxer: &Demuxer<R>, id: u32) -> Option<i64> {
 /// Saves audio track `track` (0 for the first) of `source` as WAV, FLAC, AAC
 /// (ADTS) or MP3, by `target`'s extension. A track already in that format is
 /// copied; other tracks are decoded, to 16-bit WAV (24-bit from 24-bit FLAC),
-/// or encoded again: as 16-bit FLAC, or as AAC or MP3 at 192 kbit/s, 44.1 or
-/// 48 kHz and at most two channels.
+/// or encoded again: as FLAC, 16-bit from 16-bit or smaller samples and
+/// 24-bit from anything else (lossy codecs, float and deeper PCM), or as AAC
+/// or MP3 at 192 kbit/s, 44.1 or 48 kHz and at most two channels.
 pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Path>) -> Result<AudioStats> {
     let target = target.as_ref();
     let (format, flac) = match target.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
@@ -137,7 +138,7 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
                     _ => None,
                 };
                 (stats.sample_rate, stats.channels) = (rate, count);
-                let (mut packets, mut pcm, mut fed) = (Vec::new(), Vec::new(), 0u64);
+                let (mut packets, mut fed) = (Vec::new(), 0u64);
                 let mut mp3: Option<Option<Mp3Header>> = None;
                 let mut write = |packets: &mut Vec<Packet>, out: &mut BufWriter<File>| -> Result<()> {
                     for packet in packets.drain(..) {
@@ -157,9 +158,8 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
                 };
                 let mut feed = |decoder: &mut AudioDecoder, encoder: &mut SoundEncoder, out: &mut BufWriter<File>| -> Result<()> {
                     while let Some(frame) = decoder.receive() {
-                        pcm.clear();
-                        pcm.extend(frame.samples.iter().map(|&s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16));
-                        encoder.encode(&pcm, (fed as i128 * HNS_PER_SEC as i128 / rate as i128) as i64, &mut packets)?;
+                        let pts = (fed as i128 * HNS_PER_SEC as i128 / rate as i128) as i64;
+                        encoder.encode(&frame.samples, pts, &mut packets)?;
                         fed += frame.len() as u64;
                         write(&mut packets, out)?;
                     }
@@ -191,9 +191,10 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
                 let deep = codec == AudioCodec::Flac && StreamInfo::parse(&info.config).is_some_and(|i| i.bits > 16) && !flac;
                 let bits = if deep { 24 } else { 16 };
                 let mut sink = if flac {
-                    let encoder = SoundEncoder::new(AudioCodec::Flac, rate, count as u32, 0)?;
+                    let depth = source_bits(codec, &info.config);
+                    let encoder = SoundEncoder::with_bits(AudioCodec::Flac, rate, count as u32, 0, depth)?;
                     let header = FlacHeader::write(&mut out, &encoder.config())?;
-                    Sink::Flac { encoder: Box::new(encoder), header, packets: Vec::new(), pcm: Vec::new(), fed: 0, written: 0 }
+                    Sink::Flac { encoder: Box::new(encoder), header, packets: Vec::new(), fed: 0 }
                 } else {
                     Sink::Wav { header: WavHeader::write(&mut out, rate, count, bits, false)?, bytes: 0, buffer: Vec::new() }
                 };
@@ -227,11 +228,22 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
     result
 }
 
+/// The FLAC sample size that keeps what a track of `codec` holds: 16 bits for
+/// 16-bit or smaller integer samples, 24 for the rest.
+fn source_bits(codec: AudioCodec, config: &[u8]) -> u32 {
+    let bits = match codec {
+        AudioCodec::Flac => StreamInfo::parse(config).map(|i| i.bits),
+        AudioCodec::Alac => crate::alac::AlacConfig::parse(config).map(|c| c.bit_depth as u32),
+        AudioCodec::Pcm => pcm_format(config).and_then(|(bits, float)| (!float).then_some(bits)),
+        _ => None,
+    };
+    if bits.is_some_and(|b| b <= 16) { 16 } else { 24 }
+}
+
 enum Sink {
     Wav { header: WavHeader, bytes: u64, buffer: Vec<u8> },
-    /// The encoder gets whole blocks only; the rest waits in `pcm` and the
-    /// end goes in a frame of its own, so no silence is added.
-    Flac { encoder: Box<SoundEncoder>, header: FlacHeader, packets: Vec<Packet>, pcm: Vec<i16>, fed: u64, written: u64 },
+    /// The last frame is shorter, so no silence is added.
+    Flac { encoder: Box<SoundEncoder>, header: FlacHeader, packets: Vec<Packet>, fed: u64 },
 }
 
 impl Sink {
@@ -250,16 +262,10 @@ impl Sink {
                 out.write_all(buffer).map_err(Error::Io)?;
                 *bytes += buffer.len() as u64;
             }
-            Self::Flac { encoder, header, packets, pcm, fed, written } => {
-                pcm.extend(samples.iter().map(|&s| to_int(s, 32768.0) as i16));
-                let block = header.info.min_block.max(1) as usize * channels.max(1) as usize;
-                let whole = pcm.len() - pcm.len() % block;
-                if whole > 0 {
-                    encoder.encode(&pcm[..whole], (*fed as i128 * HNS_PER_SEC as i128 / rate as i128) as i64, packets)?;
-                    *fed += (whole / channels.max(1) as usize) as u64;
-                    pcm.drain(..whole);
-                }
-                Self::write_frames(out, packets, written, *fed / header.info.min_block.max(1) as u64)?;
+            Self::Flac { encoder, packets, fed, .. } => {
+                encoder.encode(samples, (*fed as i128 * HNS_PER_SEC as i128 / rate as i128) as i64, packets)?;
+                *fed += (samples.len() / channels.max(1) as usize) as u64;
+                Self::write_frames(out, packets)?;
             }
         }
         Ok(())
@@ -268,27 +274,19 @@ impl Sink {
     fn finish(self, out: &mut BufWriter<File>, samples: u64) -> Result<()> {
         match self {
             Self::Wav { header, bytes, .. } => header.finish(out, bytes),
-            Self::Flac { mut encoder, header, mut packets, pcm, fed, mut written, .. } => {
+            Self::Flac { mut encoder, mut header, mut packets, .. } => {
                 encoder.drain(&mut packets)?;
-                let blocks = fed / header.info.min_block.max(1) as u64;
-                Self::write_frames(out, &mut packets, &mut written, blocks)?;
-                if !pcm.is_empty() {
-                    let channels = header.info.channels;
-                    out.write_all(&crate::flac::verbatim_frame(written, &pcm, channels, header.info.rate)).map_err(Error::Io)?;
-                }
+                Self::write_frames(out, &mut packets)?;
+                // The encoder's STREAMINFO now has the frame sizes and MD5 too.
+                header.body = encoder.config();
                 header.finish(out, samples)
             }
         }
     }
 
-    /// Writes the encoder's frames, up to `blocks` in all: it may give one
-    /// more after the end.
-    fn write_frames(out: &mut BufWriter<File>, packets: &mut Vec<Packet>, written: &mut u64, blocks: u64) -> Result<()> {
+    fn write_frames(out: &mut BufWriter<File>, packets: &mut Vec<Packet>) -> Result<()> {
         for packet in packets.drain(..) {
-            if *written < blocks {
-                out.write_all(&packet.data).map_err(Error::Io)?;
-                *written += 1;
-            }
+            out.write_all(&packet.data).map_err(Error::Io)?;
         }
         Ok(())
     }
@@ -498,11 +496,59 @@ impl FlacHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_signals::{lag, stereo};
+    use crate::test_signals::{lag, snr, stereo};
 
     fn read_wav(path: &Path) -> Vec<f32> {
         let bytes = std::fs::read(path).unwrap();
         bytes[WavHeader::LENGTH as usize..].as_chunks::<2>().0.iter().map(|&s| i16::from_le_bytes(s) as f32 / 32768.0).collect()
+    }
+
+    /// FLAC from float keeps 24 bits; from 16-bit PCM it stays 16-bit and exact.
+    #[test]
+    fn flac_keeps_the_depth() {
+        let dir = std::env::temp_dir().join(format!("telecine-depth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pcm = stereo("tone", 48_000, 0.7);
+        let short: Vec<f32> = pcm.iter().map(|&s| (s * 32768.0).round() / 32768.0).collect();
+        for (name, float, bits, least) in [("float.wav", true, 24, 135.0), ("short.wav", false, 16, 150.0)] {
+            let reference = if float { &pcm } else { &short };
+            let source = dir.join(name);
+            {
+                let mut out = BufWriter::new(File::create(&source).unwrap());
+                let header = WavHeader::write(&mut out, 48_000, 2, if float { 32 } else { 16 }, float).unwrap();
+                let bytes: Vec<u8> = if float {
+                    pcm.iter().flat_map(|s| s.to_le_bytes()).collect()
+                } else {
+                    short.iter().flat_map(|&s| ((s * 32768.0) as i16).to_le_bytes()).collect()
+                };
+                out.write_all(&bytes).unwrap();
+                header.finish(&mut out, bytes.len() as u64).unwrap();
+                out.flush().unwrap();
+            }
+            let flac = dir.join("out.flac");
+            let stats = save_audio(&source, 0, &flac).unwrap();
+            assert_eq!(stats.samples, pcm.len() as u64 / 2);
+            let file = std::fs::read(&flac).unwrap();
+            let info = StreamInfo::parse(&file).unwrap();
+            assert_eq!((info.bits, info.samples), (bits, stats.samples), "{name}");
+            // Decoded again, it holds as many bits as it says.
+            let wav = dir.join("back.wav");
+            save_audio(&flac, 0, &wav).unwrap();
+            let back: Vec<f32> = if bits == 24 {
+                let bytes = std::fs::read(&wav).unwrap();
+                bytes[WavHeader::LENGTH as usize..]
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|b| i32::from_le_bytes([0, b[0], b[1], b[2]]) as f32 / 2_147_483_648.0)
+                    .collect()
+            } else {
+                read_wav(&wav)
+            };
+            let quality = snr(reference, &back, 0, 2);
+            assert!(quality > least, "{name}: {quality:.1} dB");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// MP3 saved here, and copied, decodes to as many samples as went in and

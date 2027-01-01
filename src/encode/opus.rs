@@ -13,7 +13,7 @@ const SIGNAL_MUSIC: c_int = 3002;
 unsafe extern "C" {
     fn opus_encoder_create(rate: i32, channels: c_int, application: c_int, error: *mut c_int) -> *mut c_void;
     fn opus_encoder_ctl(encoder: *mut c_void, request: c_int, ...) -> c_int;
-    fn opus_encode(encoder: *mut c_void, pcm: *const i16, frame: c_int, data: *mut u8, max: i32) -> i32;
+    fn opus_encode_float(encoder: *mut c_void, pcm: *const f32, frame: c_int, data: *mut u8, max: i32) -> i32;
     fn opus_encoder_destroy(encoder: *mut c_void);
 }
 
@@ -47,11 +47,11 @@ impl OpusEncoder {
         samples.max(0) as u32
     }
 
-    /// Encodes one frame of interleaved PCM.
-    pub fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>> {
+    /// Encodes one frame of interleaved samples in -1..1.
+    pub fn encode(&mut self, pcm: &[f32]) -> Result<Vec<u8>> {
         let mut out = vec![0u8; 4000];
         let frame = (pcm.len() / self.channels) as c_int;
-        let len = unsafe { opus_encode(self.raw, pcm.as_ptr(), frame, out.as_mut_ptr(), out.len() as i32) };
+        let len = unsafe { opus_encode_float(self.raw, pcm.as_ptr(), frame, out.as_mut_ptr(), out.len() as i32) };
         if len < 0 {
             return Err(Error::Unsupported(format!("Opus encoding failed ({len})")));
         }

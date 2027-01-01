@@ -184,9 +184,13 @@ microphones. Tracks are encoded as AAC, HE-AAC, HE-AAC v2, Opus, MP3 or FLAC.
 Windows uses WASAPI; macOS uses ScreenCaptureKit for system and process sound
 (macOS 13), the microphone's audio unit, and a process tap for a playback
 device (macOS 14.2); Linux uses PulseAudio or PipeWire's PulseAudio server,
-with a program's streams followed as they come and go. Windows encodes AAC, MP3
-and FLAC through Media Foundation; macOS uses AudioToolbox for AAC; elsewhere
-AAC-LC, MP3 and FLAC have encoders of this crate's own. HE-AAC (spectral band
+with a program's streams followed as they come and go. Windows encodes AAC and
+MP3 through Media Foundation; macOS uses AudioToolbox for AAC; elsewhere AAC-LC
+and MP3 have encoders of this crate's own, and FLAC has one on every system.
+Sound stays 32-bit float from capture through the mix, volume, mute and noise
+suppression to the encoder on every system; AAC and MP3 through Media
+Foundation get it as 16-bit PCM. FLAC tracks keep 24 bits by default;
+`flac_bits(16)` makes smaller files, rounded without dither. HE-AAC (spectral band
 replication over an AAC-LC core at half the rate, for 32 to 64 kbit/s stereo)
 and HE-AAC v2 (parametric stereo over a mono core, 16 to 40 kbit/s) come from
 the crate's own encoder on every system, at 32, 44.1 or 48 kHz. MP4, Matroska
@@ -210,7 +214,8 @@ core, whose frames hold the rest, as players expect.
 
 For files you already have:
 
-- Export: cut, crop, turn, scale, watermark, EBU R128 loudness, re-encode.
+- Export: cut, crop, turn, scale, watermark, EBU R128 loudness, re-encode
+  (sound as 32-bit float throughout, FLAC at 24 bits).
 - Cuts copied without encoding that still start on the exact frame.
 - Join, repair and probe.
 - Thumbnails, contact sheets, animated GIFs or WebPs and audio waveforms.
@@ -261,7 +266,7 @@ into scaled BGRA, HDR tone mapped to SDR.
 | `VideoDecoder` | Decodes H.264, HEVC (10-bit and HDR10/HLG included), VP8, VP9, AV1, MPEG-1 and MPEG-2; see [Video decoding](#video-decoding) |
 | `FrameReader` | Turns decoded frames into scaled BGRA for previews, tone mapping HDR to SDR |
 | `AudioDecoder` | Turns AAC (LC, HE-AAC and HE-AAC v2 with parametric stereo), MP3 and MP2, Opus, Vorbis, FLAC, ALAC (Apple Lossless, from MP4, MOV and Matroska), AC-3 and E-AC-3 (up to 7.1, with spectral extension and the adaptive hybrid transform), the DTS core (up to 6.1, and only streams without prediction or vector coding; see [What's missing](#whats-missing)) and PCM into f32 PCM at the rate and channel count you ask for, with decoders of its own on every system. HE-AAC and parametric stereo match the ISO conformance references to the limit of their 24-bit samples |
-| `save_audio` | Saves a track as WAV, FLAC, AAC or MP3; a track already in the target codec is copied |
+| `save_audio` | Saves a track as WAV, FLAC, AAC or MP3; a track already in the target codec is copied. FLAC encoded from a lossy, float or deeper than 16-bit track is 24-bit, from 16-bit samples 16-bit |
 | `subtitle_text`, `parse_subtitles` | Text subtitle tracks come out as packets that `subtitle_text` reads; `parse_subtitles` reads .srt and .vtt files |
 | `SubtitleDecoder` | Turns PGS, VobSub and DVB subtitle packets into BGRA pictures placed on the video, with when they show and go |
 | `PacketRecorder` | Writes the packets you read to MP4, MOV, MKV, WebM or MPEG-TS, a replay buffer and RTMP without decoding them |

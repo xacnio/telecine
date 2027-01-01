@@ -21,7 +21,7 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVE_FORMAT_PCM,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
@@ -107,7 +107,6 @@ pub(crate) struct Input {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     event: Option<Event>,
-    float: bool,
     /// Packets carry QPC times worth trusting.
     timed: bool,
     rate: u32,
@@ -135,15 +134,7 @@ impl Input {
     }
 
     fn endpoint(flow: windows::Win32::Media::Audio::EDataFlow, id: Option<&str>, loopback: bool, rate: u32) -> Result<Self> {
-        let format = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: CHANNELS as u16,
-            nSamplesPerSec: rate,
-            nAvgBytesPerSec: rate * CHANNELS * 2,
-            nBlockAlign: (CHANNELS * 2) as u16,
-            wBitsPerSample: 16,
-            cbSize: 0,
-        };
+        let format = float_format(rate);
         unsafe {
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).context("Listing audio devices")?;
@@ -158,14 +149,14 @@ impl Input {
             if loopback {
                 flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
             }
-            // Windows converts whatever the device runs at to 16-bit stereo at our rate.
+            // Windows converts whatever the device runs at to float stereo at our rate.
             client
                 .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, HNS_PER_SEC / 10, 0, &format, None)
                 .context("Starting audio capture")?;
             let event = Event(CreateEventW(None, false, false, None).context("Creating the audio event")?);
             client.SetEventHandle(event.0).context("Starting audio capture")?;
             let capture = client.GetService().context("Starting audio capture")?;
-            Ok(Self { client, capture, event: Some(event), float: false, timed: true, rate, offset: 0 })
+            Ok(Self { client, capture, event: Some(event), timed: true, rate, offset: 0 })
         }
     }
 
@@ -216,21 +207,27 @@ impl Input {
             let client: IAudioClient =
                 activated.ok_or(Error::Unsupported("app audio capture returned nothing".into()))?.cast()?;
             // The virtual device has no mix format and only takes float.
-            let format = WAVEFORMATEX {
-                wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
-                nChannels: CHANNELS as u16,
-                nSamplesPerSec: rate,
-                nAvgBytesPerSec: rate * CHANNELS * 4,
-                nBlockAlign: (CHANNELS * 4) as u16,
-                wBitsPerSample: 32,
-                cbSize: 0,
-            };
+            let format = float_format(rate);
             client
                 .Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, HNS_PER_SEC / 5, 0, &format, None)
                 .context("Capturing the app's audio")?;
             let capture = client.GetService().context("Capturing the app's audio")?;
-            Ok(Self { client, capture, event: None, float: true, timed: false, rate, offset: 0 })
+            Ok(Self { client, capture, event: None, timed: false, rate, offset: 0 })
         }
+    }
+}
+
+/// Stereo 32-bit float at `rate`: what the audio engine mixes in, so
+/// nothing is lost on the way.
+fn float_format(rate: u32) -> WAVEFORMATEX {
+    WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+        nChannels: CHANNELS as u16,
+        nSamplesPerSec: rate,
+        nAvgBytesPerSec: rate * CHANNELS * 4,
+        nBlockAlign: (CHANNELS * 4) as u16,
+        wBitsPerSample: 32,
+        cbSize: 0,
     }
 }
 
@@ -255,25 +252,25 @@ pub(crate) struct Outlet {
 
 /// Scales `pcm` from gain `from` to `to`, sliding across it so a change
 /// doesn't click.
-fn apply_gain(pcm: &mut [i16], from: f32, to: f32) {
+fn apply_gain(pcm: &mut [f32], from: f32, to: f32) {
     if from == 1.0 && to == 1.0 {
         return;
     }
     if from == 0.0 && to == 0.0 {
-        pcm.fill(0);
+        pcm.fill(0.0);
         return;
     }
     let frames = (pcm.len() / CHANNELS as usize).max(1);
     for (i, frame) in pcm.chunks_mut(CHANNELS as usize).enumerate() {
         let gain = from + (to - from) * (i + 1) as f32 / frames as f32;
         for s in frame {
-            *s = (*s as f32 * gain).round().clamp(-32768.0, 32767.0) as i16;
+            *s *= gain;
         }
     }
 }
 
-/// PCM from one source for the mix; `None` once the source ended.
-pub(crate) type MixMsg = (usize, Option<Vec<i16>>);
+/// Samples from one source for the mix; `None` once the source ended.
+pub(crate) type MixMsg = (usize, Option<Vec<f32>>);
 
 /// Captures until `stop`, then drains the encoder and ends the track and the mix input.
 pub(crate) fn run(
@@ -301,7 +298,7 @@ pub(crate) fn run(
 /// Encodes `pcm` and sends the packets to `track`.
 fn encode(
     encoder: &mut SoundEncoder,
-    pcm: &[i16],
+    pcm: &[f32],
     pts: i64,
     track: usize,
     mux: &SyncSender<MuxMsg>,
@@ -343,10 +340,10 @@ fn pump(
     let (channels, rate) = (CHANNELS as usize, input.rate);
     let to_frames = |hns: i64| ((hns - start) as i128 * rate as i128 / HNS_PER_SEC as i128) as i64;
     let mut written: i64 = 0;
-    let mut pcm: Vec<i16> = Vec::with_capacity(rate as usize * channels / 10);
+    let mut pcm: Vec<f32> = Vec::with_capacity(rate as usize * channels / 10);
     let mut gain = outlet.level.current();
 
-    let mut flush = |pcm: &mut Vec<i16>, written: &mut i64| -> Result<()> {
+    let mut flush = |pcm: &mut Vec<f32>, written: &mut i64| -> Result<()> {
         if pcm.is_empty() {
             return Ok(());
         }
@@ -368,10 +365,10 @@ fn pump(
         pcm.clear();
         Ok(())
     };
-    let pad_to = |pcm: &mut Vec<i16>, written: i64, target: i64| {
+    let pad_to = |pcm: &mut Vec<f32>, written: i64, target: i64| {
         let end = written + (pcm.len() / channels) as i64;
         if target > end + gap(rate) {
-            pcm.resize(pcm.len() + ((target - end) as usize) * channels, 0);
+            pcm.resize(pcm.len() + ((target - end) as usize) * channels, 0.0);
             stats.silence_frames.fetch_add((target - end) as u64, Ordering::Relaxed);
         }
     };
@@ -413,12 +410,9 @@ fn pump(
             }
             let take = frames as usize - skip;
             if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                pcm.resize(pcm.len() + take * channels, 0);
-            } else if input.float {
-                let samples = unsafe { std::slice::from_raw_parts(data as *const f32, frames as usize * channels) };
-                pcm.extend(samples[skip * channels..].iter().map(|&s| (s.clamp(-1., 1.) * 32767.) as i16));
+                pcm.resize(pcm.len() + take * channels, 0.0);
             } else {
-                let samples = unsafe { std::slice::from_raw_parts(data as *const i16, frames as usize * channels) };
+                let samples = unsafe { std::slice::from_raw_parts(data as *const f32, frames as usize * channels) };
                 pcm.extend_from_slice(&samples[skip * channels..]);
             }
             unsafe { input.capture.ReleaseBuffer(frames) }.context("Reading audio")?;
@@ -437,7 +431,7 @@ fn pump(
     let end = written + (pcm.len() / channels) as i64;
     let now = pauses.unpaused(now_hns()).map_or(end, to_frames);
     if now > end {
-        pcm.resize(pcm.len() + ((now - end) as usize) * channels, 0);
+        pcm.resize(pcm.len() + ((now - end) as usize) * channels, 0.0);
     }
     flush(&mut pcm, &mut written)?;
     if let Some((track, encoder)) = &mut outlet.track {
@@ -477,19 +471,16 @@ fn mix_loop(
     mux: &SyncSender<MuxMsg>,
     stats: &AudioStats,
 ) -> Result<()> {
-    let mut queues: Vec<VecDeque<i16>> = vec![VecDeque::new(); weights.len()];
+    let mut queues: Vec<VecDeque<f32>> = vec![VecDeque::new(); weights.len()];
     let mut ended = vec![false; weights.len()];
     let mut written: i64 = 0;
-    let mut out: Vec<i16> = Vec::new();
-    let mut mix_out = |queues: &mut [VecDeque<i16>], samples: usize, written: &mut i64| -> Result<()> {
+    let mut out: Vec<f32> = Vec::new();
+    let mut mix_out = |queues: &mut [VecDeque<f32>], samples: usize, written: &mut i64| -> Result<()> {
         out.clear();
+        // Unclipped, as on the other systems: each encoder clips to what it takes.
         out.extend((0..samples).map(|_| {
-            let sum: f32 = queues
-                .iter_mut()
-                .zip(weights)
-                .map(|(queue, &weight)| queue.pop_front().map_or(0., |s| s as f32 * weight))
-                .sum();
-            sum.clamp(-32768., 32767.) as i16
+            let each = queues.iter_mut().zip(weights);
+            each.map(|(queue, &weight)| queue.pop_front().map_or(0.0, |s| s * weight)).sum::<f32>()
         }));
         let pts = pts_of(*written, rate);
         *written += (samples / CHANNELS as usize) as i64;
@@ -531,10 +522,56 @@ impl Drop for Event {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::codec::AudioCodec;
+    use crate::decode_audio::AudioDecoder;
+    use crate::demuxer::{Track, TrackKind};
+    use crate::test_signals::{snr, stereo};
+
+    /// Two sources mixed with their weights come out of a 24-bit FLAC track
+    /// as the float sum, on time.
+    #[test]
+    fn mixes_in_float() {
+        let (a, b) = (stereo("music", 48_000, 1.0), stereo("tone", 48_000, 1.0));
+        let want: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x * 0.7 + y * 0.5).collect();
+        let encoder = SoundEncoder::new(AudioCodec::Flac, 48_000, CHANNELS, 0).unwrap();
+        let track = Track {
+            id: 0,
+            kind: TrackKind::Audio { codec: AudioCodec::Flac, sample_rate: 48_000, channels: 2 },
+            config: encoder.config(),
+            language: None,
+            audio_start: None,
+            audio_end: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Uneven pieces, one source ahead of the other.
+        for (x, y) in a.chunks(1920).zip(b.chunks(1920)) {
+            tx.send((1, Some(y.to_vec()))).unwrap();
+            tx.send((0, Some(x.to_vec()))).unwrap();
+        }
+        tx.send((0, None)).unwrap();
+        tx.send((1, None)).unwrap();
+        let (mux_tx, mux_rx) = std::sync::mpsc::sync_channel(1000);
+        mix((0, 48_000), &[0.7, 0.5], rx, encoder, mux_tx, &AudioStats::default()).unwrap();
+        let mut decoder = AudioDecoder::for_track(&track, None).unwrap();
+        let mut decoded = Vec::new();
+        for msg in mux_rx.try_iter() {
+            if let MuxMsg::Audio(_, packet) = msg {
+                decoder.decode(&packet.data, packet.pts).unwrap();
+                while let Some(frame) = decoder.receive() {
+                    decoded.extend_from_slice(&frame.samples);
+                }
+            }
+        }
+        assert_eq!(decoded.len(), want.len());
+        let quality = snr(&want, &decoded, 0, 2);
+        assert!(quality > 130.0, "{quality:.1} dB");
+    }
+
     #[test]
     #[ignore = "needs sound devices"]
     fn lists_sound_devices() {
-        let devices = super::audio_devices().unwrap();
+        let devices = audio_devices().unwrap();
         for device in &devices {
             eprintln!("{device:?}");
         }

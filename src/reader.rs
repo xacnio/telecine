@@ -84,17 +84,17 @@ impl Reader {
         }
     }
 
-    /// Decodes audio `stream` to interleaved 16 bit PCM at `sample_rate` and `channels`.
-    pub fn audio_as_pcm(&self, stream: u32, sample_rate: u32, channels: u32) -> Result<()> {
+    /// Decodes audio `stream` to interleaved 32-bit float at `sample_rate` and `channels`.
+    pub fn audio_as_float_at(&self, stream: u32, sample_rate: u32, channels: u32) -> Result<()> {
         unsafe {
             let kind = MFCreateMediaType()?;
             kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            kind.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
-            kind.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            kind.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
+            kind.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)?;
             kind.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)?;
             kind.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels)?;
-            kind.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * 2)?;
-            kind.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sample_rate * channels * 2)?;
+            kind.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * 4)?;
+            kind.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sample_rate * channels * 4)?;
             self.inner.SetCurrentMediaType(stream, None, &kind).context("Choosing the audio decoder's output")
         }
     }

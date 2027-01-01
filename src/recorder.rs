@@ -67,6 +67,7 @@ pub struct RecorderBuilder {
     audio_bitrate_kbps: u32,
     audio_codec: AudioCodec,
     audio_rate: u32,
+    flac_bits: u32,
     mix_name: String,
     gpu_priority: GpuPriority,
 }
@@ -106,6 +107,7 @@ impl RecorderBuilder {
             audio_bitrate_kbps: 192,
             audio_codec: AudioCodec::Aac,
             audio_rate: audio::SAMPLE_RATE,
+            flac_bits: 24,
             mix_name: "Mix".into(),
             gpu_priority: GpuPriority::default(),
         }
@@ -303,6 +305,14 @@ impl RecorderBuilder {
     /// [`AudioCodec::HeAac`] and [`AudioCodec::HeAacV2`] for low bitrates.
     pub fn audio_codec(mut self, codec: AudioCodec) -> Self {
         self.audio_codec = codec;
+        self
+    }
+
+    /// Bits per sample of FLAC tracks: 24 (the default) keeps everything
+    /// the sound is mixed with, 16 makes smaller files, rounded without
+    /// dither. Other values take the nearer of the two.
+    pub fn flac_bits(mut self, bits: u32) -> Self {
+        self.flac_bits = if bits > 20 { 24 } else { 16 };
         self
     }
 
@@ -834,7 +844,8 @@ fn video_thread(
             None
         } else {
             let (tx, rx) = mpsc::channel();
-            tracks.push(AudioThread::mix(&cfg.mix_name, weights, rx, (cfg.audio_codec, cfg.audio_bitrate_kbps, cfg.audio_rate), &counters)?);
+            let format = (cfg.audio_codec, cfg.audio_bitrate_kbps, cfg.audio_rate, cfg.flac_bits);
+            tracks.push(AudioThread::mix(&cfg.mix_name, weights, rx, format, &counters)?);
             Some(tx)
         };
         let (mut next_track, mut next_slot) = (tracks.len(), 0);
@@ -852,7 +863,8 @@ fn video_thread(
             };
             let running = (&stop, &pauses);
             let outlet = (track, mix, levels[index].clone());
-            tracks.push(AudioThread::source(index, input, outlet, (cfg.audio_codec, cfg.audio_bitrate_kbps, cfg.audio_rate), running, &counters)?);
+            let format = (cfg.audio_codec, cfg.audio_bitrate_kbps, cfg.audio_rate, cfg.flac_bits);
+            tracks.push(AudioThread::source(index, input, outlet, format, running, &counters)?);
         }
         drop(mix_tx);
         let audio_tracks: Vec<AudioTrack> = tracks.iter_mut().filter_map(|t| t.track.take()).collect();
@@ -936,6 +948,9 @@ fn video_thread(
 /// A source's own track, its slot in the mix, and its volume.
 type Route = (Option<usize>, Option<(usize, Sender<MixMsg>)>, Arc<Level>);
 
+/// The tracks' codec, bitrate, sample rate and FLAC sample size.
+type Format = (AudioCodec, u32, u32, u32);
+
 /// An audio thread, opened and waiting for the recording clock.
 struct AudioThread {
     /// The track it writes, if any.
@@ -1001,7 +1016,7 @@ impl AudioThread {
         index: usize,
         input: &AudioInput,
         (track, mix, level): Route,
-        (codec, kbps, rate): (AudioCodec, u32, u32),
+        (codec, kbps, rate, bits): Format,
         (stop, pauses): (&Arc<AtomicBool>, &Arc<Pauses>),
         counters: &Counters,
     ) -> Result<Self> {
@@ -1020,7 +1035,7 @@ impl AudioThread {
                 mf::com_thread()?;
                 let input = Input::open(&source, rate)?.offset(offset);
                 let track = match track {
-                    Some(track) => Some((track, SoundEncoder::new(codec, rate, audio::CHANNELS, kbps)?)),
+                    Some(track) => Some((track, SoundEncoder::with_bits(codec, rate, audio::CHANNELS, kbps, bits)?)),
                     None => None,
                 };
                 let described = track.as_ref().map(|(_, aac)| describe(&name, aac));
@@ -1035,7 +1050,7 @@ impl AudioThread {
         name: &str,
         weights: Vec<f32>,
         rx: Receiver<MixMsg>,
-        (codec, kbps, rate): (AudioCodec, u32, u32),
+        (codec, kbps, rate, bits): Format,
         counters: &Counters,
     ) -> Result<Self> {
         let stats = Arc::new(AudioStats::default());
@@ -1045,7 +1060,7 @@ impl AudioThread {
             "telecine audio mix".into(),
             move || {
                 mf::com_thread()?;
-                let aac = SoundEncoder::new(codec, rate, audio::CHANNELS, kbps)?;
+                let aac = SoundEncoder::with_bits(codec, rate, audio::CHANNELS, kbps, bits)?;
                 Ok((Some(describe(&name, &aac)), aac))
             },
             move |aac, _, mux| audio::mix((0, rate), &weights, rx, aac, mux, &stats),

@@ -6,7 +6,7 @@ use nnnoiseless::DenoiseState;
 
 const FRAME: usize = DenoiseState::FRAME_SIZE;
 
-/// Takes the noise out of interleaved 16-bit audio, channel by channel.
+/// Takes the noise out of interleaved audio, channel by channel.
 /// Gives back as many samples as it gets, [`LATENCY`] frames late.
 pub(crate) struct Denoiser {
     states: Vec<Box<DenoiseState<'static>>>,
@@ -36,18 +36,8 @@ impl Denoiser {
         }
     }
 
-    /// Replaces `pcm` with the same number of denoised samples.
-    pub fn process(&mut self, pcm: &mut [i16]) {
-        self.pending.extend(pcm.iter().map(|&s| s as f32));
-        self.run();
-        for s in pcm.iter_mut() {
-            *s = self.ready.pop_front().unwrap_or(0.0).round().clamp(-32768.0, 32767.0) as i16;
-        }
-    }
-
-    /// The same for samples in -1..1.
-    #[cfg_attr(windows, allow(dead_code))]
-    pub fn process_f32(&mut self, pcm: &mut [f32]) {
+    /// Replaces `pcm`, samples in -1..1, with the same number of denoised samples.
+    pub fn process(&mut self, pcm: &mut [f32]) {
         self.pending.extend(pcm.iter().map(|&s| s * 32768.0));
         self.run();
         for s in pcm.iter_mut() {
@@ -102,12 +92,12 @@ mod tests {
         let frames = 48_000 * 4;
         let (voice, noisy) = speech_and_hiss(frames, 1500.0);
         // Stereo, both channels the same, in odd-sized pieces.
-        let mut pcm: Vec<i16> = noisy.iter().flat_map(|&s| [s as i16, s as i16]).collect();
+        let mut pcm: Vec<f32> = noisy.iter().flat_map(|&s| [s / 32768.0, s / 32768.0]).collect();
         let mut denoiser = Denoiser::new(2);
         for piece in pcm.chunks_mut(2 * 731) {
             denoiser.process(piece);
         }
-        let out: Vec<f32> = pcm.iter().step_by(2).map(|&s| s as f32).collect();
+        let out: Vec<f32> = pcm.iter().step_by(2).map(|&s| s * 32768.0).collect();
         // Line the output up with the voice, LATENCY frames on.
         let error = |delay: usize| -> f32 {
             let n = frames - 4800;
