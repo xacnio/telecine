@@ -459,6 +459,9 @@ fn codec_name(subtype: &GUID) -> String {
     if let Some((_, name)) = known.iter().find(|(guid, _)| guid == subtype) {
         return name.to_string();
     }
+    if crate::nvdec::codec_of(subtype) == Some(crate::VideoCodec::ProRes) {
+        return "prores".to_string();
+    }
     // Most subtypes are a fourcc in the first field.
     let bytes = subtype.data1.to_le_bytes();
     if bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {

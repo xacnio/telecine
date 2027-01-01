@@ -514,6 +514,7 @@ impl Nvdec {
             VideoCodec::Av1 => (CODEC_AV1, "AV1"),
             VideoCodec::Vp8 => return Err(Error::Unsupported("NVDEC isn't used for VP8 here".into())),
             VideoCodec::Mpeg2 => return Err(Error::Unsupported("NVDEC isn't used for MPEG-2 here".into())),
+            VideoCodec::ProRes => return Err(Error::Unsupported("NVDEC has no ProRes".into())),
         };
         let (mut device, mut context) = (0, std::ptr::null_mut());
         // SAFETY: Out pointers to locals.
@@ -749,7 +750,7 @@ pub(super) fn new(codec: VideoCodec) -> Result<Box<dyn Backend>> {
     let nvdec = Nvdec::new(codec)?;
     Ok(match codec {
         VideoCodec::H264 | VideoCodec::Hevc => Box::new(Units::new(codec, nvdec)),
-        VideoCodec::Vp9 | VideoCodec::Av1 | VideoCodec::Vp8 | VideoCodec::Mpeg2 => Box::new(Frames {
+        VideoCodec::Vp9 | VideoCodec::Av1 | VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes => Box::new(Frames {
             nvdec,
             av1: codec == VideoCodec::Av1,
             record: Vec::new(),

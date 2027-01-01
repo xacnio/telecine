@@ -302,6 +302,7 @@ impl Writer<'_> {
             }),
             // The sequence header and its extensions.
             VideoCodec::Mpeg2 => crate::mpeg2::sequence_headers(key).or(given),
+            VideoCodec::ProRes => return Err(Error::Unsupported("ProRes isn't written here".into())),
         }
         .ok_or(Error::Unsupported("the first keyframe had no parameter sets".into()))?;
 
@@ -355,6 +356,7 @@ impl Writer<'_> {
             VideoCodec::Vp9 => b"vp09",
             VideoCodec::Vp8 => b"vp08",
             VideoCodec::Mpeg2 => b"mp4v",
+            VideoCodec::ProRes => b"apcn",
         });
         b.zeros(6);
         b.u16(1);

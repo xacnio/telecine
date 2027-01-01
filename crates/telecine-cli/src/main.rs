@@ -175,7 +175,17 @@ fn container_for(path: &Path, fragmented: bool) -> Option<Container> {
     })
 }
 
-fn video_name(codec: VideoCodec) -> &'static str {
+/// The codec's name; for ProRes the profile's, from the four-character
+/// code the demuxer keeps as the track's config.
+fn video_name(codec: VideoCodec, config: &[u8]) -> &'static str {
+    const PRORES: [(&[u8], &str); 6] = [
+        (b"apco", "ProRes 422 Proxy"),
+        (b"apcs", "ProRes 422 LT"),
+        (b"apcn", "ProRes 422"),
+        (b"apch", "ProRes 422 HQ"),
+        (b"ap4h", "ProRes 4444"),
+        (b"ap4x", "ProRes 4444 XQ"),
+    ];
     match codec {
         VideoCodec::H264 => "H.264",
         VideoCodec::Hevc => "HEVC",
@@ -183,6 +193,7 @@ fn video_name(codec: VideoCodec) -> &'static str {
         VideoCodec::Vp9 => "VP9",
         VideoCodec::Vp8 => "VP8",
         VideoCodec::Mpeg2 => "MPEG-2",
+        VideoCodec::ProRes => PRORES.iter().find(|(code, _)| *code == config).map_or("ProRes", |(_, name)| name),
         _ => "video",
     }
 }
@@ -207,7 +218,7 @@ fn audio_name(codec: AudioCodec) -> &'static str {
 fn codec_name(track: &Track) -> &'static str {
     match track.kind {
         TrackKind::Video { .. } if track.is_mpeg1_video() == Some(true) => "MPEG-1",
-        TrackKind::Video { codec, .. } => video_name(codec),
+        TrackKind::Video { codec, .. } => video_name(codec, &track.config),
         TrackKind::Audio { codec, .. } => match track.mpeg_audio_layer() {
             Some(1) => "MP1",
             Some(2) => "MP2",

@@ -112,6 +112,7 @@ impl Nvdec {
             VideoCodec::Vp9 => return Err(Error::Unsupported("NVDEC isn't used for VP9 here".into())),
             VideoCodec::Vp8 => return Err(Error::Unsupported("NVDEC isn't used for VP8 here".into())),
             VideoCodec::Mpeg2 => return Err(Error::Unsupported("NVDEC isn't used for MPEG-2 here".into())),
+            VideoCodec::ProRes => return Err(Error::Unsupported("NVDEC has no ProRes".into())),
         };
         let device = device.map_or(std::ptr::null_mut(), |d| d.as_raw());
         let (mut session, mut err) = (std::ptr::null_mut(), [0 as c_char; 256]);
@@ -468,7 +469,7 @@ impl NvdecFrames {
     }
 }
 
-fn codec_of(subtype: &GUID) -> Option<VideoCodec> {
+pub(crate) fn codec_of(subtype: &GUID) -> Option<VideoCodec> {
     match *subtype {
         s if s == MFVideoFormat_H264 => Some(VideoCodec::H264),
         s if s == MFVideoFormat_HEVC => Some(VideoCodec::Hevc),
@@ -476,8 +477,22 @@ fn codec_of(subtype: &GUID) -> Option<VideoCodec> {
         s if s == MFVideoFormat_VP80 => Some(VideoCodec::Vp8),
         s if s == MFVideoFormat_VP90 => Some(VideoCodec::Vp9),
         s if s == MFVideoFormat_MPEG2 || s == MFVideoFormat_MPG1 => Some(VideoCodec::Mpeg2),
+        s if crate::prores::PROFILES.iter().any(|(code, _)| s == fourcc_subtype(code) || s == mp4_subtype(code)) => {
+            Some(VideoCodec::ProRes)
+        }
         _ => None,
     }
+}
+
+/// The Media Foundation subtype of a four-character code.
+pub(crate) fn fourcc_subtype(code: &[u8; 4]) -> GUID {
+    GUID::from_values(u32::from_le_bytes(*code), 0, 0x10, [0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71])
+}
+
+/// The subtype the MPEG-4 source gives a sample entry it has no decoder
+/// for: `MFMPEG4Format_Base` with the entry's code.
+fn mp4_subtype(code: &[u8; 4]) -> GUID {
+    GUID::from_values(u32::from_be_bytes(*code), 0x767a, 0x494d, [0xb4, 0x78, 0xf2, 0x9d, 0x25, 0xdc, 0x90, 0x37])
 }
 
 #[cfg(test)]

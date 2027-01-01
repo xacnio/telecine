@@ -19,6 +19,9 @@ pub enum VideoCodec {
     /// MPEG-1 and MPEG-2 video: for decoding only, on the CPU (DVDs, broadcast
     /// transport streams, `.mpg` files). Nothing here encodes it.
     Mpeg2,
+    /// ProRes 422 (Proxy, LT, standard, HQ) and 4444 (and XQ): for decoding
+    /// only, on the CPU, without the alpha channel. Nothing here encodes it.
+    ProRes,
 }
 
 /// Audio codecs: of recorded tracks, and of tracks read.

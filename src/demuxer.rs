@@ -73,8 +73,10 @@ pub struct Track {
     /// in Xiph lacing for Vorbis, the magic cookie for ALAC. MPEG-1 and
     /// MPEG-2 video: the sequence header and its extensions, MPEG audio: the
     /// first frame's 4-byte header, either filled in once the first packet
-    /// is read if the container doesn't give it. Empty for MPEG-TS H.264 and
-    /// HEVC and for VP9, whose decoders need none.
+    /// is read if the container doesn't give it. ProRes: the profile's
+    /// four-character code (`apco`, `apcs`, `apcn`, `apch`, `ap4h` or
+    /// `ap4x`). Empty for MPEG-TS H.264 and HEVC and for VP9, whose decoders
+    /// need none.
     pub config: Vec<u8>,
     /// ISO 639-2 language code, when the stream gives one.
     pub language: Option<String>,
@@ -1807,6 +1809,7 @@ impl Mp4 {
                         b"av01" => VideoCodec::Av1,
                         b"vp09" => VideoCodec::Vp9,
                         b"mp2v" => VideoCodec::Mpeg2,
+                        code if crate::prores::is_prores(code) => VideoCodec::ProRes,
                         _ => continue,
                     };
                     let (mut width, mut height) = (width as u32, height as u32);
@@ -2120,7 +2123,7 @@ pub(crate) fn config_units(codec: VideoCodec, record: &[u8]) -> Vec<Vec<u8>> {
                 }
             }
         }
-        VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 => {}
+        VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes => {}
     }
     out
 }

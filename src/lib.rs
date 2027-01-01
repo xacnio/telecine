@@ -78,6 +78,8 @@ mod deinterlace;
 // VP9 decoding on the CPU.
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod vp9dec;
+// ProRes decoding on the CPU.
+mod prores;
 #[cfg(feature = "hls")]
 mod hls;
 #[cfg(feature = "hls")]

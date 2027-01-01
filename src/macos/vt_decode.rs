@@ -222,6 +222,7 @@ fn describe(codec: VideoCodec, key: &FormatKey, hdr: &Hdr) -> Result<Cf> {
             }
             VideoCodec::Vp8 => return Err(Error::Unsupported("VideoToolbox isn't used for VP8 here".into())),
             VideoCodec::Mpeg2 => return Err(Error::Unsupported("VideoToolbox isn't used for MPEG-2 here".into())),
+            VideoCodec::ProRes => return Err(Error::Unsupported("VideoToolbox isn't used for ProRes here".into())),
             VideoCodec::Vp9 | VideoCodec::Av1 => {
                 let (codec_type, name) = if codec == VideoCodec::Vp9 {
                     (ffi::kCMVideoCodecType_VP9, c"vpcC")
@@ -397,6 +398,7 @@ impl VtDecoder {
             }
             VideoCodec::Vp8 => return Err(Error::Unsupported("VideoToolbox isn't used for VP8 here".into())),
             VideoCodec::Mpeg2 => return Err(Error::Unsupported("VideoToolbox isn't used for MPEG-2 here".into())),
+            VideoCodec::ProRes => return Err(Error::Unsupported("VideoToolbox isn't used for ProRes here".into())),
         };
         Ok(Self {
             codec,

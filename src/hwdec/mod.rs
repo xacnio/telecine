@@ -115,6 +115,7 @@ impl Decoder {
             VideoCodec::Av1 => Codec::Av1(Default::default()),
             VideoCodec::Vp8 => return Err(Error::Unsupported("VP8 isn't decoded through this front end".into())),
             VideoCodec::Mpeg2 => return Err(Error::Unsupported("MPEG-2 isn't decoded through this front end".into())),
+            VideoCodec::ProRes => return Err(Error::Unsupported("ProRes isn't decoded through this front end".into())),
         };
         Ok(Self { codec, length_size: 0 })
     }

@@ -79,6 +79,7 @@ impl Layout {
             VideoCodec::Av1 => (D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, 1, 128),
             VideoCodec::Vp8 => return Err(Error::Unsupported("D3D11 decoding isn't used for VP8 here".into())),
             VideoCodec::Mpeg2 => return Err(Error::Unsupported("D3D11 decoding isn't used for MPEG-2 here".into())),
+            VideoCodec::ProRes => return Err(Error::Unsupported("D3D11 decoding has no ProRes".into())),
         };
         let format = if ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
         Ok(Self { profile, raw, width: layout.width, height: layout.height, align, count: layout.count, format })
@@ -530,12 +531,12 @@ impl DecodedFrame {
 impl VideoDecoder {
     /// A decoder for `codec` on `device`, which needs
     /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`: the GPU's, or the CPU's where the
-    /// GPU has none, and for VP8 and MPEG-2 the CPU's. Share the device
+    /// GPU has none, and for VP8, MPEG-2 and ProRes the CPU's. Share the device
     /// between threads only with its multithread protection on. Interlaced
-    /// H.264 and MPEG-2 decoded on the CPU come out deinterlaced unless
+    /// H.264, MPEG-2 and ProRes decoded on the CPU come out deinterlaced unless
     /// [`set_deinterlace`](Self::set_deinterlace) says otherwise.
     pub fn new(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
-        if matches!(codec, VideoCodec::Vp8 | VideoCodec::Mpeg2) {
+        if matches!(codec, VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes) {
             return Self::cpu(device, codec);
         }
         match Self::gpu(device, codec) {
@@ -557,6 +558,7 @@ impl VideoDecoder {
             VideoCodec::Av1 => Engine::new(device, &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, "AV1")?,
             VideoCodec::Vp8 => return Err(Error::Unsupported("D3D11 decoding isn't used for VP8 here".into())),
             VideoCodec::Mpeg2 => return Err(Error::Unsupported("D3D11 decoding isn't used for MPEG-2 here".into())),
+            VideoCodec::ProRes => return Err(Error::Unsupported("D3D11 decoding has no ProRes".into())),
         };
         let inner = Inner::Gpu { accel: Dxva { engine, output: Output::default() }, codec: hwdec::Decoder::new(codec)? };
         Ok(Self { inner, codec, device: device.clone(), record: Vec::new(), trial: None, deinterlace: true })
@@ -566,12 +568,12 @@ impl VideoDecoder {
     /// 4:4:4 Predictive down, interlaced too, shown as 4:2:0), VP8, VP9
     /// (profiles 0 to 3, 4:4:4 and 4:2:2 brought to 4:2:0), AV1 (profiles 0
     /// to 2, 8 to 12-bit, monochrome, 4:4:4 and 4:2:2 brought to 4:2:0, film
-    /// grain applied), MPEG-1/MPEG-2 (4:2:0 and 4:2:2, shown as 4:2:0) and
-    /// HEVC (Main and Main 10); for HEVC's range extensions, libde265 where
-    /// the program's folder or `PATH` has it (`libde265.dll` or its MinGW
-    /// name), else the decoder of Windows and the Store's video extensions,
-    /// in software. Its pictures are copied to NV12 or P010 textures on
-    /// `device`.
+    /// grain applied), MPEG-1/MPEG-2 (4:2:0 and 4:2:2, shown as 4:2:0),
+    /// ProRes (every profile, as 10-bit 4:2:0) and HEVC (Main and Main 10);
+    /// for HEVC's range extensions, libde265 where the program's folder or
+    /// `PATH` has it (`libde265.dll` or its MinGW name), else the decoder of
+    /// Windows and the Store's video extensions, in software. Its pictures
+    /// are copied to NV12 or P010 textures on `device`.
     pub fn cpu(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
         let cpu = Box::new(Cpu::new(codec)?);
         Ok(Self { inner: Inner::Cpu(cpu), codec, device: device.clone(), record: Vec::new(), trial: None, deinterlace: true })
@@ -582,9 +584,9 @@ impl VideoDecoder {
         matches!(self.inner, Inner::Cpu(_))
     }
 
-    /// Whether interlaced H.264 and MPEG-2 pictures the CPU decodes come out
-    /// deinterlaced, one picture a frame (the default), or as their two
-    /// fields woven together, marked [`interlaced`](DecodedFrame::interlaced).
+    /// Whether interlaced H.264, MPEG-2 and ProRes pictures the CPU decodes
+    /// come out deinterlaced, one picture a frame (the default), or as their
+    /// two fields woven together, marked [`interlaced`](DecodedFrame::interlaced).
     pub fn set_deinterlace(&mut self, on: bool) {
         self.deinterlace = on;
         if let Inner::Cpu(cpu) = &mut self.inner {
@@ -596,8 +598,8 @@ impl VideoDecoder {
     /// or `hvcC`): its parameter sets, and from then on access units come
     /// with length prefixes instead of start codes. From an `av1C` the
     /// sequence header is taken, and for MPEG-2 the record is the sequence
-    /// header the container keeps apart. VP8 and VP9 need none; their
-    /// records are ignored.
+    /// header the container keeps apart. VP8, VP9 and ProRes need none;
+    /// their records are ignored.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
         self.record = record.to_vec();
         let result = match &mut self.inner {

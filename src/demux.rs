@@ -479,6 +479,9 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
             }
             fourcc = *b"mp2v";
             config
+        } else if crate::prores::is_prores(&fourcc) {
+            // ProRes has no decoder record: the code tells the profile.
+            fourcc.to_vec()
         } else {
             children(entry.get(86..)?)
                 .find(|(kind, ..)| matches!(kind, b"avcC" | b"hvcC" | b"av1C" | b"vpcC"))
