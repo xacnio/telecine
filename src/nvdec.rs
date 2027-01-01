@@ -39,7 +39,10 @@ unsafe extern "C" {
     fn tc_nvdec_close(session: *mut Session);
 }
 
-/// Which decoder reads the video, for exports and the media tools.
+/// Which decoder reads the video, for exports and the media tools, and
+/// which one a [`VideoDecoder`](crate::VideoDecoder) uses: there only
+/// `Auto`, `D3d11va` (the GPU alone) and `Cpu`, see
+/// [`VideoDecoder::with_decoder`](crate::VideoDecoder::with_decoder).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Decoder {
     /// The crate's demuxer and [`VideoDecoder`](crate::VideoDecoder), as

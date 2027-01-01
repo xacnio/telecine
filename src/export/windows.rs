@@ -190,16 +190,22 @@ impl Export {
                     Decoded::Own(frame) => {
                         let (size, samples) = ((frame.width, frame.height), own_samples(&frame));
                         let area = (frame.x, frame.y, frame.width, frame.height);
-                        if frame.is_hdr() && frame.bit_depth > 8 {
+                        let texture = frame.texture.as_ref();
+                        if let Some(texture) = texture
+                            && frame.is_hdr()
+                            && frame.bit_depth > 8
+                        {
                             let tone_map = match &mut tone_map {
                                 Some(tone_map) => tone_map,
                                 None => tone_map.insert(ToneMap::new(&gpu.device)?),
                             };
                             let hlg = frame.transfer == 18;
-                            let sdr = tone_map.run(&frame.texture, frame.index, area, hlg, frame.full_range)?;
+                            let sdr = tone_map.run(texture, frame.index, area, hlg, frame.full_range)?;
                             converter.convert_picture(&sdr, 0, (0, 0, size.0 & !1, size.1 & !1), Samples::BT709, slot)?;
-                        } else if converter.takes(samples, size)? {
-                            converter.convert_picture(&frame.texture, frame.index, area, samples, slot)?;
+                        } else if let Some(texture) = texture
+                            && converter.takes(samples, size)?
+                        {
+                            converter.convert_picture(texture, frame.index, area, samples, slot)?;
                         } else {
                             // What the video processor can't read the CPU
                             // narrows to 8 bits.

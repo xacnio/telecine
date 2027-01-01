@@ -7,6 +7,7 @@ mod h264;
 mod hevc;
 mod vp9;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use windows::core::{Interface, GUID};
@@ -30,7 +31,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI
 use crate::error::{Context, Error, Result};
 use crate::frame::{nv12_to_bgra, scale_nv12, scale_nv12_into, tone_map};
 use crate::hwdec::{self, Accel, Shown};
-use crate::nvdec::Nv12;
+use crate::nvdec::{Decoder, Nv12};
 use crate::video_decode::{Backend as CpuBackend, DecodedFrame as CpuFrame};
 use crate::VideoCodec;
 
@@ -338,14 +339,19 @@ impl Accel for Dxva {
 /// (Main, 8 and 10-bit 4:2:0) on any GPU whose driver decodes them. What
 /// the GPU doesn't decode, or turns down on its first pictures, goes to the
 /// CPU, as [`cpu`](Self::cpu) says: this crate's own decoders for H.264,
-/// HEVC, VP8, VP9 and AV1. VP8 always decodes on the CPU. CPU pictures go to the GPU as NV12 or P010 textures.
+/// HEVC, VP8, VP9 and AV1. VP8 always decodes on the CPU.
+/// [`with_decoder`](Self::with_decoder) picks one of the two instead, and
+/// [`decoder`](Self::decoder) says which one decodes.
 ///
 /// Feed it access units, VP8 and VP9 frames as WebM holds them or AV1
 /// temporal units, with [`decode`](Self::decode), then take the
 /// pictures that are ready, in display order, with
-/// [`receive`](Self::receive) until it returns `None`. Pictures stay on the
-/// GPU: each is a slice of an NV12 texture array, P010 for 10-bit video, on
-/// the device the decoder was made with.
+/// [`receive`](Self::receive) until it returns `None`. GPU pictures stay on
+/// the GPU: each is a slice of an NV12 texture array, P010 for 10-bit video,
+/// on the device the decoder was made with. CPU pictures are in memory as
+/// NV12 or P010 ([`luma`](DecodedFrame::luma), [`chroma`](DecodedFrame::chroma)),
+/// and copied to such textures too unless [`set_textures`](Self::set_textures)
+/// turns that off.
 ///
 /// ```no_run
 /// # fn run(device: &windows::Win32::Graphics::Direct3D11::ID3D11Device, units: Vec<(Vec<u8>, i64)>) -> telecine::Result<()> {
@@ -369,6 +375,8 @@ pub struct VideoDecoder {
     /// CPU decoder to start again from.
     trial: Option<Vec<Given>>,
     deinterlace: bool,
+    /// Whether CPU pictures are copied to textures.
+    textures: bool,
 }
 
 /// A unit and its time, or `None` for a flush.
@@ -479,18 +487,22 @@ impl Cpu {
 // through `&mut self`, or behind the device's multithread lock when shared.
 unsafe impl Send for VideoDecoder {}
 
-/// A decoded picture: one slice of an NV12 or P010 texture array.
+/// A decoded picture: one slice of an NV12 or P010 texture array, and for
+/// pictures the CPU decoded, its planes in memory too.
 ///
 /// The surface stays the picture's until the next
 /// [`VideoDecoder::receive`] that returns one; copy or draw it before then.
+/// The planes in memory are the frame's own.
 pub struct DecodedFrame {
-    /// The decoder's texture array: NV12, or P010 when `bit_depth` is 10.
-    pub texture: ID3D11Texture2D,
+    /// The decoder's texture array: NV12, or P010 when `bit_depth` is above
+    /// 8. `None` for a CPU picture when [`VideoDecoder::set_textures`] is
+    /// off.
+    pub texture: Option<ID3D11Texture2D>,
     /// The array slice holding this picture.
     pub index: u32,
-    /// Left edge of the visible picture in the texture.
+    /// Left edge of the visible picture in the texture and the planes.
     pub x: u32,
-    /// Top edge of the visible picture in the texture.
+    /// Top edge of the visible picture in the texture and the planes.
     pub y: u32,
     /// Visible width, even.
     pub width: u32,
@@ -510,19 +522,43 @@ pub struct DecodedFrame {
     /// Transfer characteristics, H.273 numbers: 1 BT.709, 16 PQ (HDR10),
     /// 18 HLG, 2 unsaid.
     pub transfer: u8,
-    /// Bits per sample: 8, or 10.
+    /// Bits per sample: 8, or 10 and more from the CPU, kept in the top
+    /// bits of 16 as P010 does.
     pub bit_depth: u8,
     /// The picture is two fields from different times woven together, as
     /// coded: deinterlacing was turned off.
     pub interlaced: bool,
     /// Of an interlaced picture: the top field is the earlier one.
     pub top_field_first: bool,
+    /// The CPU's picture.
+    memory: Option<CpuFrame>,
 }
 
 impl DecodedFrame {
     /// Whether the picture is HDR: PQ or HLG.
     pub fn is_hdr(&self) -> bool {
         matches!(self.transfer, 16 | 18)
+    }
+
+    /// Of a picture the CPU decoded, bytes from one row to the next in
+    /// both planes; `None` for the GPU's.
+    pub fn stride(&self) -> Option<usize> {
+        self.memory.as_ref().map(CpuFrame::stride)
+    }
+
+    /// Of a picture the CPU decoded, the luma plane in memory: rows of
+    /// [`stride`](Self::stride) bytes, one byte a sample, or above 8 bits
+    /// two, little-endian, the value in the top bits (P010). `None` for
+    /// the GPU's.
+    pub fn luma(&self) -> Option<&[u8]> {
+        self.memory.as_ref().map(CpuFrame::luma)
+    }
+
+    /// Of a picture the CPU decoded, the chroma plane in memory: half as
+    /// many rows as the luma, each U and V interleaved, a sample for every
+    /// two pixels across. `None` for the GPU's.
+    pub fn chroma(&self) -> Option<&[u8]> {
+        self.memory.as_ref().map(CpuFrame::chroma)
     }
 }
 
@@ -532,18 +568,38 @@ impl VideoDecoder {
     /// GPU has none, and for VP8, MPEG-2 and ProRes the CPU's. Share the device
     /// between threads only with its multithread protection on. Interlaced
     /// H.264, MPEG-2 and ProRes decoded on the CPU come out deinterlaced unless
-    /// [`set_deinterlace`](Self::set_deinterlace) says otherwise.
+    /// [`set_deinterlace`](Self::set_deinterlace) says otherwise. The same as
+    /// [`with_decoder`](Self::with_decoder) with [`Decoder::Auto`].
     pub fn new(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
-        if matches!(codec, VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes) {
-            return Self::cpu(device, codec);
-        }
-        match Self::gpu(device, codec) {
-            Ok(mut decoder) => {
-                decoder.trial = Some(Vec::new());
+        Self::with_decoder(device, codec, Decoder::Auto)
+    }
+
+    /// A decoder for `codec` on `device` of the kind `decoder` asks for:
+    /// [`Auto`](Decoder::Auto) as [`new`](Self::new): D3D11, and the CPU for
+    /// what it turns down when made or on its first pictures;
+    /// [`D3d11va`](Decoder::D3d11va) the GPU alone, whose refusals are
+    /// errors, at the start or from [`decode`](Self::decode); and
+    /// [`Cpu`](Decoder::Cpu) the CPU alone, as [`cpu`](Self::cpu) but its
+    /// pictures only in memory until [`set_textures`](Self::set_textures)
+    /// asks for textures. [`MediaFoundation`](Decoder::MediaFoundation) and
+    /// [`Nvdec`](Decoder::Nvdec) are for exports only: `Unsupported` here.
+    pub fn with_decoder(device: &ID3D11Device, codec: VideoCodec, decoder: Decoder) -> Result<Self> {
+        match decoder {
+            Decoder::Auto => match Self::gpu(device, codec) {
+                Ok(mut decoder) => {
+                    decoder.trial = Some(Vec::new());
+                    Ok(decoder)
+                }
+                Err(first) => Self::cpu(device, codec)
+                    .map_err(|second| Error::Unsupported(format!("{}; {}", reason(&first), reason(&second)))),
+            },
+            Decoder::D3d11va => Self::gpu(device, codec),
+            Decoder::Cpu => {
+                let mut decoder = Self::cpu(device, codec)?;
+                decoder.textures = false;
                 Ok(decoder)
             }
-            Err(first) => Self::cpu(device, codec)
-                .map_err(|second| Error::Unsupported(format!("{}; {}", reason(&first), reason(&second)))),
+            _ => Err(Error::Unsupported(format!("VideoDecoder decodes with D3D11 or the CPU, not {decoder:?}"))),
         }
     }
 
@@ -559,7 +615,7 @@ impl VideoDecoder {
             VideoCodec::ProRes => return Err(Error::Unsupported("D3D11 decoding has no ProRes".into())),
         };
         let inner = Inner::Gpu { accel: Dxva { engine, output: Output::default() }, codec: hwdec::Decoder::new(codec)? };
-        Ok(Self { inner, codec, device: device.clone(), record: Vec::new(), trial: None, deinterlace: true })
+        Ok(Self { inner, codec, device: device.clone(), record: Vec::new(), trial: None, deinterlace: true, textures: true })
     }
 
     /// A decoder for `codec` on the CPU: this crate's own for H.264 (High
@@ -569,16 +625,31 @@ impl VideoDecoder {
     /// grain applied), MPEG-1/MPEG-2 (4:2:0 and 4:2:2, shown as 4:2:0),
     /// ProRes (every profile, as 10-bit 4:2:0) and HEVC (Main, Main 10 and
     /// the range extensions' profiles: 4:0:0 to 4:4:4 and up to 16 bits,
-    /// brought to 4:2:0). Its pictures are copied to NV12 or P010 textures
-    /// on `device`.
+    /// brought to 4:2:0). Its pictures are in memory and copied to NV12 or
+    /// P010 textures on `device`.
     pub fn cpu(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
         let cpu = Box::new(Cpu::new(codec)?);
-        Ok(Self { inner: Inner::Cpu(cpu), codec, device: device.clone(), record: Vec::new(), trial: None, deinterlace: true })
+        let device = device.clone();
+        Ok(Self { inner: Inner::Cpu(cpu), codec, device, record: Vec::new(), trial: None, deinterlace: true, textures: true })
     }
 
     /// Whether the CPU decodes, rather than the GPU.
     pub fn is_cpu(&self) -> bool {
         matches!(self.inner, Inner::Cpu(_))
+    }
+
+    /// The decoder in use: [`Decoder::D3d11va`], or [`Decoder::Cpu`], also
+    /// once [`Auto`](Decoder::Auto) has handed the stream to the CPU.
+    pub fn decoder(&self) -> Decoder {
+        if self.is_cpu() { Decoder::Cpu } else { Decoder::D3d11va }
+    }
+
+    /// Whether pictures the CPU decodes are copied to textures on the
+    /// device as well as kept in memory: on, except with
+    /// [`with_decoder`](Self::with_decoder) and [`Decoder::Cpu`]. Off, their
+    /// [`texture`](DecodedFrame::texture) is `None`.
+    pub fn set_textures(&mut self, on: bool) {
+        self.textures = on;
     }
 
     /// Whether interlaced H.264, MPEG-2 and ProRes pictures the CPU decodes
@@ -662,7 +733,7 @@ impl VideoDecoder {
                 output.held = Some((ready.generation, ready.slot));
                 let (x, y, width, height) = ready.shown.area;
                 DecodedFrame {
-                    texture: ready.texture,
+                    texture: Some(ready.texture),
                     index: ready.slot as u32,
                     x,
                     y,
@@ -677,14 +748,18 @@ impl VideoDecoder {
                     bit_depth: ready.shown.bit_depth,
                     interlaced: false,
                     top_field_first: false,
+                    memory: None,
                 }
             }
             Inner::Cpu(cpu) => {
                 // A picture that can't go to the GPU is left out.
                 let (f, texture) = loop {
                     let f = cpu.decoder.receive()?;
+                    if !self.textures {
+                        break (f, None);
+                    }
                     if let Ok(texture) = cpu.upload(&self.device, &f) {
-                        break (f, texture);
+                        break (f, Some(texture));
                     }
                 };
                 DecodedFrame {
@@ -703,6 +778,7 @@ impl VideoDecoder {
                     bit_depth: f.bit_depth,
                     interlaced: f.interlaced,
                     top_field_first: f.top_field_first,
+                    memory: Some(f),
                 }
             }
         };
@@ -739,8 +815,8 @@ impl VideoDecoder {
     }
 }
 
-/// Copies decoded pictures off the GPU as BGRA bytes, scaled, for
-/// thumbnails and small previews.
+/// Turns decoded pictures into BGRA bytes, scaled, for thumbnails and
+/// previews: the GPU's are copied off the GPU, the CPU's read from memory.
 ///
 /// Use it on the thread that decodes, or with the device's multithread
 /// protection on: it copies on the device's immediate context.
@@ -765,11 +841,14 @@ impl FrameReader {
     /// is 255. HDR comes out tone mapped to SDR.
     pub fn bgra(&mut self, frame: &DecodedFrame, width: u32, height: u32) -> Result<&[u8]> {
         let (w, h) = if width == 0 || height == 0 { (frame.width, frame.height) } else { (width, height) };
-        let nv12 = self.nv12(frame)?;
+        let nv12 = match &frame.memory {
+            Some(f) => crate::video_decode::nv12(f),
+            None => Cow::Owned(self.nv12(frame)?),
+        };
         // Scaled to even sizes, then cut to the odd ones.
         let (even_w, even_h) = (w.next_multiple_of(2), h.next_multiple_of(2));
         let scaled = if (even_w, even_h) == (frame.width, frame.height) {
-            &nv12
+            &*nv12
         } else {
             scale_nv12_into(&nv12, (frame.width, frame.height), (even_w, even_h), &mut self.scaled);
             &self.scaled
@@ -783,9 +862,13 @@ impl FrameReader {
     /// Copies a frame's visible area into tight 8-bit NV12 bytes; HDR is
     /// tone mapped to BT.709.
     pub(crate) fn nv12(&mut self, frame: &DecodedFrame) -> Result<Vec<u8>> {
+        if let Some(f) = &frame.memory {
+            return Ok(crate::video_decode::nv12(f).into_owned());
+        }
+        let texture = frame.texture.as_ref().ok_or(Error::Unsupported("the frame has no picture".into()))?;
         // SAFETY: Interface queries on a live texture.
         let (device, context) = unsafe {
-            let device = frame.texture.GetDevice()?;
+            let device = texture.GetDevice()?;
             let context = device.GetImmediateContext()?;
             (device, context)
         };
@@ -814,7 +897,7 @@ impl FrameReader {
         // SAFETY: The mapped rows are read within the pitch and height D3D11 reports.
         unsafe {
             let area = D3D11_BOX { left: frame.x, top: frame.y, front: 0, right: frame.x + w, bottom: frame.y + h, back: 1 };
-            context.CopySubresourceRegion(staging, 0, 0, 0, 0, &frame.texture, frame.index, Some(&area));
+            context.CopySubresourceRegion(staging, 0, 0, 0, 0, texture, frame.index, Some(&area));
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).context("Reading a decoded frame")?;
             let pitch = mapped.RowPitch as usize;
@@ -1290,21 +1373,7 @@ pub(crate) mod tests {
             each.sort_unstable();
             fnv(&each.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<_>>())
         };
-        // Access units start at a picture's first slice or the parameter sets ahead of it.
-        let hevc = |data: &[u8]| {
-            let mut units: Vec<Vec<u8>> = vec![Vec::new()];
-            let mut has_slice = false;
-            for nal in nal_units(data) {
-                let (slice, first) = (nal[0] >> 1 & 0x3f < 32, nal.get(2).is_some_and(|b| b & 0x80 != 0));
-                if has_slice && (!slice || first) {
-                    units.push(Vec::new());
-                    has_slice = false;
-                }
-                has_slice |= slice;
-                units.last_mut().unwrap().extend([&[0, 0, 1], nal].concat());
-            }
-            units
-        };
+        let hevc = hevc_units;
         let ivf = |data| crate::webp::vp8::tests::ivf(data).into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>();
         let cases = [
             ("c.265", VideoCodec::Hevc, hevc(include_bytes!("../hwdec/testdata/c.265")), 0x100b135848ddd183),
@@ -1329,13 +1398,31 @@ pub(crate) mod tests {
         }
     }
 
+    /// HEVC's access units, which start at a picture's first slice or the
+    /// parameter sets ahead of it.
+    fn hevc_units(data: &[u8]) -> Vec<Vec<u8>> {
+        let mut units: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut has_slice = false;
+        for nal in nal_units(data) {
+            let (slice, first) = (nal[0] >> 1 & 0x3f < 32, nal.get(2).is_some_and(|b| b & 0x80 != 0));
+            if has_slice && (!slice || first) {
+                units.push(Vec::new());
+                has_slice = false;
+            }
+            has_slice |= slice;
+            units.last_mut().unwrap().extend([&[0, 0, 1], nal].concat());
+        }
+        units
+    }
+
     /// A picture's visible area as it is on the GPU: tight NV12, or P010.
     fn raw(frame: &DecodedFrame) -> Vec<u8> {
         let bytes = if frame.bit_depth > 8 { 2 } else { 1 };
         let (w, h) = (frame.width, frame.height);
         // SAFETY: Readback through a staging texture, read within its pitch.
         unsafe {
-            let device = frame.texture.GetDevice().unwrap();
+            let texture = frame.texture.as_ref().unwrap();
+            let device = texture.GetDevice().unwrap();
             let context = device.GetImmediateContext().unwrap();
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -1352,7 +1439,7 @@ pub(crate) mod tests {
             device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
             let staging = staging.unwrap();
             let area = D3D11_BOX { left: frame.x, top: frame.y, front: 0, right: frame.x + w, bottom: frame.y + h, back: 1 };
-            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &frame.texture, frame.index, Some(&area));
+            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, texture, frame.index, Some(&area));
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
             let (pitch, w, h) = (mapped.RowPitch as usize, w as usize * bytes, h as usize);
@@ -1588,9 +1675,107 @@ pub(crate) mod tests {
                 Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: frame.index } },
             };
             let mut view = None;
-            video.CreateVideoProcessorInputView(&frame.texture, &enumerator, &desc, Some(&mut view)).unwrap();
+            video.CreateVideoProcessorInputView(frame.texture.as_ref().unwrap(), &enumerator, &desc, Some(&mut view)).unwrap();
             assert!(view.is_some());
         }
+    }
+
+    /// `each` of every picture of `units`, called as the picture comes.
+    fn frames<T>(decoder: &mut VideoDecoder, units: &[Vec<u8>], mut each: impl FnMut(DecodedFrame) -> T) -> Vec<T> {
+        let mut out = Vec::new();
+        for (i, unit) in units.iter().enumerate() {
+            decoder.decode(unit, i as i64).unwrap();
+            out.extend(std::iter::from_fn(|| decoder.receive()).map(&mut each));
+        }
+        decoder.flush().unwrap();
+        out.extend(std::iter::from_fn(|| decoder.receive()).map(&mut each));
+        out
+    }
+
+    /// A picture's visible area from its planes in memory: tight NV12, or P010.
+    fn planes(frame: &DecodedFrame) -> Vec<u8> {
+        let bytes = if frame.bit_depth > 8 { 2 } else { 1 };
+        let (w, h, stride) = (frame.width as usize * bytes, frame.height as usize, frame.stride().unwrap());
+        let (luma, chroma) = (frame.luma().unwrap(), frame.chroma().unwrap());
+        let luma = (0..h).flat_map(|row| &luma[row * stride..][..w]);
+        luma.chain((0..h / 2).flat_map(|row| &chroma[row * stride..][..w])).copied().collect()
+    }
+
+    #[test]
+    fn chooses_its_decoder() {
+        // No video decoding here, so the CPU takes every stream.
+        let device = warp_device();
+        for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Vp8, VideoCodec::Av1] {
+            assert_eq!(VideoDecoder::new(&device, codec).unwrap().decoder(), Decoder::Cpu);
+            assert_eq!(VideoDecoder::with_decoder(&device, codec, Decoder::Cpu).unwrap().decoder(), Decoder::Cpu);
+            assert!(VideoDecoder::with_decoder(&device, codec, Decoder::D3d11va).is_err());
+        }
+        for kind in [Decoder::MediaFoundation, Decoder::Nvdec] {
+            let made = VideoDecoder::with_decoder(&device, VideoCodec::H264, kind);
+            assert!(matches!(made, Err(Error::Unsupported(_))), "{kind:?}");
+        }
+    }
+
+    /// The CPU's pictures come in memory, the same as on their textures,
+    /// and without textures when only the CPU was asked for; BGRA read
+    /// from memory is what reading the texture gives.
+    #[test]
+    fn cpu_pictures_in_memory() {
+        let device = warp_device();
+        let cases = [
+            (VideoCodec::H264, access_units(include_bytes!("../hwdec/testdata/a.264")), 8, false),
+            (VideoCodec::Hevc, hevc_units(include_bytes!("../hwdec/testdata/d.265")), 10, true),
+            (VideoCodec::Hevc, hevc_units(include_bytes!("../hwdec/testdata/h.265")), 10, false),
+        ];
+        let mut reader = FrameReader::new();
+        for (codec, units, bit_depth, hdr) in cases {
+            let mut decoder = VideoDecoder::with_decoder(&device, codec, Decoder::Cpu).unwrap();
+            let in_memory = frames(&mut decoder, &units, |f| f);
+            assert!(!in_memory.is_empty());
+            let mut next = in_memory.iter();
+            // A texture is read before the next picture takes it.
+            let textured = frames(&mut VideoDecoder::cpu(&device, codec).unwrap(), &units, |mut b| {
+                let a = next.next().unwrap();
+                assert!(a.texture.is_none() && b.texture.is_some());
+                assert_eq!((a.bit_depth, a.is_hdr(), a.time), (bit_depth, hdr, b.time));
+                let on_gpu = raw(&b);
+                assert!(planes(a) == on_gpu && planes(&b) == on_gpu);
+                let from_memory = reader.bgra(a, 0, 0).unwrap().to_vec();
+                assert_eq!(from_memory.len(), a.width as usize * a.height as usize * 4);
+                // Read as the GPU's pictures are.
+                b.memory = None;
+                assert!(b.luma().is_none());
+                assert!(from_memory == reader.bgra(&b, 0, 0).unwrap());
+                let small = reader.bgra(a, 61, 35).unwrap().to_vec();
+                assert!(small == reader.bgra(&b, 61, 35).unwrap());
+            });
+            assert_eq!(textured.len(), in_memory.len());
+        }
+    }
+
+    /// On a GPU that decodes them, D3D11 decodes alone when asked to and
+    /// turns 10-bit VP9 down; `Auto` hands that to the CPU and says so.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn gpu_or_cpu_as_asked() {
+        let device = video_device().unwrap();
+        let units = access_units(include_bytes!("../hwdec/testdata/a.264"));
+        let mut decoder = VideoDecoder::with_decoder(&device, VideoCodec::H264, Decoder::D3d11va).unwrap();
+        let got = frames(&mut decoder, &units, |f| f);
+        assert_eq!((decoder.decoder(), got.len()), (Decoder::D3d11va, units.len()));
+        assert!(got.iter().all(|f| f.texture.is_some() && f.luma().is_none()));
+
+        let units: Vec<Vec<u8>> =
+            crate::webp::vp8::tests::ivf(include_bytes!("../hwdec/testdata/j.ivf")).into_iter().map(<[u8]>::to_vec).collect();
+        let mut decoder = VideoDecoder::new(&device, VideoCodec::Vp9).unwrap();
+        assert_eq!(decoder.decoder(), Decoder::D3d11va);
+        let got = frames(&mut decoder, &units, |f| f);
+        assert_eq!((decoder.decoder(), got.len()), (Decoder::Cpu, 12));
+        assert!(got.iter().all(|f| f.bit_depth == 10 && f.texture.is_some() && f.luma().is_some()));
+
+        let mut decoder = VideoDecoder::with_decoder(&device, VideoCodec::Vp9, Decoder::D3d11va).unwrap();
+        assert!(matches!(decoder.decode(&units[0], 0), Err(Error::Unsupported(_))));
+        assert_eq!(decoder.decoder(), Decoder::D3d11va);
     }
 
     fn drain(decoder: &mut VideoDecoder, out: &mut Vec<(i64, u32, u32)>) {

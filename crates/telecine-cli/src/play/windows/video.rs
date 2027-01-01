@@ -368,7 +368,8 @@ fn blt(
     frame: &DecodedFrame,
     dest: RECT,
 ) -> Result<()> {
-    let key = (frame.texture.as_raw() as usize, frame.index);
+    let texture = frame.texture.as_ref().ok_or("the frame has no texture")?;
+    let key = (texture.as_raw() as usize, frame.index);
     let view = match state.views.iter().find(|(k, _)| *k == key) {
         Some((_, view)) => view.clone(),
         None => {
@@ -379,7 +380,7 @@ fn blt(
             };
             let mut view = None;
             // SAFETY: A view of a live decoder texture slice.
-            unsafe { video_device.CreateVideoProcessorInputView(&frame.texture, &state.enumerator, &desc, Some(&mut view))? };
+            unsafe { video_device.CreateVideoProcessorInputView(texture, &state.enumerator, &desc, Some(&mut view))? };
             let view = view.ok_or("no input view")?;
             // The decoder keeps a fixed pool; a long list means it was replaced.
             if state.views.len() >= 64 {

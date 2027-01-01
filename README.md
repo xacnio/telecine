@@ -291,7 +291,7 @@ display order with their colour information (BT.601, BT.709, BT.2020, PQ, HLG):
 
 | System | Tried in turn | Pictures come as |
 |---|---|---|
-| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP9; then the CPU (H.264, HEVC, VP8, VP9, AV1, MPEG-1, MPEG-2, ProRes) | NV12 or P010 textures, nothing copied from the GPU |
+| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP9; then the CPU (H.264, HEVC, VP8, VP9, AV1, MPEG-1, MPEG-2, ProRes) | The GPU's as NV12 or P010 textures, nothing copied from the GPU; the CPU's as NV12 or P010 in memory, and as textures unless turned off |
 | Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP9), the CPU | NV12 or P010 in memory |
 | macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it), the CPU | NV12 or P010 in memory |
 
@@ -325,10 +325,22 @@ second of 1080p 422 HQ on one core and 300 on eight). Interlaced H.264,
 MPEG-2 and ProRes frames come deinterlaced unless
 `set_deinterlace(false)` asks for the woven fields, which `DecodedFrame` then
 marks. None of these needs a decoder library of the system. On
-Windows, CPU pictures are copied to NV12 or P010 textures on your device,
-so they draw like the GPU's. When a GPU decoder turns a stream down before its
-first picture, the next one takes over from the start. `FrameReader` turns any of these pictures
-into scaled BGRA, HDR tone mapped to SDR.
+Windows, CPU pictures are in memory (`DecodedFrame::luma` and `chroma`) and
+copied to NV12 or P010 textures on your device too, so they draw like the
+GPU's, unless `set_textures(false)` says otherwise. When a GPU decoder turns a stream down before its
+first picture, the next one takes over from the start.
+`VideoDecoder::with_decoder` picks the decoder on every system:
+`Decoder::Auto` (the GPU's, then the CPU's), one GPU decoder alone
+(`D3d11va` on Windows), whose refusals are errors, or `Decoder::Cpu`, whose
+pictures on Windows then stay in memory only; `decoder()` says which one
+decodes, the CPU once `Auto` has handed it the stream. On an 8-core,
+16-thread desktop CPU, 10 s of 1080p60 at 7 Mb/s (noisy test pictures at a
+game stream's bitrate) decode on the CPU at about 100 (H.264), 60 (HEVC) and
+50 (VP9) frames a second on one thread and 800, 350 and 330 on all of them;
+real time takes about 0.5 to 0.65 of a thread's time for H.264, 0.8 to 1.5
+for HEVC and 0.65 to 1 for VP9: 3 to 9% of the CPU. Other builds ran beside,
+so the rates on one thread are low. `FrameReader` turns any of these pictures
+into scaled BGRA, HDR tone mapped to SDR, the CPU's straight from memory.
 
 ### Playback and decoding
 
