@@ -1,5 +1,6 @@
 //! Exports of a small file, read back: frame counts, lengths, channels,
-//! fades, mirroring and the audio tracks' timing.
+//! fades, mirroring, fitting, colours, playing backwards and looping, and
+//! the audio tracks' timing.
 //!
 //! `testdata/two_tracks.mp4`: 2 s of a 128 x 72 test picture at 30 fps,
 //! H.264 without B-frames, a keyframe a second; AAC track "Tone", 440 Hz at
@@ -9,7 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{Export, ExportStats, Flip};
+use super::color::Color;
+use super::{detect_crop, Export, ExportStats, FitMode, Flip};
 use crate::codec::{AudioCodec, VideoCodec};
 use crate::demuxer::open_demuxer;
 use crate::video_reader::VideoReader;
@@ -35,13 +37,18 @@ impl Drop for Scratch {
 /// Exports with VP9 and FLAC; None where the system can't (no GPU on
 /// Windows, where the picture work needs one).
 fn export(name: &str, job: impl FnOnce(Export) -> Export) -> Option<(Scratch, ExportStats)> {
+    export_from(Path::new(SOURCE), name, job)
+}
+
+/// [`export`] of another source.
+fn export_from(source: &Path, name: &str, job: impl FnOnce(Export) -> Export) -> Option<(Scratch, ExportStats)> {
     #[cfg(windows)]
     if crate::gpu::Gpu::new().is_err() {
         eprintln!("no GPU: leaving out {name}");
         return None;
     }
     let out = Scratch::new(name);
-    let base = Export::new(SOURCE, &out.0)
+    let base = Export::new(source, &out.0)
         .codec(VideoCodec::Vp9)
         .rate(crate::RateControl::Quality(60))
         .audio_codec(AudioCodec::Flac);
@@ -64,6 +71,27 @@ fn frames(path: &Path) -> (Vec<f64>, Vec<u8>, (u32, u32)) {
         }
     }
     (means, first, size)
+}
+
+/// Each frame's picture as tight NV12, and the size.
+fn pictures(path: &Path) -> (Vec<Vec<u8>>, (u32, u32)) {
+    let mut reader = VideoReader::open(path, Decoder::Cpu).unwrap();
+    #[cfg(windows)]
+    let mut readback = FrameReader::new();
+    let (mut all, mut size) = (Vec::new(), (0, 0));
+    while let Some(frame) = reader.read().unwrap() {
+        size = (frame.width, frame.height);
+        #[cfg(windows)]
+        all.push(readback.nv12(&frame).unwrap());
+        #[cfg(not(windows))]
+        all.push(crate::video_decode::nv12(&frame).into_owned());
+    }
+    (all, size)
+}
+
+/// The mean difference of two pictures' samples.
+fn differ(a: &[u8], b: &[u8]) -> f64 {
+    a.iter().zip(b).map(|(p, q)| p.abs_diff(*q) as f64).sum::<f64>() / a.len().min(b.len()).max(1) as f64
 }
 
 /// Every audio track decoded: its title, rate, channels and samples.
@@ -257,4 +285,146 @@ fn normalize_brings_the_peak_to_its_level() {
     let (_, _, samples) = &sound(&out.0)[0];
     let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs()));
     assert!((peak - 10f32.powf(-3.0 / 20.0)).abs() < 2e-3, "{peak}");
+}
+
+#[test]
+fn fits_into_a_size_with_bars_or_cut() {
+    let fit = |mode| move |e: Export| e.fit(96, 128, mode);
+    let Some((red, stats)) = export("pad_red.mkv", |e| fit(FitMode::Pad)(e).pad_color(255, 0, 0)) else { return };
+    assert_eq!((stats.width, stats.height), (96, 128));
+    let (red, size) = pictures(&red.0);
+    assert_eq!(size, (96, 128));
+    // 128 x 72 into 96 wide is 54 high, from row 36; red is Y 63, Cb 102, Cr 240.
+    let picture = &red[0];
+    let (luma, chroma) = picture.split_at(96 * 128);
+    let bar = |rows: std::ops::Range<usize>| {
+        let y = luma[rows.start * 96..rows.end * 96].iter().map(|&v| v as f64).sum::<f64>() / (rows.len() * 96) as f64;
+        let c = &chroma[rows.start / 2 * 96..rows.end / 2 * 96];
+        let cb = c.iter().step_by(2).map(|&v| v as f64).sum::<f64>() / (c.len() / 2) as f64;
+        let cr = c.iter().skip(1).step_by(2).map(|&v| v as f64).sum::<f64>() / (c.len() / 2) as f64;
+        (y, cb, cr)
+    };
+    for rows in [0..32, 94..128] {
+        let (y, cb, cr) = bar(rows.clone());
+        let red = (y - 63.0).abs() < 2.0 && (cb - 102.0).abs() < 2.0 && (cr - 240.0).abs() < 3.0;
+        assert!(red, "{rows:?}: {y} {cb} {cr}");
+    }
+    // Black bars are found again, and cropped.
+    let Some((black, _)) = export("pad_black.mkv", fit(FitMode::Pad)) else { return };
+    let (x, y, w, h) = detect_crop(&black.0, None).unwrap();
+    assert!(x == 0 && w == 96 && y.abs_diff(36) <= 2 && h.abs_diff(54) <= 4, "{x} {y} {w} {h}");
+    let Some((cropped, stats)) = export_from(&black.0, "auto_crop.mkv", |e| e.auto_crop()) else { return };
+    assert_eq!((stats.width, stats.height), (w, h));
+    let (pictures_cropped, _) = pictures(&cropped.0);
+    let dark = pictures_cropped[0][..(w * 2) as usize].iter().filter(|&&v| v < 24).count();
+    assert!(dark < 8, "{dark} dark samples in the top rows");
+    // Filling the size, nothing is black.
+    let Some((cut, stats)) = export("cut.mkv", fit(FitMode::Crop)) else { return };
+    assert_eq!((stats.width, stats.height), (96, 128));
+    assert_eq!(detect_crop(&cut.0, None).unwrap(), (0, 0, 96, 128));
+    // The middle of the source, stretched to the height.
+    let turn = |e: Export| fit(FitMode::Crop)(e).rotate(super::Rotation::Clockwise);
+    let Some((turned, stats)) = export("turn_cut.mkv", turn) else { return };
+    assert_eq!((stats.width, stats.height), (96, 128));
+    assert!(pictures(&turned.0).0.len() == 60);
+}
+
+#[test]
+fn colours_change_as_the_sums_say() {
+    let fine = crate::RateControl::Quality(95);
+    let Some((plain, _)) = export("colour_plain.mkv", |e| e.rate(fine)) else { return };
+    let (plain, _) = pictures(&plain.0);
+    let luma = 128 * 72;
+    // The mean luma, and the chroma's mean distance from grey.
+    let measure = |picture: &[u8]| {
+        let (y, c) = picture.split_at(luma);
+        let y = y.iter().map(|&v| v as f64).sum::<f64>() / luma as f64;
+        let c = c.iter().map(|&v| (v as f64 - 128.0).abs()).sum::<f64>() / c.len() as f64;
+        (y, c)
+    };
+    let cases: [(&str, Color); 5] = [
+        ("bright", Color { brightness: 0.2, ..Color::default() }),
+        ("contrast", Color { contrast: 1.5, ..Color::default() }),
+        ("grey", Color { saturation: 0.0, ..Color::default() }),
+        ("gamma", Color { gamma: 2.0, ..Color::default() }),
+        ("all", Color { brightness: -0.1, contrast: 0.8, saturation: 1.6, gamma: 0.7 }),
+    ];
+    for (name, color) in cases {
+        let job = |e: Export| {
+            let e = e.rate(fine).brightness(color.brightness).contrast(color.contrast);
+            e.saturation(color.saturation).gamma(color.gamma)
+        };
+        let Some((out, _)) = export(&format!("colour_{name}.mkv"), job) else { return };
+        let (changed, _) = pictures(&out.0);
+        let tables = color.tables();
+        for k in [0, 20, 45] {
+            let mut expected = plain[k].clone();
+            super::color::apply(&mut expected, luma, &tables);
+            let ((y, c), (want_y, want_c)) = (measure(&changed[k]), measure(&expected));
+            eprintln!("{name} frame {k}: luma {y:.2} (sums {want_y:.2}), chroma {c:.2} (sums {want_c:.2})");
+            assert!((y - want_y).abs() < 0.6 && (c - want_c).abs() < 0.6, "{name} frame {k}");
+        }
+        if color.saturation == 0.0 {
+            assert!(changed[0][luma..].iter().all(|&v| v.abs_diff(128) <= 2));
+        }
+    }
+}
+
+#[test]
+fn plays_backwards() {
+    let Some((forward, _)) = export("forward.mkv", |e| e) else { return };
+    let Some((backward, stats)) = export("backward.mkv", |e| e.reverse()) else { return };
+    // In pieces of seven frames, each decoded from the keyframe before it.
+    let Some((pieces, _)) = export("pieces.mkv", |mut e| {
+        e.reverse_budget = 128 * 72 * 3 / 2 * 7;
+        e.reverse()
+    }) else {
+        return;
+    };
+    assert_eq!(stats.frames, 60);
+    let (forward, _) = pictures(&forward.0);
+    for path in [&backward.0, &pieces.0] {
+        let (backward, _) = pictures(path);
+        assert_eq!(backward.len(), 60);
+        // Each frame is most like the forward one as far from the end.
+        for (i, picture) in backward.iter().enumerate() {
+            let nearest = (0..60).min_by(|&a, &b| {
+                differ(picture, &forward[a]).total_cmp(&differ(picture, &forward[b]))
+            });
+            assert_eq!(nearest, Some(59 - i), "frame {i} of {}", path.display());
+        }
+    }
+    // The late track's tone comes first.
+    let (rate, channels, late) = &sound(&backward.0)[1];
+    let format = (*rate, *channels);
+    assert!((late.len() as f64 / *channels as f64 / *rate as f64 - 2.0).abs() < 0.01);
+    assert!(level(late, format, 880.0, (0.1, 0.9)) > 0.45);
+    assert!(level(late, format, 880.0, (1.1, 1.9)) < 0.01);
+}
+
+#[test]
+fn loops_run_on() {
+    let range = Duration::from_millis(500)..Duration::from_millis(1500);
+    let Some((out, stats)) = export("loops.mkv", |e| e.range(range.clone()).loops(3)) else { return };
+    assert_eq!((stats.frames, stats.duration), (90, Duration::from_secs(3)));
+    let (pictures, _) = pictures(&out.0);
+    assert_eq!(pictures.len(), 90);
+    // Each round starts with the same frame.
+    assert!(differ(&pictures[0], &pictures[30]) < 4.0 && differ(&pictures[0], &pictures[60]) < 4.0);
+    assert!(differ(&pictures[0], &pictures[15]) > 10.0);
+    let (rate, channels, late) = &sound(&out.0)[1];
+    let format = (*rate, *channels);
+    assert!((late.len() as f64 / *channels as f64 / *rate as f64 - 3.0).abs() < 0.01);
+    for round in 0..3 {
+        let at = round as f64;
+        assert!(level(late, format, 880.0, (at + 0.05, at + 0.45)) < 0.01, "round {round}");
+        assert!(level(late, format, 880.0, (at + 0.55, at + 0.95)) > 0.45, "round {round}");
+    }
+    // Backwards too.
+    let Some((out, stats)) = export("loops_back.mkv", |e| e.range(range).loops(2).reverse()) else { return };
+    assert_eq!(stats.frames, 60);
+    let (rate, channels, late) = &sound(&out.0)[1];
+    let format = (*rate, *channels);
+    assert!(level(late, format, 880.0, (1.05, 1.45)) > 0.45);
+    assert!(level(late, format, 880.0, (1.55, 1.95)) < 0.01);
 }

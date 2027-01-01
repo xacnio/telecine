@@ -301,6 +301,160 @@ impl Fade {
     }
 }
 
+const ADJUST: &str = r"
+Texture2D<float> luma_plane : register(t0);
+Texture2D<float2> chroma_plane : register(t1);
+cbuffer Adjust : register(b0) { float brightness; float contrast; float saturation; float inv_gamma; };
+
+float4 quad(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2(id & 1, id >> 1);
+    return float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1);
+}
+
+float4 luma(float4 p : SV_Position) : SV_Target {
+    float v = (luma_plane.Load(int3(int2(p.xy), 0)) * 255.0 - 16.0) / 219.0;
+    v = saturate((v - 0.5) * contrast + 0.5 + brightness);
+    return (16.0 + 219.0 * pow(v, inv_gamma)) / 255.0;
+}
+
+float4 chroma(float4 p : SV_Position) : SV_Target {
+    float2 c = chroma_plane.Load(int3(int2(p.xy), 0)) * 255.0;
+    return float4(clamp(128.0 + (c - 128.0) * contrast * saturation, 16.0, 240.0) / 255.0, 0, 0);
+}
+";
+
+/// Changes the brightness, contrast, saturation and gamma of part of NV12
+/// frames, BT.709 limited range like them, as the export's CPU tables do:
+/// each frame is copied aside and drawn back changed.
+pub(crate) struct Adjust {
+    context: ID3D11DeviceContext,
+    vertex: ID3D11VertexShader,
+    luma: ID3D11PixelShader,
+    chroma: ID3D11PixelShader,
+    raster: ID3D11RasterizerState,
+    constants: ID3D11Buffer,
+    copy: ID3D11Texture2D,
+    reads: [Option<ID3D11ShaderResourceView>; 2],
+    /// The part changed: x, y, width, height, all even.
+    place: (u32, u32, u32, u32),
+    /// Luma and chroma plane views of each target.
+    targets: Vec<(ID3D11RenderTargetView, ID3D11RenderTargetView)>,
+}
+
+impl Adjust {
+    /// For the `place` part of each NV12 texture in `targets`, all of one
+    /// size: `(brightness, contrast, saturation, gamma)`.
+    pub fn new(
+        device: &ID3D11Device,
+        targets: &[ID3D11Texture2D],
+        (brightness, contrast, saturation, gamma): (f32, f32, f32, f32),
+        place: (u32, u32, u32, u32),
+    ) -> Result<Self> {
+        let (vs, ps_luma, ps_chroma) = (
+            compile(ADJUST, s!("quad"), s!("vs_4_0"))?,
+            compile(ADJUST, s!("luma"), s!("ps_4_0"))?,
+            compile(ADJUST, s!("chroma"), s!("ps_4_0"))?,
+        );
+        let first = targets.first().ok_or(Error::Unsupported("no frames to change".into()))?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { first.GetDesc(&mut desc) };
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.CPUAccessFlags = 0;
+        desc.MiscFlags = 0;
+        unsafe {
+            let (mut vertex, mut luma, mut chroma) = (None, None, None);
+            device.CreateVertexShader(&vs, None, Some(&mut vertex)).context("Creating the colour shader")?;
+            device.CreatePixelShader(&ps_luma, None, Some(&mut luma)).context("Creating the colour shader")?;
+            device.CreatePixelShader(&ps_chroma, None, Some(&mut chroma)).context("Creating the colour shader")?;
+            let raster_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            let mut raster = None;
+            device.CreateRasterizerState(&raster_desc, Some(&mut raster)).context("Creating the colour rasterizer")?;
+            let values = [brightness, contrast, saturation, 1.0 / gamma];
+            let buffer_desc = D3D11_BUFFER_DESC {
+                ByteWidth: 16,
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let data = D3D11_SUBRESOURCE_DATA { pSysMem: values.as_ptr().cast(), SysMemPitch: 0, SysMemSlicePitch: 0 };
+            let mut constants = None;
+            device
+                .CreateBuffer(&buffer_desc, Some(&data), Some(&mut constants))
+                .context("Creating the colour constants")?;
+            let mut copy = None;
+            device.CreateTexture2D(&desc, None, Some(&mut copy)).context("Creating the colour copy")?;
+            let copy: ID3D11Texture2D = copy.ok_or(Error::Unsupported("no colour copy".into()))?;
+            let read = |format| -> Result<Option<ID3D11ShaderResourceView>> {
+                let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
+                    },
+                };
+                let mut view = None;
+                device.CreateShaderResourceView(&copy, Some(&desc), Some(&mut view)).context("Reading an NV12 plane")?;
+                Ok(view)
+            };
+            let reads = [read(DXGI_FORMAT_R8_UNORM)?, read(DXGI_FORMAT_R8G8_UNORM)?];
+            let views = targets.iter().map(|target| plane_views(device, target)).collect::<Result<Vec<_>>>()?;
+            let missing = || Error::Unsupported("the GPU made no colour object".into());
+            Ok(Self {
+                context: device.GetImmediateContext().context("Creating the colour shader")?,
+                vertex: vertex.ok_or_else(missing)?,
+                luma: luma.ok_or_else(missing)?,
+                chroma: chroma.ok_or_else(missing)?,
+                raster: raster.ok_or_else(missing)?,
+                constants: constants.ok_or_else(missing)?,
+                copy,
+                reads,
+                place,
+                targets: views,
+            })
+        }
+    }
+
+    /// Changes target `slot` of `textures`, the targets it was made for.
+    pub fn draw(&self, textures: &[ID3D11Texture2D], slot: usize) -> Result<()> {
+        let (luma_view, chroma_view) = self.targets.get(slot).ok_or(Error::Unsupported("no such frame".into()))?;
+        let texture = textures.get(slot).ok_or(Error::Unsupported("no such frame".into()))?;
+        let (x, y, w, h) = self.place;
+        let ctx = &self.context;
+        unsafe {
+            ctx.CopyResource(&self.copy, texture);
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&self.vertex, None);
+            ctx.PSSetShaderResources(0, Some(&self.reads));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            ctx.OMSetBlendState(None, None, u32::MAX);
+            ctx.RSSetState(&self.raster);
+            for (view, shader, scale) in [(luma_view, &self.luma, 1), (chroma_view, &self.chroma, 2)] {
+                ctx.OMSetRenderTargets(Some(&[Some(view.clone())]), None);
+                ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    TopLeftX: (x / scale) as f32,
+                    TopLeftY: (y / scale) as f32,
+                    Width: (w / scale) as f32,
+                    Height: (h / scale) as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]));
+                ctx.PSSetShader(shader, None);
+                ctx.Draw(4, 0);
+            }
+            ctx.OMSetRenderTargets(None, None);
+            ctx.PSSetShaderResources(0, Some(&[None, None]));
+        }
+        Ok(())
+    }
+}
+
 /// Compiles `entry` of HLSL `source` for `target`.
 fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
     let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);

@@ -56,6 +56,11 @@ pub(crate) struct Converter {
     flip: (bool, bool),
     /// Width and height of an input pixel.
     pixel_aspect: (u32, u32),
+    /// Where the picture goes in the output, `(x, y, width, height)`; the
+    /// largest part of its shape, centred, by default.
+    place: Option<(u32, u32, u32, u32)>,
+    /// Y, Cb and Cr of the output around the picture; black by default.
+    background: Option<[u8; 3]>,
 }
 
 /// How a decoded picture's samples read: the texture's format and its
@@ -133,6 +138,8 @@ impl Converter {
             turns: 0,
             flip: (false, false),
             pixel_aspect: (1, 1),
+            place: None,
+            background: None,
         })
     }
 
@@ -147,6 +154,14 @@ impl Converter {
     /// Mirrors the input left to right and top to bottom, before turning it.
     pub fn set_flip(&mut self, flip: (bool, bool)) {
         self.flip = flip;
+        self.state = None;
+    }
+
+    /// Puts the picture at `place` of the output, `(x, y, width, height)`,
+    /// with `background` (Y, Cb and Cr) around it.
+    pub fn set_place(&mut self, place: (u32, u32, u32, u32), background: [u8; 3]) {
+        self.place = Some(place);
+        self.background = Some(background);
         self.state = None;
     }
 
@@ -311,7 +326,10 @@ impl Converter {
             (in_w, in_h) = (in_h, in_w);
         }
         let (out_w, out_h) = self.output_size;
-        let dest = fit(in_w, in_h, out_w, out_h);
+        let dest = match self.place {
+            Some((x, y, w, h)) => RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 },
+            None => fit(in_w, in_h, out_w, out_h),
+        };
         unsafe {
             let ctx = &self.video_context;
             ctx.VideoProcessorSetStreamSourceRect(&state.processor, 0, true, Some(&source));
@@ -378,8 +396,12 @@ impl Converter {
                 context.VideoProcessorSetStreamMirror(&processor, 0, true, self.flip.0, self.flip.1);
             }
             // Bars around a resized window come out black.
+            let (y, cb, cr) = match self.background {
+                Some([y, cb, cr]) => (y as f32 / 255., cb as f32 / 255., cr as f32 / 255.),
+                None => (16. / 255., 0.5, 0.5),
+            };
             let black = D3D11_VIDEO_COLOR {
-                Anonymous: D3D11_VIDEO_COLOR_0 { YCbCr: D3D11_VIDEO_COLOR_YCbCrA { Y: 16. / 255., Cb: 0.5, Cr: 0.5, A: 1. } },
+                Anonymous: D3D11_VIDEO_COLOR_0 { YCbCr: D3D11_VIDEO_COLOR_YCbCrA { Y: y, Cb: cb, Cr: cr, A: 1. } },
             };
             ctx.VideoProcessorSetOutputBackgroundColor(&processor, true, &black);
 

@@ -7,8 +7,9 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::timeline::Timeline;
-use super::{audio, container_for, output_size, Export, ExportStats, Rotation};
+use super::layout::Layout;
+use super::timeline::{Pass, Timeline};
+use super::{audio, color, container_for, Export, ExportStats, Rotation};
 use crate::clock::HNS_PER_SEC;
 use crate::codec::AudioCodec;
 use crate::error::{Error, Result};
@@ -41,27 +42,15 @@ impl Export {
         let rate = self.output_rate(source_video.fps);
         let exact_fps = rate.map_or(source_video.fps, |(num, den)| num as f64 / den as f64).max(1.0);
         let fps = exact_fps.round().max(1.0) as u32;
-        let length = ((end - start) as f64 / self.speed).round() as i64;
-        let (mut shown_w, mut shown_h) = match self.crop {
-            Some((x, y, w, h)) => {
-                let (x, y) = (x.min(source_video.width.saturating_sub(2)), y.min(source_video.height.saturating_sub(2)));
-                (w.clamp(2, source_video.width - x), h.clamp(2, source_video.height - y))
-            }
-            None => (source_video.width, source_video.height),
-        };
+        let length = self.output_length((start, end));
         // Pixels that aren't square become square ones: the first frame
         // says how they are.
         let mut video = VideoReader::open(&self.source, self.decoder)?;
         let aspect = video.read()?.map_or((1, 1), |frame| frame.sample_aspect);
         video.seek(0)?;
-        if aspect.0 > 0 && aspect.1 > 0 && aspect.0 != aspect.1 {
-            shown_w = ((shown_w as u64 * aspect.0 as u64 + aspect.1 as u64 / 2) / aspect.1 as u64).max(2) as u32;
-        }
         let turns = self.rotation.map_or(0, Rotation::turns);
-        if turns % 2 == 1 {
-            (shown_w, shown_h) = (shown_h, shown_w);
-        }
-        let (width, height) = output_size(shown_w, shown_h, self.max_height);
+        let layout = self.layout((source_video.width, source_video.height), aspect);
+        let (width, height) = layout.size;
         let container = match self.container {
             Some(container) => container,
             None => container_for(&self.target)?,
@@ -90,7 +79,8 @@ impl Export {
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(fps as usize * 2 + 256);
         let keyint = self.keyint(exact_fps);
         let mut encoder = VideoOut::open(&self, (width, height), (fps, keyint), mux_tx.clone())?;
-        let mut picture = Pipeline::new(self.crop, (self.flip, turns), (width, height), self.watermark.as_ref());
+        let mut picture = Pipeline::laid_out(&layout, (self.flip, turns), color::yuv(self.pad_color), &self.color)
+            .watermarked(self.watermark.as_ref());
         let writer = {
             let (outputs, stats) = (outputs.clone(), stats.clone());
             let audio = audio_tracks.described.clone();
@@ -105,67 +95,38 @@ impl Export {
         drop(mux_tx);
 
         let frame_hns = (HNS_PER_SEC as f64 / source_video.fps.max(1.0)) as i64;
-        let out_frame = (HNS_PER_SEC as f64 / exact_fps) as i64;
-        let mut timeline = Timeline::new(start, self.speed, rate, length);
-        let fades = self.fades_hns();
         let luma = width as usize * height as usize;
-        let mut out = Out { encoder: &mut encoder, frames: 0, faded: Vec::new(), luma };
-        // The last picture as it was, to show again.
-        let mut held: Vec<u8> = Vec::new();
+        let passes = self.passes((start, end), frame_hns, luma * 3 / 2);
+        let mut show = Show {
+            out: Out { encoder: &mut encoder, frames: 0, faded: Vec::new(), luma },
+            timeline: Timeline::new(0, self.speed, rate, length),
+            fades: self.fades_hns(),
+            out_frame: (HNS_PER_SEC as f64 / exact_fps) as i64,
+            length,
+            held: Vec::new(),
+            hold: rate.is_some(),
+            last: None,
+        };
         let mut cancelled = false;
-        let mut last_time = None;
-        let video_result = std::thread::scope(|scope| -> Result<()> {
-            if start > 0 {
-                video.seek(start)?;
-            }
-            // Decoding runs beside the picture work and the encoder.
-            let (decoded_tx, decoded_rx) = mpsc::sync_channel::<Result<DecodedFrame>>(4);
-            scope.spawn(move || {
-                loop {
-                    let next = video.read().transpose();
-                    let last = !matches!(next, Some(Ok(_)));
-                    if next.is_none_or(|next| decoded_tx.send(next).is_err()) || last {
-                        break;
-                    }
-                }
-            });
-            for decoded in decoded_rx {
-                let decoded = decoded?;
-                let time = decoded.time;
-                if time >= end {
-                    break;
-                }
-                // Frames before the cut decode only to reach it.
-                if time + frame_hns / 2 < start {
-                    continue;
-                }
-                last_time = Some(time);
-                let placed = timeline.place(time);
-                for &pts in &placed.repeats {
-                    out.send(&held, pts, timeline.fade(pts, out_frame, fades))?;
-                }
-                let Some(&pts) = placed.times.last() else { continue };
-                let nv12 = picture.frame(&decoded)?;
-                if rate.is_some() {
-                    held.clear();
-                    held.extend_from_slice(nv12);
-                }
-                for &pts in &placed.times {
-                    out.send(nv12, pts, timeline.fade(pts, out_frame, fades))?;
-                }
-                if !progress((pts as f64 / length as f64).clamp(0.0, 1.0)) {
+        let video_result = (|| -> Result<()> {
+            for pass in &passes {
+                let go_on = match pass.reversed {
+                    false => forward(&mut video, pass, &mut picture, &mut show, &mut progress)?,
+                    true => backward(&mut video, pass, &mut picture, &mut show, &mut progress)?,
+                };
+                if !go_on {
                     cancelled = true;
-                    break;
+                    return Ok(());
                 }
             }
-            if !cancelled && let Some(time) = last_time {
-                for pts in timeline.tail(time + frame_hns) {
-                    out.send(&held, pts, timeline.fade(pts, out_frame, fades))?;
+            if let Some(time) = show.last {
+                for pts in show.timeline.tail(time + frame_hns) {
+                    show.repeat(pts)?;
                 }
             }
             Ok(())
-        });
-        let frames = out.frames;
+        })();
+        let frames = show.out.frames;
         let finished = encoder.finish();
         let audio_result = audio_tracks.join();
         let written = writer.join().map_err(|_| Error::Stopped("the file writer"))?;
@@ -186,6 +147,130 @@ impl Export {
             height,
             speed: seconds / began.elapsed().as_secs_f64().max(1e-6),
         })
+    }
+}
+
+/// Reads the frames of a forward pass, decoding beside the picture work and
+/// the encoder. False when `progress` cancels.
+fn forward(
+    video: &mut VideoReader,
+    pass: &Pass,
+    picture: &mut Pipeline,
+    show: &mut Show,
+    progress: &mut dyn FnMut(f64) -> bool,
+) -> Result<bool> {
+    if let Some(at) = pass.seek {
+        video.seek(at)?;
+    }
+    std::thread::scope(|scope| {
+        let (decoded_tx, decoded_rx) = mpsc::sync_channel::<Result<DecodedFrame>>(4);
+        scope.spawn(move || {
+            loop {
+                let next = video.read().transpose();
+                let last = !matches!(next, Some(Ok(_)));
+                if next.is_none_or(|next| decoded_tx.send(next).is_err()) || last {
+                    break;
+                }
+            }
+        });
+        for decoded in decoded_rx {
+            let decoded = decoded?;
+            if pass.past(decoded.time) {
+                break;
+            }
+            // Frames before the cut decode only to reach it.
+            if !pass.takes(decoded.time) {
+                continue;
+            }
+            let times = show.place(pass.time(decoded.time))?;
+            if times.is_empty() {
+                continue;
+            }
+            let nv12 = picture.frame(&decoded)?;
+            if !show.show(nv12, &times, progress)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
+}
+
+/// Decodes a piece of the range, then shows its frames last first. False
+/// when `progress` cancels.
+fn backward(
+    video: &mut VideoReader,
+    pass: &Pass,
+    picture: &mut Pipeline,
+    show: &mut Show,
+    progress: &mut dyn FnMut(f64) -> bool,
+) -> Result<bool> {
+    if let Some(at) = pass.seek {
+        video.seek(at)?;
+    }
+    let mut pictures = Vec::new();
+    while let Some(decoded) = video.read()? {
+        if pass.past(decoded.time) {
+            break;
+        }
+        if pass.takes(decoded.time) {
+            pictures.push((decoded.time, picture.frame(&decoded)?.to_vec()));
+        }
+    }
+    for (time, nv12) in pictures.iter().rev() {
+        let times = show.place(pass.time(*time))?;
+        if !times.is_empty() && !show.show(nv12, &times, progress)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The export's frames placed on its clock and shown: the last one kept to
+/// show again where frames are missing.
+struct Show<'a> {
+    out: Out<'a>,
+    timeline: Timeline,
+    fades: (i64, i64),
+    /// How long an output frame is, 100 ns.
+    out_frame: i64,
+    length: i64,
+    held: Vec<u8>,
+    /// Whether frames can be shown again: with a frame rate.
+    hold: bool,
+    /// The time of the last frame placed.
+    last: Option<i64>,
+}
+
+impl Show<'_> {
+    /// Places the frame at `time` on the export's clock, first showing the
+    /// one before again where it is due; the times it is shown at, none
+    /// when it is dropped.
+    fn place(&mut self, time: i64) -> Result<Vec<i64>> {
+        self.last = Some(time);
+        let placed = self.timeline.place(time);
+        for &pts in &placed.repeats {
+            self.repeat(pts)?;
+        }
+        Ok(placed.times)
+    }
+
+    /// Shows the frame kept again at `pts`.
+    fn repeat(&mut self, pts: i64) -> Result<()> {
+        let level = self.timeline.fade(pts, self.out_frame, self.fades);
+        self.out.send(&self.held, pts, level)
+    }
+
+    /// Shows `nv12` at `times`. False when `progress` cancels.
+    fn show(&mut self, nv12: &[u8], times: &[i64], progress: &mut dyn FnMut(f64) -> bool) -> Result<bool> {
+        if self.hold {
+            self.held.clear();
+            self.held.extend_from_slice(nv12);
+        }
+        for &pts in times {
+            self.out.send(nv12, pts, self.timeline.fade(pts, self.out_frame, self.fades))?;
+        }
+        let at = times.last().copied().unwrap_or(0);
+        Ok(progress((at as f64 / self.length.max(1) as f64).clamp(0.0, 1.0)))
     }
 }
 
@@ -214,14 +299,19 @@ impl Out<'_> {
 }
 
 /// A decoded frame into the export's NV12: BT.709 limited range, cropped,
-/// scaled, turned and watermarked.
+/// scaled, turned, its colours changed, put in its place and watermarked.
 struct Pipeline {
     crop: Option<(u32, u32, u32, u32)>,
     /// Mirrored left to right and top to bottom, before turning.
     flip: (bool, bool),
     turns: u32,
+    /// The picture's size.
     size: (u32, u32),
     overlay: Option<Overlay>,
+    /// Tables for the luma and chroma samples, when the colours change.
+    color: Option<([u8; 256], [u8; 256])>,
+    /// The output the picture goes into, bars around it.
+    canvas: Option<Canvas>,
     /// The source size the scalers were made for, and them.
     scalers: Option<((u32, u32), Scaler, Scaler)>,
     scaled: Vec<u8>,
@@ -241,7 +331,34 @@ impl Pipeline {
             Overlay::new(&picture, watermark.opacity, place)
         });
         let (scaled, turned, range) = (Vec::new(), Vec::new(), Vec::new());
-        Self { crop, flip, turns, size, overlay, scalers: None, scaled, turned, range }
+        Self { crop, flip, turns, size, overlay, color: None, canvas: None, scalers: None, scaled, turned, range }
+    }
+
+    /// For an export's `layout`, bars `pad` (Y, Cb and Cr), colours changed by `color`.
+    fn laid_out(layout: &Layout, flip_turns: ((bool, bool), u32), pad: [u8; 3], color: &color::Color) -> Self {
+        let (x, y, w, h) = layout.place;
+        let mut pipeline = Self::new(Some(layout.crop), flip_turns, (w, h), None);
+        pipeline.color = color.changes().then(|| color.tables());
+        if layout.padded() {
+            let (width, height) = (layout.size.0 as usize, layout.size.1 as usize);
+            let mut data = vec![pad[0]; width * height];
+            data.extend([pad[1], pad[2]].iter().cycle().take(width * height / 2));
+            pipeline.canvas = Some(Canvas { at: (x as usize, y as usize), width, data });
+        }
+        pipeline
+    }
+
+    /// Draws `watermark` over the output.
+    fn watermarked(mut self, watermark: Option<&super::Watermark>) -> Self {
+        let size = match &self.canvas {
+            Some(canvas) => (canvas.width as u32, (canvas.data.len() / canvas.width * 2 / 3) as u32),
+            None => self.size,
+        };
+        self.overlay = watermark.map(|watermark| {
+            let (picture, place) = watermark.placed(size);
+            Overlay::new(&picture, watermark.opacity, place)
+        });
+        self
     }
 
     /// The part of a `width` x `height` picture kept, on even numbers.
@@ -296,10 +413,43 @@ impl Pipeline {
             turn_plane(scaled_chroma, (scaled_w as usize / 2, scaled_h as usize / 2), 2, self.turns, turned_chroma);
             &mut self.turned
         };
+        if let Some(tables) = &self.color {
+            color::apply(out, plane, tables);
+        }
+        let (out, out_w) = match &mut self.canvas {
+            Some(canvas) => {
+                canvas.put(out, (out_w as usize, out_h as usize));
+                (&mut canvas.data, canvas.width)
+            }
+            None => (out, out_w as usize),
+        };
         if let Some(overlay) = &self.overlay {
-            overlay.draw(out, out_w as usize, plane);
+            let luma = out.len() * 2 / 3;
+            overlay.draw(out, out_w, luma);
         }
         Ok(out)
+    }
+}
+
+/// An output picture with bars, the picture's place in it.
+struct Canvas {
+    at: (usize, usize),
+    width: usize,
+    data: Vec<u8>,
+}
+
+impl Canvas {
+    /// Copies a tight NV12 `picture` of `(w, h)` into its place.
+    fn put(&mut self, picture: &[u8], (w, h): (usize, usize)) {
+        let ((x, y), width, plane) = (self.at, self.width, self.data.len() * 2 / 3);
+        let (luma, chroma) = self.data.split_at_mut(plane);
+        for row in 0..h {
+            luma[(y + row) * width + x..][..w].copy_from_slice(&picture[row * w..][..w]);
+        }
+        let from = &picture[w * h..];
+        for row in 0..h / 2 {
+            chroma[(y / 2 + row) * width + x..][..w].copy_from_slice(&from[row * w..][..w]);
+        }
     }
 }
 

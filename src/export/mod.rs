@@ -11,12 +11,16 @@ use crate::output::Container;
 use crate::tuning::{Encoder, Tuning};
 use crate::Decoder;
 
+pub use bars::detect_crop;
 pub use join::{Join, JoinMethod, JoinStats};
 pub(crate) use sound::silent_packet;
 
 mod alone;
 pub(crate) mod audio;
+mod bars;
+mod color;
 mod join;
+mod layout;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod portable;
 #[cfg(test)]
@@ -30,6 +34,12 @@ mod windows;
 /// Cuts a part of a file and encodes it again. Every audio track is kept,
 /// with its title, unless [`audio_tracks`](Self::audio_tracks) picks some or
 /// [`mix_audio`](Self::mix_audio) mixes them.
+///
+/// The picture goes through these in order: the [crop](Self::crop),
+/// square pixels, the [mirror](Self::flip) and the [turn](Self::rotate),
+/// the [fit](Self::fit) into a size or the [height cap](Self::max_height),
+/// the colours ([brightness](Self::brightness) and the others, not on the
+/// fit's bars), the [watermark](Self::watermark) and the fades.
 ///
 /// The crate's [`Demuxer`](crate::Demuxer) reads the source and
 /// [`VideoDecoder`](crate::VideoDecoder)'s decoders decode it. On Windows
@@ -82,6 +92,29 @@ pub struct Export {
     volume: f32,
     channels: Option<u16>,
     sample_rate: Option<u32>,
+    auto_crop: bool,
+    fit: Option<(u32, u32, FitMode)>,
+    pad_color: [u8; 3],
+    color: color::Color,
+    reverse: bool,
+    loops: u32,
+    /// Bytes of output frames held at once when playing backwards.
+    reverse_budget: usize,
+}
+
+/// Bytes of frames an export playing backwards holds at once.
+const REVERSE_BUDGET: usize = 1 << 30;
+
+/// How [`Export::fit`] fills its size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FitMode {
+    /// The whole picture, as large as fits, with bars of the
+    /// [pad colour](Export::pad_color) around it.
+    #[default]
+    Pad,
+    /// The picture fills the size; what overflows is cut, as much on each side.
+    Crop,
 }
 
 /// A mirroring of the picture, for [`Export::flip`].
@@ -255,6 +288,13 @@ impl Export {
             volume: 1.0,
             channels: None,
             sample_rate: None,
+            auto_crop: false,
+            fit: None,
+            pad_color: [0, 0, 0],
+            color: color::Color::default(),
+            reverse: false,
+            loops: 1,
+            reverse_budget: REVERSE_BUDGET,
         }
     }
 
@@ -325,6 +365,80 @@ impl Export {
     /// (rounded to even numbers), before turning and scaling.
     pub fn crop(mut self, x: u32, y: u32, width: u32, height: u32) -> Self {
         self.crop = Some((x, y, width, height));
+        self
+    }
+
+    /// Crops the black bars around the picture, as [`detect_crop`] finds
+    /// them over the range, in place of a [`crop`](Self::crop).
+    pub fn auto_crop(mut self) -> Self {
+        self.auto_crop = true;
+        self
+    }
+
+    /// Makes the video exactly `width` by `height` (rounded to even
+    /// numbers), such as 1080 by 1920 for a vertical clip: the picture,
+    /// cropped, mirrored and turned, is scaled to fit with bars around it,
+    /// or to fill with its overflow cut. A [`max_height`](Self::max_height)
+    /// scales the size down, keeping its shape.
+    pub fn fit(mut self, width: u32, height: u32, mode: FitMode) -> Self {
+        self.fit = Some((width.max(2), height.max(2), mode));
+        self
+    }
+
+    /// The colour of the bars [`fit`](Self::fit) pads with, as red, green
+    /// and blue; black by default.
+    pub fn pad_color(mut self, red: u8, green: u8, blue: u8) -> Self {
+        self.pad_color = [red, green, blue];
+        self
+    }
+
+    /// Lightens (up to 1) or darkens (down to -1) the picture by that share
+    /// of the range from black to white.
+    pub fn brightness(mut self, amount: f32) -> Self {
+        self.color.brightness = if amount.is_finite() { amount.clamp(-1.0, 1.0) } else { 0.0 };
+        self
+    }
+
+    /// Stretches the picture's tones away from mid grey by `factor`, 1
+    /// leaving them; 0 is flat grey, 2 twice the contrast, at most 4. The
+    /// colours' strength goes with it.
+    pub fn contrast(mut self, factor: f32) -> Self {
+        self.color.contrast = if factor.is_finite() { factor.clamp(0.0, 4.0) } else { 1.0 };
+        self
+    }
+
+    /// Strengthens the colours by `factor`, 0 (grey) to 3; 1 leaves them.
+    pub fn saturation(mut self, factor: f32) -> Self {
+        self.color.saturation = if factor.is_finite() { factor.clamp(0.0, 3.0) } else { 1.0 };
+        self
+    }
+
+    /// Gamma correction, 0.1 to 10: above 1 lifts the shadows and mid
+    /// tones, below 1 deepens them; black and white stay.
+    pub fn gamma(mut self, gamma: f32) -> Self {
+        self.color.gamma = if gamma.is_finite() { gamma.clamp(0.1, 10.0) } else { 1.0 };
+        self
+    }
+
+    /// Takes the colour out: [`saturation`](Self::saturation) 0.
+    pub fn grayscale(self) -> Self {
+        self.saturation(0.0)
+    }
+
+    /// Plays the range backwards, picture and sound. The frames are decoded
+    /// forward in pieces of up to 1 GiB of output pictures, each from the
+    /// keyframe before it, and written last first: a longer range takes
+    /// longer, not more memory. The sound of the range is held whole,
+    /// about 23 MB a minute a track.
+    pub fn reverse(mut self) -> Self {
+        self.reverse = true;
+        self
+    }
+
+    /// Plays the range `count` times in a row, picture and sound running
+    /// on; the fades come at the start and the end of the whole.
+    pub fn loops(mut self, count: u32) -> Self {
+        self.loops = count.max(1);
         self
     }
 
@@ -549,7 +663,10 @@ impl Export {
                     #[cfg(windows)]
                     crate::mf::com_thread()?;
                     let target = self.target.clone();
-                    let result = self.trimmed().and_then(|export| export.export(progress));
+                    let result = self
+                        .trimmed()
+                        .and_then(|mut export| export.resolve_crop().map(|_| export))
+                        .and_then(|export| export.export(progress));
                     if result.is_err() {
                         let _ = std::fs::remove_file(&target);
                     }
@@ -575,7 +692,36 @@ impl Export {
             speed: self.speed,
             fades: (self.fades.0.as_secs_f64(), self.fades.1.as_secs_f64()),
             mix: self.mix_audio,
+            reverse: self.reverse,
+            loops: self.loops,
         }
+    }
+
+    /// The output's length for the `(start, end)` range, 100 ns.
+    fn output_length(&self, (start, end): (i64, i64)) -> i64 {
+        ((end - start) as f64 * self.loops as f64 / self.speed).round() as i64
+    }
+
+    /// The crop, found when it is automatic.
+    fn resolve_crop(&mut self) -> Result<()> {
+        if self.auto_crop && !self.no_video {
+            let (x, y, w, h) = detect_crop(&self.source, self.range.clone())?;
+            self.crop = Some((x, y, w, h));
+        }
+        Ok(())
+    }
+
+    /// Lays out a `source` picture of `aspect` pixels.
+    fn layout(&self, source: (u32, u32), aspect: (u32, u32)) -> layout::Layout {
+        let turns = self.rotation.map_or(0, Rotation::turns);
+        layout::layout(source, aspect, self.crop, turns, self.fit, self.max_height)
+    }
+
+    /// The reads through the source of an export of `(start, end)` with
+    /// frames `frame` long, whose output pictures are `bytes` each.
+    fn passes(&self, range: (i64, i64), frame: i64, bytes: usize) -> Vec<timeline::Pass> {
+        let piece = self.reverse.then(|| (self.reverse_budget / bytes.max(1)).max(2));
+        timeline::passes(range, frame, self.loops, piece)
     }
 
     /// The output's audio tracks and what each is made of: the source's

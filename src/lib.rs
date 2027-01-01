@@ -244,7 +244,9 @@ pub use encode::soft::Preset;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use detect::{Detect, Detection, SceneChange};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-pub use export::{Corner, Export, ExportStats, Flip, Join, JoinMethod, JoinStats, Rotation, Watermark};
+pub use export::{
+    detect_crop, Corner, Export, ExportStats, FitMode, Flip, Join, JoinMethod, JoinStats, Rotation, Watermark,
+};
 #[cfg(windows)]
 pub use gpu::GpuPriority;
 #[cfg(windows)]

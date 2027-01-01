@@ -48,6 +48,10 @@ pub(super) struct Settings {
     pub fades: (f64, f64),
     /// Every track into one.
     pub mix: bool,
+    /// The source's tracks backwards.
+    pub reverse: bool,
+    /// Times the source's tracks play through the range.
+    pub loops: u32,
 }
 
 impl Settings {
@@ -58,7 +62,12 @@ impl Settings {
 
     /// Whether anything changes the sound, so no track can be copied.
     fn changes_sound(&self) -> bool {
-        self.measures() || self.volume != 1.0 || self.speed != 1.0 || self.fades != (0.0, 0.0)
+        self.measures()
+            || self.volume != 1.0
+            || self.speed != 1.0
+            || self.fades != (0.0, 0.0)
+            || self.reverse
+            || self.loops > 1
     }
 
     /// Whether the sound is read once first, to measure it.
@@ -315,7 +324,7 @@ fn sound(
     if let [input] = inputs {
         let mut timed = Timed::new(input.retimed, settings);
         let mut out = Vec::new();
-        let read = input.read(format, |samples| {
+        let read = input.played(settings, |samples| {
             out.clear();
             timed.push(samples, &mut out);
             if give(&out)? { Ok(()) } else { Err(Error::Stopped(ENOUGH)) }
@@ -346,7 +355,7 @@ fn sound(
                     false => tx.send(std::mem::take(out)).map_err(|_| Error::Stopped(ENOUGH)),
                 };
                 let mut out = Vec::new();
-                input.read(format, |samples| {
+                input.played(settings, |samples| {
                     timed.push(samples, &mut out);
                     send(&mut out)
                 })?;
@@ -544,7 +553,65 @@ fn fade(at: usize, total: usize, fade_in: usize, fade_out: usize) -> f32 {
     level
 }
 
+/// Sound read by `read` as the export plays it: backwards if it is
+/// reversed, and `settings.loops` times, each read made `frames` long.
+pub(super) fn played(
+    settings: &Settings,
+    frames: usize,
+    mut read: impl FnMut(&mut dyn FnMut(&[f32]) -> Result<()>) -> Result<()>,
+    mut each: impl FnMut(&[f32]) -> Result<()>,
+) -> Result<()> {
+    let channels = settings.format().1 as usize;
+    let silence = vec![0f32; 4096 * channels];
+    let pad = |mut count: usize, each: &mut dyn FnMut(&[f32]) -> Result<()>| -> Result<()> {
+        while count > 0 {
+            let piece = count.min(4096);
+            each(&silence[..piece * channels])?;
+            count -= piece;
+        }
+        Ok(())
+    };
+    if settings.reverse {
+        let mut all = Vec::new();
+        read(&mut |samples| {
+            all.extend_from_slice(samples);
+            Ok(())
+        })?;
+        all.truncate(frames * channels);
+        let backwards: Vec<f32> = all.chunks(channels).rev().flatten().copied().collect();
+        for _ in 0..settings.loops.max(1) {
+            pad(frames - all.len() / channels, &mut each)?;
+            for piece in backwards.chunks(4096 * channels) {
+                each(piece)?;
+            }
+        }
+        return Ok(());
+    }
+    for _ in 0..settings.loops.max(1) {
+        let mut given = 0;
+        read(&mut |samples| {
+            let count = (samples.len() / channels).min(frames - given);
+            given += count;
+            if count > 0 { each(&samples[..count * channels]) } else { Ok(()) }
+        })?;
+        pad(frames - given, &mut each)?;
+    }
+    Ok(())
+}
+
 impl Input {
+    /// The track as the export plays it at `settings`' format: the source's
+    /// backwards or repeated when asked.
+    fn played(&self, settings: &Settings, each: impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
+        let format = settings.format();
+        if !self.retimed || (!settings.reverse && settings.loops <= 1) {
+            return self.read(format, each);
+        }
+        let to_frames = |t: i64| (t as i128 * format.0 as i128 / HNS_PER_SEC as i128) as i64;
+        let frames = (to_frames(self.range.1) - to_frames(self.range.0)).max(0) as usize;
+        played(settings, frames, |f| self.read(format, f), each)
+    }
+
     /// The file opened at a second before the cut, or at its start.
     fn open(&self) -> Result<Demuxer<std::io::BufReader<std::fs::File>>> {
         let mut demuxer = open_demuxer(&self.path)?;
@@ -688,6 +755,8 @@ mod tests {
             speed: 1.0,
             fades: (0.0, 0.0),
             mix: false,
+            reverse: false,
+            loops: 1,
         }
     }
 
@@ -755,6 +824,32 @@ mod tests {
         let loud = Settings { normalize: Some(-6.0), loudness: Some(0.0), ..settings() };
         let out = run(&mut Post::new(&loud, 48_000, measured, false), &tone);
         assert!(peak(&out) <= 10f32.powf(-6.0 / 20.0) + 1e-4 && peak(&out) > 0.45, "{}", peak(&out));
+    }
+
+    #[test]
+    fn plays_backwards_and_again() {
+        let read = |each: &mut dyn FnMut(&[f32]) -> Result<()>| {
+            each(&[1.0, 2.0, 3.0])?;
+            each(&[4.0])
+        };
+        let run = |settings: &Settings, frames: usize| {
+            let mut out = Vec::new();
+            played(settings, frames, read, |s| {
+                out.extend_from_slice(s);
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+        let twice = Settings { loops: 2, ..settings() };
+        assert_eq!(run(&twice, 4), [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]);
+        // Short reads are made up with silence, long ones cut.
+        assert_eq!(run(&twice, 5), [1.0, 2.0, 3.0, 4.0, 0.0, 1.0, 2.0, 3.0, 4.0, 0.0]);
+        assert_eq!(run(&twice, 3), [1.0, 2.0, 3.0, 1.0, 2.0, 3.0]);
+        let back = Settings { reverse: true, ..settings() };
+        assert_eq!(run(&back, 4), [4.0, 3.0, 2.0, 1.0]);
+        let stereo = Settings { reverse: true, loops: 2, channels: Some(2), ..settings() };
+        assert_eq!(run(&stereo, 2), [3.0, 4.0, 1.0, 2.0, 3.0, 4.0, 1.0, 2.0]);
     }
 
     fn feed(chunks: Vec<Vec<f32>>) -> Feed {

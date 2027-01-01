@@ -29,7 +29,7 @@ impl Export {
         if container == Container::Ts {
             return Err(Error::Unsupported("audio alone goes into MP4, MOV, Matroska or WebM".into()));
         }
-        let length = ((end - start) as f64 / self.speed).round() as i64;
+        let length = self.output_length((start, end));
         // Times count from the video's first frame when there is video, as
         // they would with it.
         let origin = audio::video_origin(&self.source).unwrap_or(0);

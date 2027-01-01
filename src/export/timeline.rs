@@ -112,6 +112,71 @@ impl Timeline {
     }
 }
 
+/// One read through the source's frames for an export: the range forward,
+/// or a piece of it backwards, in one round of the range's repeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pass {
+    /// Where the reader goes first, if anywhere.
+    pub seek: Option<i64>,
+    pub reversed: bool,
+    /// Frames whose middle is from `from` up to `to` belong to it.
+    from: i64,
+    to: i64,
+    /// The range, and how long a frame is.
+    range: (i64, i64),
+    frame: i64,
+    /// Where its round starts on the export's clock.
+    offset: i64,
+}
+
+impl Pass {
+    /// Whether the frame at `time` belongs to the pass.
+    pub fn takes(&self, time: i64) -> bool {
+        let middle = time + self.frame / 2;
+        middle >= self.from && middle < self.to
+    }
+
+    /// Whether the frame at `time`, and those after it, come after the pass.
+    pub fn past(&self, time: i64) -> bool {
+        time + self.frame / 2 >= self.to
+    }
+
+    /// The time of the frame at source time `time` on the export's clock,
+    /// before the speed: from the start of the first round.
+    pub fn time(&self, time: i64) -> i64 {
+        match self.reversed {
+            false => self.offset + time - self.range.0,
+            true => self.offset + self.range.1 - self.frame - time,
+        }
+    }
+}
+
+/// The reads of an export of the `(start, end)` range of frames `frame`
+/// long, played `rounds` times; backwards in pieces of at most `piece`
+/// frames when there is a piece.
+pub(super) fn passes((start, end): (i64, i64), frame: i64, rounds: u32, piece: Option<usize>) -> Vec<Pass> {
+    let frame = frame.max(1);
+    let length = end - start;
+    let mut passes = Vec::new();
+    for round in 0..rounds.max(1) {
+        let offset = round as i64 * length;
+        let to = end + frame / 2;
+        let base = Pass { seek: None, reversed: false, from: start, to, range: (start, end), frame, offset };
+        let Some(piece) = piece else {
+            passes.push(Pass { seek: (start > 0 || round > 0).then_some(start), ..base });
+            continue;
+        };
+        let span = piece.max(1) as i64 * frame;
+        let count = ((length + span - 1) / span).max(1);
+        for i in (0..count).rev() {
+            let from = start + i * span;
+            let to = if i + 1 == count { base.to } else { from + span };
+            passes.push(Pass { seek: Some((from - frame).max(0)), reversed: true, from, to, ..base });
+        }
+    }
+    passes
+}
+
 /// `fps` as a fraction: NTSC's rates as n * 1000 / 1001, others rounded to
 /// thousandths.
 pub(super) fn fraction(fps: f64) -> (u32, u32) {
@@ -183,6 +248,23 @@ mod tests {
         assert_eq!(timeline.fade(5 * SECOND, frame, fades), 1.0);
         assert_eq!(timeline.fade(10 * SECOND - frame, frame, fades), 0.0);
         assert!((timeline.fade(9 * SECOND - frame, frame, fades) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn passes_go_through_the_range_in_rounds_and_backwards_in_pieces() {
+        let frame = SECOND / 10;
+        let forward = passes((SECOND, 2 * SECOND), frame, 2, None);
+        assert_eq!(forward.len(), 2);
+        assert!(forward.iter().all(|p| p.seek == Some(SECOND)));
+        assert_eq!(forward[1].time(SECOND + frame), 11 * frame);
+        assert!(forward[0].takes(SECOND) && !forward[0].takes(2 * SECOND) && forward[0].past(2 * SECOND));
+        // Ten frames backwards in pieces of four: 8-9, 4-7, 0-3.
+        let backwards = passes((0, SECOND), frame, 1, Some(4));
+        assert_eq!(backwards.len(), 3);
+        let frames = |p: &Pass| (0..10).filter(|&k| p.takes(k * frame)).collect::<Vec<_>>();
+        assert_eq!(backwards.iter().map(frames).collect::<Vec<_>>(), [vec![8, 9], vec![4, 5, 6, 7], vec![0, 1, 2, 3]]);
+        assert_eq!(backwards[0].seek, Some(7 * frame));
+        assert_eq!((backwards[0].time(9 * frame), backwards[2].time(0)), (0, 9 * frame));
     }
 
     #[test]

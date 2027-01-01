@@ -10,13 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
 use super::audio;
-use super::timeline::Timeline;
-use super::{container_for, output_size, Export, ExportStats, Rotation};
+use super::timeline::{Pass, Timeline};
+use super::{color, container_for, Export, ExportStats, Rotation};
 use crate::codec::AudioCodec;
 use crate::clock::HNS_PER_SEC;
 use crate::convert::{Converter, Samples, ToneMap};
@@ -31,7 +32,7 @@ use crate::mf;
 use crate::mux::{self, AudioTrack, MuxConfig, MuxMsg, MuxStats, Packet};
 use crate::nvdec::{Decoder, Nv12, NvdecReader};
 use crate::output::Outputs;
-use crate::overlay::{Fade, Overlay};
+use crate::overlay::{Adjust, Fade, Overlay};
 use crate::reader::{self, Frame, Reader, StreamKind};
 use crate::recorder::describe;
 use crate::video_reader::VideoReader;
@@ -58,26 +59,14 @@ impl Export {
         let rate = self.output_rate(source_video.fps);
         let exact_fps = rate.map_or(source_video.fps, |(num, den)| num as f64 / den as f64).max(1.0);
         let fps = exact_fps.round().max(1.0) as u32;
-        let length = ((end - start) as f64 / self.speed).round() as i64;
+        let length = self.output_length((start, end));
         let gpu = Gpu::new()?;
         let mut video = Video::open(&self.source, &gpu, self.decoder)?;
         // Pixels that aren't square become square ones.
         let aspect = video.pixel_aspect(&self.source)?;
-        let (mut shown_w, mut shown_h) = match self.crop {
-            Some((x, y, w, h)) => {
-                let (x, y) = (x.min(source_video.width.saturating_sub(2)), y.min(source_video.height.saturating_sub(2)));
-                (w.clamp(2, source_video.width - x), h.clamp(2, source_video.height - y))
-            }
-            None => (source_video.width, source_video.height),
-        };
-        if let Some((num, den)) = aspect {
-            shown_w = ((shown_w as u64 * num as u64 + den as u64 / 2) / den as u64).max(2) as u32;
-        }
         let turns = self.rotation.map_or(0, Rotation::turns);
-        if turns % 2 == 1 {
-            (shown_w, shown_h) = (shown_h, shown_w);
-        }
-        let (width, height) = output_size(shown_w, shown_h, self.max_height);
+        let layout = self.layout((source_video.width, source_video.height), aspect.unwrap_or((1, 1)));
+        let (width, height) = layout.size;
         let container = match self.container {
             Some(container) => container,
             None => container_for(&self.target)?,
@@ -124,9 +113,18 @@ impl Export {
         let config = VideoConfig { codec, width, height, fps, rate: rate_control, keyint, tuning };
         let encoder = ActiveEncoder::new(&gpu, self.encoder, &config, mux_tx.clone())?;
         let mut converter = Converter::new(&gpu, (width, height), fps, encoder.textures().to_vec())?;
-        converter.set_view(self.crop, turns);
+        converter.set_view(Some(layout.crop), turns);
         converter.set_flip(self.flip);
         converter.set_pixel_aspect(aspect.unwrap_or((1, 1)));
+        converter.set_place(layout.place, color::yuv(self.pad_color));
+        let adjust = match self.color.changes() {
+            true => {
+                let c = self.color;
+                let values = (c.brightness, c.contrast, c.saturation, c.gamma);
+                Some(Adjust::new(&gpu.device, encoder.textures(), values, layout.place)?)
+            }
+            false => None,
+        };
         let overlay = match &self.watermark {
             Some(watermark) => {
                 let (picture, place) = watermark.placed((width, height));
@@ -148,8 +146,6 @@ impl Export {
         drop(mux_tx);
 
         let frame_hns = (HNS_PER_SEC as f64 / source_video.fps.max(1.0)) as i64;
-        let out_frame = (HNS_PER_SEC as f64 / exact_fps) as i64;
-        let mut timeline = Timeline::new(start, self.speed, rate, length);
         let fades = self.fades_hns();
         let fade = match fades != (0, 0) {
             true => Some(Fade::new(&gpu, encoder.textures())?),
@@ -160,79 +156,46 @@ impl Export {
             Some(_) => Some(copy_of(&gpu, &encoder.textures()[0])?),
             None => None,
         };
-        let mut out = Out { gpu: &gpu, encoder: &encoder, fade: fade.as_ref(), held: held.as_ref(), frames: 0 };
-        let mut uploaded: Uploaded = None;
-        let mut readback = FrameReader::new();
-        let mut tone_map: Option<ToneMap> = None;
+        let passes = self.passes((start, end), frame_hns, width as usize * height as usize * 3 / 2);
+        let mut work = Work {
+            gpu: &gpu,
+            encoder: &encoder,
+            converter,
+            adjust,
+            overlay,
+            picture,
+            readback: FrameReader::new(),
+            tone_map: None,
+            uploaded: None,
+            stash: None,
+            out: Out { gpu: &gpu, encoder: &encoder, fade: fade.as_ref(), held: held.as_ref(), frames: 0 },
+            timeline: Timeline::new(0, self.speed, rate, length),
+            fades,
+            out_frame: (HNS_PER_SEC as f64 / exact_fps) as i64,
+            length,
+            last: None,
+        };
         let mut cancelled = false;
-        let mut last_time = None;
-        let video_result = std::thread::scope(|scope| -> Result<()> {
-            if start > 0 {
-                video.seek(start)?;
-            }
-            // The CPU's decoding runs beside the rest, as on macOS and Linux.
-            // GPU pictures stay here: their surfaces go back to the decoder
-            // as the next ones are read.
-            let (decoded_tx, decoded_rx) = mpsc::sync_channel::<Result<Sent>>(1);
-            let mut direct = None;
-            if !matches!(&video, Video::Own(reader) if reader.is_cpu()) {
-                direct = Some(&mut video);
-            } else if let Video::Own(reader) = &mut video {
-                scope.spawn(move || {
-                    loop {
-                        let next = reader.read().transpose();
-                        let last = !matches!(next, Some(Ok(_)));
-                        if next.is_none_or(|next| decoded_tx.send(next.map(Sent)).is_err()) || last {
-                            break;
-                        }
-                    }
-                });
-            }
-            loop {
-                let decoded = match &mut direct {
-                    Some(video) => match video.read()? {
-                        Some(decoded) => decoded,
-                        None => break,
-                    },
-                    None => match decoded_rx.recv() {
-                        Ok(next) => Decoded::Own(next?.0),
-                        Err(_) => break,
-                    },
+        let video_result = (|| -> Result<()> {
+            for pass in &passes {
+                let go_on = match pass.reversed {
+                    false => forward(&mut video, pass, &mut work, &mut progress)?,
+                    true => backward(&mut video, pass, &mut work, &mut progress)?,
                 };
-                let time = decoded.time();
-                if time >= end {
-                    break;
-                }
-                // Frames before the cut decode only to reach it.
-                if time + frame_hns / 2 < start {
-                    continue;
-                }
-                last_time = Some(time);
-                let placed = timeline.place(time);
-                for &pts in &placed.repeats {
-                    out.repeat(pts, timeline.fade(pts, out_frame, fades))?;
-                }
-                let Some(&pts) = placed.times.last() else { continue };
-                let (ticket, slot) = acquire(&encoder)?;
-                let scratch = (&mut readback, &mut tone_map, &mut uploaded);
-                convert_frame(&gpu, &mut converter, decoded, picture, slot, scratch)?;
-                if let Some(overlay) = &overlay {
-                    overlay.draw(slot)?;
-                }
-                out.submit(ticket, slot, &placed.times, |pts| timeline.fade(pts, out_frame, fades))?;
-                if !progress((pts as f64 / length as f64).clamp(0.0, 1.0)) {
+                if !go_on {
                     cancelled = true;
-                    break;
+                    return Ok(());
                 }
             }
-            if !cancelled && let Some(time) = last_time {
-                for pts in timeline.tail(time + frame_hns) {
-                    out.repeat(pts, timeline.fade(pts, out_frame, fades))?;
+            if let Some(time) = work.last {
+                for pts in work.timeline.tail(time + frame_hns) {
+                    work.out.repeat(pts, work.timeline.fade(pts, work.out_frame, work.fades))?;
                 }
             }
             Ok(())
-        });
-        let frames = out.frames;
+        })();
+        let frames = work.out.frames;
+        drop(work);
         let finished = encoder.finish();
         let audio_result = audio.join();
         let written = writer.join().map_err(|_| Error::Stopped("the file writer"))?;
@@ -253,6 +216,213 @@ impl Export {
             height,
             speed: seconds / began.elapsed().as_secs_f64().max(1e-6),
         })
+    }
+}
+
+/// Reads the frames of a forward pass, the CPU's decoding beside the rest.
+/// False when `progress` cancels.
+fn forward(video: &mut Video, pass: &Pass, work: &mut Work, progress: &mut dyn FnMut(f64) -> bool) -> Result<bool> {
+    if let Some(at) = pass.seek {
+        video.seek(at)?;
+    }
+    std::thread::scope(|scope| -> Result<bool> {
+        // GPU pictures stay here: their surfaces go back to the decoder as
+        // the next ones are read.
+        let (decoded_tx, decoded_rx) = mpsc::sync_channel::<Result<Sent>>(1);
+        let mut direct = None;
+        if !matches!(&*video, Video::Own(reader) if reader.is_cpu()) {
+            direct = Some(video);
+        } else if let Video::Own(reader) = video {
+            scope.spawn(move || {
+                loop {
+                    let next = reader.read().transpose();
+                    let last = !matches!(next, Some(Ok(_)));
+                    if next.is_none_or(|next| decoded_tx.send(next.map(Sent)).is_err()) || last {
+                        break;
+                    }
+                }
+            });
+        }
+        loop {
+            let decoded = match &mut direct {
+                Some(video) => match video.read()? {
+                    Some(decoded) => decoded,
+                    None => break,
+                },
+                None => match decoded_rx.recv() {
+                    Ok(next) => Decoded::Own(next?.0),
+                    Err(_) => break,
+                },
+            };
+            let time = decoded.time();
+            if pass.past(time) {
+                break;
+            }
+            // Frames before the cut decode only to reach it.
+            if !pass.takes(time) {
+                continue;
+            }
+            let times = work.place(pass.time(time))?;
+            if times.is_empty() {
+                continue;
+            }
+            let (ticket, slot) = acquire(work.encoder)?;
+            work.draw(decoded, slot)?;
+            if !work.show(ticket, slot, &times, progress)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
+}
+
+/// Decodes a piece of the range into memory, then shows its frames last
+/// first. False when `progress` cancels.
+fn backward(video: &mut Video, pass: &Pass, work: &mut Work, progress: &mut dyn FnMut(f64) -> bool) -> Result<bool> {
+    if let Some(at) = pass.seek {
+        video.seek(at)?;
+    }
+    let mut pictures = Vec::new();
+    while let Some(decoded) = video.read()? {
+        let time = decoded.time();
+        if pass.past(time) {
+            break;
+        }
+        if pass.takes(time) {
+            let (ticket, slot) = acquire(work.encoder)?;
+            let drawn = work.draw(decoded, slot).and_then(|_| work.save(slot));
+            work.encoder.release(ticket);
+            pictures.push((time, drawn?));
+        }
+    }
+    for (time, nv12) in pictures.iter().rev() {
+        let times = work.place(pass.time(*time))?;
+        if times.is_empty() {
+            continue;
+        }
+        let (ticket, slot) = acquire(work.encoder)?;
+        work.load(slot, nv12)?;
+        if !work.show(ticket, slot, &times, progress)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The picture work of an export: each frame converted into an encoder
+/// slot, its colours changed and watermarked, placed on the export's clock
+/// and encoded.
+struct Work<'a> {
+    gpu: &'a Gpu,
+    encoder: &'a ActiveEncoder,
+    converter: Converter,
+    adjust: Option<Adjust>,
+    overlay: Option<Overlay>,
+    /// The source's picture size.
+    picture: (u32, u32),
+    readback: FrameReader,
+    tone_map: Option<ToneMap>,
+    uploaded: Uploaded,
+    /// A texture to read frames back through, for playing backwards.
+    stash: Option<ID3D11Texture2D>,
+    out: Out<'a>,
+    timeline: Timeline,
+    fades: (i64, i64),
+    /// How long an output frame is, 100 ns.
+    out_frame: i64,
+    length: i64,
+    /// The time of the last frame placed.
+    last: Option<i64>,
+}
+
+impl Work<'_> {
+    /// Places the frame at `time` on the export's clock, first showing the
+    /// one before again where it is due; the times it is shown at, none
+    /// when it is dropped.
+    fn place(&mut self, time: i64) -> Result<Vec<i64>> {
+        self.last = Some(time);
+        let placed = self.timeline.place(time);
+        for &pts in &placed.repeats {
+            self.out.repeat(pts, self.timeline.fade(pts, self.out_frame, self.fades))?;
+        }
+        Ok(placed.times)
+    }
+
+    /// Draws a decoded picture into `slot`.
+    fn draw(&mut self, decoded: Decoded, slot: usize) -> Result<()> {
+        let scratch = (&mut self.readback, &mut self.tone_map, &mut self.uploaded);
+        convert_frame(self.gpu, &mut self.converter, decoded, self.picture, slot, scratch)?;
+        if let Some(adjust) = &self.adjust {
+            adjust.draw(self.encoder.textures(), slot)?;
+        }
+        if let Some(overlay) = &self.overlay {
+            overlay.draw(slot)?;
+        }
+        Ok(())
+    }
+
+    /// Encodes the picture in `slot` at `times`. False when `progress` cancels.
+    fn show(
+        &mut self,
+        ticket: crate::encode::Ticket,
+        slot: usize,
+        times: &[i64],
+        progress: &mut dyn FnMut(f64) -> bool,
+    ) -> Result<bool> {
+        let (timeline, out_frame, fades) = (&self.timeline, self.out_frame, self.fades);
+        self.out.submit(ticket, slot, times, |pts| timeline.fade(pts, out_frame, fades))?;
+        let at = times.last().copied().unwrap_or(0);
+        Ok(progress((at as f64 / self.length.max(1) as f64).clamp(0.0, 1.0)))
+    }
+
+    /// The picture in `slot` as tight NV12 bytes.
+    fn save(&mut self, slot: usize) -> Result<Vec<u8>> {
+        let texture = &self.encoder.textures()[slot];
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        if self.stash.is_none() {
+            let staging = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                ..desc
+            };
+            let mut made = None;
+            unsafe { self.gpu.device.CreateTexture2D(&staging, None, Some(&mut made)) }
+                .map_err(|e| Error::Windows { context: "Creating a frame readback", source: e })?;
+            self.stash = made;
+        }
+        let stash = self.stash.as_ref().ok_or(Error::Unsupported("no frame readback".into()))?;
+        let (width, height) = (desc.Width as usize, desc.Height as usize);
+        let mut nv12 = Vec::with_capacity(width * height * 3 / 2);
+        let context = &self.gpu.context;
+        unsafe {
+            context.CopyResource(stash, texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(stash, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| Error::Windows { context: "Reading a frame back", source: e })?;
+            let pitch = mapped.RowPitch as usize;
+            let all = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * height * 3 / 2);
+            for row in 0..height * 3 / 2 {
+                nv12.extend_from_slice(&all[row * pitch..][..width]);
+            }
+            context.Unmap(stash, 0);
+        }
+        Ok(nv12)
+    }
+
+    /// Puts NV12 bytes [`save`](Self::save) gave back into `slot`.
+    fn load(&self, slot: usize, nv12: &[u8]) -> Result<()> {
+        let texture = &self.encoder.textures()[slot];
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        if nv12.len() < desc.Width as usize * desc.Height as usize * 3 / 2 {
+            return Err(Error::Unsupported("a frame smaller than the export".into()));
+        }
+        unsafe { self.gpu.context.UpdateSubresource(texture, 0, None, nv12.as_ptr().cast(), desc.Width, 0) };
+        Ok(())
     }
 }
 
@@ -565,18 +735,36 @@ impl MediaCut<'_> {
             left -= count;
             if count > 0 { each(&out[..count * channels]) } else { Ok(()) }
         };
-        read_cut(self, |piece| {
+        let mut feed = |samples: &[f32]| -> Result<()> {
             out.clear();
-            match piece {
-                Piece::Pcm(samples) => timed.push(samples, &mut out),
+            timed.push(samples, &mut out);
+            give(&out)
+        };
+        let mut read = |each: &mut dyn FnMut(&[f32]) -> Result<()>| {
+            read_cut(self, |piece| match piece {
+                Piece::Pcm(samples) => each(samples),
                 Piece::Silence(frames) => {
                     silence.clear();
                     silence.resize(frames * channels, 0.0);
-                    timed.push(&silence, &mut out);
+                    each(&silence)
                 }
-            }
-            give(&out)
-        })?;
+            })
+        };
+        if settings.reverse || settings.loops > 1 {
+            let rate = self.format.0;
+            let to_frames = |t: i64| (t as i128 * rate as i128 / HNS_PER_SEC as i128) as i64;
+            let frames = (to_frames(self.range.1) - to_frames(self.range.0)).max(0) as usize;
+            let reads = |each: &mut dyn FnMut(&[f32]) -> Result<()>| {
+                // It seeks itself only to a cut after the start.
+                if self.range.0 <= 0 {
+                    self.reader.seek(0)?;
+                }
+                read(each)
+            };
+            audio::played(settings, frames, reads, &mut feed)?;
+        } else {
+            read(&mut feed)?;
+        }
         out.clear();
         timed.finish(&mut out);
         give(&out)
