@@ -41,6 +41,40 @@ pub(crate) fn starts_intra(data: &[u8]) -> bool {
     false
 }
 
+/// The sequence header `data`'s headers start with and the extensions after
+/// it, as containers keep them for the decoder; `None` if a picture comes
+/// first.
+pub(crate) fn sequence_headers(data: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 0;
+    let mut from = None;
+    while let Some((start, body)) = find_start(data, at) {
+        let code = *data.get(body)?;
+        match (from, code) {
+            (None, SEQUENCE) => from = Some(start),
+            (Some(_), EXTENSION) => {}
+            (Some(from), _) => return Some(data[from..start].to_vec()),
+            // A picture or a slice before any sequence header.
+            (None, 0..=0xaf) => return None,
+            (None, _) => {}
+        }
+        at = body;
+    }
+    from.map(|from| data[from..].to_vec())
+}
+
+/// Whether sequence headers from [`sequence_headers`] are MPEG-1's: no
+/// sequence extension follows.
+pub(crate) fn is_mpeg1(headers: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some((_, body)) = find_start(headers, at) {
+        if headers.get(body) == Some(&EXTENSION) && headers.get(body + 1).is_some_and(|b| b >> 4 == 1) {
+            return false;
+        }
+        at = body;
+    }
+    true
+}
+
 /// Frames per second by `frame_rate_code`, as a fraction.
 const FRAME_RATES: [(u32, u32); 9] =
     [(0, 1), (24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (60, 1)];

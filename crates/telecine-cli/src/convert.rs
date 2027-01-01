@@ -384,7 +384,7 @@ fn copy(args: Args, stream: bool) -> Result<()> {
             TrackKind::Audio { codec: AudioCodec::Aac, sample_rate, .. } if sample_rate > 0 && !track.config.is_empty() => {
                 audio.push(track.clone())
             }
-            _ => eprintln!("leaving out track {} ({}): only AAC audio is copied", track.id, describe(&track.kind)),
+            _ => eprintln!("leaving out track {} ({}): only AAC audio is copied", track.id, describe(track)),
         }
     }
     let fps = if crate::is_url(&args.input) { None } else { demuxer_fps(&args.input) }.unwrap_or(60);

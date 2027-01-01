@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use telecine::{AudioCodec, Container, Demuxer, SubtitleCodec, TrackKind, VideoCodec};
+use telecine::{AudioCodec, Container, Demuxer, SubtitleCodec, Track, TrackKind, VideoCodec};
 
 mod convert;
 mod picture;
@@ -203,14 +203,27 @@ fn audio_name(codec: AudioCodec) -> &'static str {
     }
 }
 
+/// A track's codec, with MPEG audio's layer and MPEG-1 video told apart.
+fn codec_name(track: &Track) -> &'static str {
+    match track.kind {
+        TrackKind::Video { .. } if track.is_mpeg1_video() == Some(true) => "MPEG-1",
+        TrackKind::Video { codec, .. } => video_name(codec),
+        TrackKind::Audio { codec, .. } => match track.mpeg_audio_layer() {
+            Some(1) => "MP1",
+            Some(2) => "MP2",
+            _ => audio_name(codec),
+        },
+        TrackKind::Subtitle { codec } => subtitle_name(codec),
+    }
+}
+
 /// What a track carries, in a few words.
-fn describe(kind: &TrackKind) -> String {
-    match *kind {
-        TrackKind::Video { codec, width, height } => format!("video {} {width}x{height}", video_name(codec)),
-        TrackKind::Audio { codec, sample_rate, channels } => {
-            format!("audio {} {sample_rate} Hz {}", audio_name(codec), channel_name(channels))
-        }
-        TrackKind::Subtitle { codec } => format!("subtitles {}", subtitle_name(codec)),
+fn describe(track: &Track) -> String {
+    let name = codec_name(track);
+    match track.kind {
+        TrackKind::Video { width, height, .. } => format!("video {name} {width}x{height}"),
+        TrackKind::Audio { sample_rate, channels, .. } => format!("audio {name} {sample_rate} Hz {}", channel_name(channels)),
+        TrackKind::Subtitle { .. } => format!("subtitles {name}"),
     }
 }
 

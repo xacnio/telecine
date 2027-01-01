@@ -38,7 +38,8 @@ pub struct MediaInfo {
 #[derive(Clone, Debug, Default)]
 /// A video stream.
 pub struct VideoInfo {
-    /// `h264`, `hevc`, `av1` or the stream's fourcc.
+    /// `h264`, `hevc`, `av1`, `vp9`, `vp8`, `mpeg2video`, `mpeg1video` or the
+    /// stream's fourcc.
     pub codec: String,
     /// Width in pixels.
     pub width: u32,
@@ -53,7 +54,8 @@ pub struct VideoInfo {
 #[derive(Clone, Debug, Default)]
 /// An audio stream.
 pub struct AudioInfo {
-    /// `aac`, `opus`, `mp3`, `flac`, `pcm` or the stream's fourcc.
+    /// `aac`, `opus`, `mp3`, `mp2`, `flac`, `pcm`, `alac`, `vorbis`, `ac3`,
+    /// `eac3`, `dts` or the stream's fourcc.
     pub codec: String,
     /// Channels, 2 for stereo.
     pub channels: u32,

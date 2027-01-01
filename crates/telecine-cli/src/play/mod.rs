@@ -451,7 +451,7 @@ impl Shared {
         let track = &self.audio_tracks[choice];
         let language = track.language.as_deref().map(|l| format!(" {l}")).unwrap_or_default();
         let codec = match track.kind {
-            TrackKind::Audio { codec, channels, .. } => format!(" {}, {channels} ch", crate::audio_name(codec)),
+            TrackKind::Audio { channels, .. } => format!(" {}, {channels} ch", crate::codec_name(track)),
             _ => String::new(),
         };
         self.note(format!("sound {}/{count}{language}{codec}", choice + 1));

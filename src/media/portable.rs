@@ -46,6 +46,9 @@ pub fn probe(path: impl AsRef<Path>) -> Result<MediaInfo> {
     if duration == 0 && last > first {
         duration = last - first;
     }
+    // The first packets tell MPEG audio's layer and MPEG-1 from MPEG-2.
+    let tracks = demuxer.tracks().to_vec();
+    let video = tracks.iter().find(|t| matches!(t.kind, TrackKind::Video { .. }));
 
     let mut info = MediaInfo {
         duration: Duration::from_nanos(duration as u64 * 100),
@@ -55,7 +58,8 @@ pub fn probe(path: impl AsRef<Path>) -> Result<MediaInfo> {
     };
     if let Some(&Track { kind: TrackKind::Video { codec, width, height }, .. }) = video {
         let fps = rate_of(times).unwrap_or(0.0);
-        info.video = Some(VideoInfo { codec: video_name(codec).into(), width, height, fps, bitrate: 0 });
+        let name = if video.is_some_and(|v| v.is_mpeg1_video() == Some(true)) { "mpeg1video" } else { video_name(codec) };
+        info.video = Some(VideoInfo { codec: name.into(), width, height, fps, bitrate: 0 });
     }
     for (index, track) in tracks.iter().filter(|t| matches!(t.kind, TrackKind::Audio { .. })).enumerate() {
         let TrackKind::Audio { codec, sample_rate, mut channels } = track.kind else { continue };
@@ -65,8 +69,13 @@ pub fn probe(path: impl AsRef<Path>) -> Result<MediaInfo> {
         {
             channels = decoder.format().1;
         }
+        let name = match track.mpeg_audio_layer() {
+            Some(1) => "mp1",
+            Some(2) => "mp2",
+            _ => audio_name(codec),
+        };
         info.audio.push(AudioInfo {
-            codec: audio_name(codec).into(),
+            codec: name.into(),
             channels: channels as u32,
             sample_rate,
             bitrate: 0,

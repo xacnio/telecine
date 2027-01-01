@@ -90,19 +90,19 @@ fn seconds(hns: i64) -> String {
 fn track_json(track: &Track, totals: Option<&Totals>) -> String {
     let mut fields = vec![format!("\"id\":{}", track.id)];
     match track.kind {
-        TrackKind::Video { codec, width, height } => {
+        TrackKind::Video { width, height, .. } => {
             fields.push("\"type\":\"video\"".into());
-            fields.push(format!("\"codec\":{}", json_string(crate::video_name(codec))));
+            fields.push(format!("\"codec\":{}", json_string(crate::codec_name(track))));
             fields.push(format!("\"width\":{width},\"height\":{height}"));
         }
-        TrackKind::Audio { codec, sample_rate, channels } => {
+        TrackKind::Audio { sample_rate, channels, .. } => {
             fields.push("\"type\":\"audio\"".into());
-            fields.push(format!("\"codec\":{}", json_string(crate::audio_name(codec))));
+            fields.push(format!("\"codec\":{}", json_string(crate::codec_name(track))));
             fields.push(format!("\"sample_rate\":{sample_rate},\"channels\":{channels}"));
         }
-        TrackKind::Subtitle { codec } => {
+        TrackKind::Subtitle { .. } => {
             fields.push("\"type\":\"subtitle\"".into());
-            fields.push(format!("\"codec\":{}", json_string(crate::subtitle_name(codec))));
+            fields.push(format!("\"codec\":{}", json_string(crate::codec_name(track))));
         }
     }
     if let Some(language) = &track.language {
@@ -204,6 +204,12 @@ pub fn run(args: Args) -> Result<()> {
         totals.entry(packet.track).or_default().add(&packet);
         count += 1;
     }
+    // What the packets told of the tracks, such as MPEG audio's layer.
+    for track in demuxer.tracks() {
+        if let Some(old) = tracks.iter_mut().find(|t| t.id == track.id && t.kind == track.kind) {
+            old.config.clone_from(&track.config);
+        }
+    }
 
     if args.json {
         if args.packets {
@@ -221,7 +227,7 @@ pub fn run(args: Args) -> Result<()> {
         None => writeln!(out, "  duration not given")?,
     }
     for track in &tracks {
-        let mut line = format!("  track {}: {}", track.id, describe(&track.kind));
+        let mut line = format!("  track {}: {}", track.id, describe(track));
         if let Some(language) = &track.language {
             line += &format!(" [{language}]");
         }

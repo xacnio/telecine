@@ -69,8 +69,11 @@ pub struct Track {
     /// Matroska video (give it to
     /// [`VideoDecoder::configure`](crate::VideoDecoder::configure)), the
     /// `AudioSpecificConfig` for AAC, `OpusHead` for Opus, the three headers
-    /// in Xiph lacing for Vorbis, the magic cookie for ALAC. Empty for MPEG-TS
-    /// video and VP9, whose decoders need none.
+    /// in Xiph lacing for Vorbis, the magic cookie for ALAC. MPEG-1 and
+    /// MPEG-2 video: the sequence header and its extensions, MPEG audio: the
+    /// first frame's 4-byte header, either filled in once the first packet
+    /// is read if the container doesn't give it. Empty for MPEG-TS H.264 and
+    /// HEVC and for VP9, whose decoders need none.
     pub config: Vec<u8>,
     /// ISO 639-2 language code, when the stream gives one.
     pub language: Option<String>,
@@ -83,6 +86,31 @@ pub struct Track {
     /// Where the sound ends, when the stream says decoded audio after it is
     /// encoder padding (an MP3 LAME tag).
     pub audio_end: Option<i64>,
+}
+
+impl Track {
+    /// MPEG audio's layer, 1 to 3 (MP3 is layer 3, MP2 layer 2), once the
+    /// first frame was read: all show as [`AudioCodec::Mp3`].
+    pub fn mpeg_audio_layer(&self) -> Option<u8> {
+        match self.kind {
+            TrackKind::Audio { codec: AudioCodec::Mp3, .. } => match self.config.get(1).map(|b| (b >> 1) & 3) {
+                Some(layer @ 1..=3) => Some(4 - layer),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether MPEG video is MPEG-1 rather than MPEG-2, once its sequence
+    /// header was read: both show as [`VideoCodec::Mpeg2`].
+    pub fn is_mpeg1_video(&self) -> Option<bool> {
+        match self.kind {
+            TrackKind::Video { codec: VideoCodec::Mpeg2, .. } if !self.config.is_empty() => {
+                Some(crate::mpeg2::is_mpeg1(&self.config))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One coded frame of a track.
@@ -282,11 +310,31 @@ impl<R: Read> Demuxer<R> {
                         self.skip = None;
                     }
                 }
+                self.learn(&packet);
                 return Ok(Some(packet));
             }
             if self.ended || !self.step()? {
                 return Ok(None);
             }
+        }
+    }
+
+    /// Fills in the configuration of MPEG audio and video the container
+    /// didn't give, from the track's first packet.
+    fn learn(&mut self, packet: &Packet) {
+        let Some(track) = self.tracks.iter_mut().find(|t| t.id == packet.track && t.config.is_empty()) else { return };
+        match track.kind {
+            TrackKind::Audio { codec: AudioCodec::Mp3, .. } => {
+                if let Some(h) = packet.data.get(..4).filter(|h| h[0] == 0xff && h[1] & 0xe0 == 0xe0 && h[1] & 6 != 0) {
+                    track.config = h.to_vec();
+                }
+            }
+            TrackKind::Video { codec: VideoCodec::Mpeg2, .. } => {
+                if let Some(headers) = crate::mpeg2::sequence_headers(&packet.data) {
+                    track.config = headers;
+                }
+            }
+            _ => {}
         }
     }
 

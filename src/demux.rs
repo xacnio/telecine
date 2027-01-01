@@ -415,6 +415,12 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
             b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => (AudioCodec::Dts, find(boxes, b"ddts")?.get(8..)?.to_vec()),
             _ => match audio_config(esds?.get(12..)?)? {
                 (0x6b | 0x69, _) => (AudioCodec::Mp3, Vec::new()),
+                // MPEG-4 audio object types 32 to 34: MPEG-1/2 layers 1 to 3.
+                (0x40, config) if config.first().is_some_and(|&b| b >> 3 == 31)
+                    && config.get(1).is_some_and(|&b| ((config[0] & 7) << 3 | b >> 5) <= 2) =>
+                {
+                    (AudioCodec::Mp3, Vec::new())
+                }
                 // DTS and its DTS-HD forms by object type, with no `ddts` box.
                 (0xa9..=0xac, _) => (AudioCodec::Dts, Vec::new()),
                 (_, config) => (AudioCodec::Aac, config),
