@@ -163,6 +163,8 @@ mod denoise;
 #[cfg(windows)]
 mod encode;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub mod detect;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod export;
 #[cfg(windows)]
 mod gpu;
@@ -239,6 +241,8 @@ pub use decode_audio::{AudioDecoder, AudioFrame};
 pub use encode::{hardware_encoders, Encoder, HardwareEncoder, Tuning};
 #[cfg(all(windows, any(feature = "x264", feature = "x265", feature = "svt-av1")))]
 pub use encode::soft::Preset;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub use detect::{Detect, Detection, SceneChange};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use export::{Corner, Export, ExportStats, Flip, Join, JoinMethod, JoinStats, Rotation, Watermark};
 #[cfg(windows)]

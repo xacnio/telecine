@@ -37,7 +37,9 @@ pub(super) struct Settings {
     pub codec: AudioCodec,
     pub kbps: u32,
     pub loudness: Option<f64>,
-    /// Gain after the loudness, as a factor.
+    /// The peak level to bring the sound to, dBFS.
+    pub normalize: Option<f64>,
+    /// Gain after the loudness or the peak level, as a factor.
     pub volume: f32,
     pub rate: Option<u32>,
     pub channels: Option<u16>,
@@ -56,7 +58,12 @@ impl Settings {
 
     /// Whether anything changes the sound, so no track can be copied.
     fn changes_sound(&self) -> bool {
-        self.loudness.is_some() || self.volume != 1.0 || self.speed != 1.0 || self.fades != (0.0, 0.0)
+        self.measures() || self.volume != 1.0 || self.speed != 1.0 || self.fades != (0.0, 0.0)
+    }
+
+    /// Whether the sound is read once first, to measure it.
+    pub fn measures(&self) -> bool {
+        self.loudness.is_some() || self.normalize.is_some()
     }
 
     /// Whether `track` is copied: AAC-LC to AAC, with nothing changing its sound.
@@ -71,7 +78,7 @@ impl Settings {
 
 /// One stream of sound an output track is made of.
 #[derive(Clone)]
-pub(super) struct Input {
+pub(crate) struct Input {
     pub path: PathBuf,
     pub track: Track,
     /// The packets' time of the output's start before `range`: the video's
@@ -204,7 +211,7 @@ impl Tracks {
 
 /// The audio tracks of `path`, if the crate's demuxer reads it and decodes
 /// every one.
-pub(super) fn audio_tracks(path: &Path) -> Result<Vec<Track>> {
+pub(crate) fn audio_tracks(path: &Path) -> Result<Vec<Track>> {
     let tracks: Vec<Track> =
         open_demuxer(path)?.tracks().iter().filter(|t| matches!(t.kind, TrackKind::Audio { .. })).cloned().collect();
     for track in &tracks {
@@ -214,7 +221,7 @@ pub(super) fn audio_tracks(path: &Path) -> Result<Vec<Track>> {
 }
 
 /// The time of the first video frame shown of `path`, on its packets' clock.
-pub(super) fn video_origin(path: &Path) -> Result<i64> {
+pub(crate) fn video_origin(path: &Path) -> Result<i64> {
     let demuxer = open_demuxer(path)?;
     let video = demuxer.tracks().iter().find(|t| matches!(t.kind, TrackKind::Video { .. }));
     let video = video.ok_or(Error::Unsupported("the file has no video".into()))?.id;
@@ -243,7 +250,7 @@ pub(super) fn frames(length: i64, rate: u32) -> usize {
 }
 
 /// Reads, retimes, mixes, fades and encodes a track made of `inputs`, first
-/// measuring it if it is to be brought to a loudness.
+/// measuring it if it is to be brought to a loudness or a peak level.
 fn encode(
     inputs: &[Input],
     mut encoder: SoundOut,
@@ -254,16 +261,16 @@ fn encode(
 ) -> Result<()> {
     let (rate, channels) = settings.format();
     let total = frames(length, rate);
-    let mut loudness = None;
-    if let Some(target) = settings.loudness {
+    let mut measured = None;
+    if settings.measures() {
         let mut meter = LoudnessMeter::new(rate, channels as u32);
         sound(inputs, settings, total, |samples| {
             meter.push(samples);
             Ok(())
         })?;
-        loudness = meter.integrated().map(|measured| (target, measured));
+        measured = Some(Measured::of(&meter));
     }
-    let mut post = Post::new(settings, total, loudness, inputs.len() > 1);
+    let mut post = Post::new(settings, total, measured, inputs.len() > 1);
     let mut packets = Vec::new();
     let mut processed = Vec::new();
     let send = |packets: &mut Vec<Packet>| -> Result<()> {
@@ -430,8 +437,27 @@ impl Timed {
     }
 }
 
-/// What comes after the mix: the fades, the loudness's gain and the volume,
-/// with a limiter wherever the sound could go past full scale.
+/// What a first reading of a track found.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Measured {
+    /// Integrated loudness, LUFS; `None` for silence or under 400 ms.
+    pub loudness: Option<f64>,
+    /// The largest sample, full scale at 1.
+    pub peak: f32,
+}
+
+impl Measured {
+    pub fn of(meter: &LoudnessMeter) -> Self {
+        Self { loudness: meter.integrated(), peak: meter.peak() }
+    }
+}
+
+/// Most gain a loudness or a peak level adds, dB.
+const MAX_GAIN_DB: f64 = 30.0;
+
+/// What comes after the mix, in this order: the fades, the level (the
+/// loudness's gain, or else the peak level's), the volume, and a limiter
+/// wherever the sound could go past full scale.
 pub(super) struct Post {
     channels: usize,
     /// Frames in all, and of each fade.
@@ -445,21 +471,30 @@ pub(super) struct Post {
 }
 
 impl Post {
-    /// For `total` frames. `loudness` is the target and the measured
-    /// loudness, when one is asked for and could be measured; `mixed` says
-    /// several inputs are added up, which can go past full scale.
-    pub fn new(settings: &Settings, total: usize, loudness: Option<(f64, f64)>, mixed: bool) -> Self {
+    /// For `total` frames. `measured` is what the first reading found, when
+    /// the settings ask for one; `mixed` says several inputs are added up,
+    /// which can go past full scale.
+    pub fn new(settings: &Settings, total: usize, measured: Option<Measured>, mixed: bool) -> Self {
         let (rate, channels) = settings.format();
         let seconds = |s: f64| (s.max(0.0) * rate as f64).round() as usize;
         let volume = settings.volume.max(0.0);
-        // The loudness's limiter keeps peaks under -1 dBFS; the volume scales
-        // that ceiling too, up to full scale.
-        let (gain, ceiling) = match loudness {
-            Some((target, measured)) => {
-                let gain = 10f64.powf((target - measured).min(30.0) / 20.0) as f32;
-                (gain * volume, Some((10f32.powf(-1.0 / 20.0) * volume).min(1.0)))
+        let amplitude = |db: f64| 10f64.powf(db / 20.0) as f32;
+        let measured = measured.unwrap_or_default();
+        let (gain, ceiling) = match (settings.loudness, measured.loudness, settings.normalize) {
+            // The loudness's limiter keeps peaks under -1 dBFS, or the peak
+            // level when one is given too; the volume scales that ceiling,
+            // up to full scale.
+            (Some(target), Some(loudness), peak) => {
+                let gain = amplitude((target - loudness).min(MAX_GAIN_DB));
+                (gain * volume, Some((amplitude(peak.unwrap_or(-1.0)) * volume).min(1.0)))
             }
-            None => (volume, (volume > 1.0 || mixed).then_some(1.0)),
+            // The peak measured is the sum's, so only a volume above 1 can
+            // take it past full scale.
+            (_, _, Some(level)) if measured.peak > 0.0 => {
+                let gain = (amplitude(level) / measured.peak).min(amplitude(MAX_GAIN_DB)) * volume;
+                (gain, (measured.peak * gain > 1.0).then_some(1.0))
+            }
+            _ => (volume, (volume > 1.0 || mixed).then_some(1.0)),
         };
         Self {
             channels: channels as usize,
@@ -646,6 +681,7 @@ mod tests {
             codec: AudioCodec::Aac,
             kbps: 192,
             loudness: None,
+            normalize: None,
             volume: 1.0,
             rate: None,
             channels: Some(1),
@@ -695,8 +731,30 @@ mod tests {
         // -20 LUFS measured, -14 asked: 6 dB up, then 6 dB down again.
         let tone: Vec<f32> = (0..48_000).map(|n| 0.1 * (n as f32 * 0.05).sin()).collect();
         let settings = Settings { volume: 10f32.powf(-6.0 / 20.0), loudness: Some(-14.0), ..settings() };
-        let out = run(&mut Post::new(&settings, 48_000, Some((-14.0, -20.0)), false), &tone);
+        let measured = Measured { loudness: Some(-20.0), peak: 0.1 };
+        let out = run(&mut Post::new(&settings, 48_000, Some(measured), false), &tone);
         assert!(out.iter().zip(&tone).skip(1000).all(|(o, t)| (o - t).abs() < 1e-4));
+    }
+
+    #[test]
+    fn normalize_brings_the_peak_to_its_level_before_the_volume() {
+        let tone: Vec<f32> = (0..48_000).map(|n| 0.1 * (n as f32 * 0.05).sin()).collect();
+        let mut meter = LoudnessMeter::new(48_000, 1);
+        meter.push(&tone);
+        let measured = Some(Measured::of(&meter));
+        let peak = |out: &[f32]| out.iter().fold(0f32, |m, s| m.max(s.abs()));
+        let plain = Settings { normalize: Some(-1.0), ..settings() };
+        let out = run(&mut Post::new(&plain, 48_000, measured, true), &tone);
+        assert!((peak(&out) - 10f32.powf(-1.0 / 20.0)).abs() < 1e-5, "{}", peak(&out));
+        assert!(out.iter().zip(&tone).all(|(o, t)| (o * meter.peak() - t * peak(&out)).abs() < 1e-6));
+        // 6 dB down after it.
+        let down = Settings { normalize: Some(-1.0), volume: 0.5, ..settings() };
+        let out = run(&mut Post::new(&down, 48_000, measured, false), &tone);
+        assert!((peak(&out) - 0.5 * 10f32.powf(-1.0 / 20.0)).abs() < 1e-5, "{}", peak(&out));
+        // With a loudness, the peak level is the limiter's ceiling.
+        let loud = Settings { normalize: Some(-6.0), loudness: Some(0.0), ..settings() };
+        let out = run(&mut Post::new(&loud, 48_000, measured, false), &tone);
+        assert!(peak(&out) <= 10f32.powf(-6.0 / 20.0) + 1e-4 && peak(&out) > 0.45, "{}", peak(&out));
     }
 
     fn feed(chunks: Vec<Vec<f32>>) -> Feed {

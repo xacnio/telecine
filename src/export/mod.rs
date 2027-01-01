@@ -15,7 +15,7 @@ pub use join::{Join, JoinMethod, JoinStats};
 pub(crate) use sound::silent_packet;
 
 mod alone;
-mod audio;
+pub(crate) mod audio;
 mod join;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod portable;
@@ -64,6 +64,8 @@ pub struct Export {
     rotation: Option<Rotation>,
     watermark: Option<Watermark>,
     loudness: Option<f64>,
+    normalize: Option<f64>,
+    trim_silence: Option<(f64, Duration)>,
     metadata: Vec<(String, String)>,
     keep_metadata: bool,
     flip: (bool, bool),
@@ -235,6 +237,8 @@ impl Export {
             rotation: None,
             watermark: None,
             loudness: None,
+            normalize: None,
+            trim_silence: None,
             metadata: Vec::new(),
             keep_metadata: true,
             flip: (false, false),
@@ -304,8 +308,8 @@ impl Export {
 
     /// The audio codec, AAC by default. A track already in it, AAC-LC, is
     /// copied without encoding when nothing changes its sound (no
-    /// [`loudness`](Self::loudness), volume, speed or fade, not mixed, and no
-    /// rate or channel count).
+    /// [`loudness`](Self::loudness), [`normalize`](Self::normalize), volume,
+    /// speed or fade, not mixed, and no rate or channel count).
     pub fn audio_codec(mut self, codec: AudioCodec) -> Self {
         self.audio_codec = codec;
         self
@@ -429,7 +433,8 @@ impl Export {
     }
 
     /// Multiplies the sound by `gain`, after the [`loudness`](Self::loudness)
-    /// if there is one. Above 1 a limiter keeps peaks under full scale.
+    /// or [`normalize`](Self::normalize) if there is one. Above 1 a limiter
+    /// keeps peaks under full scale.
     pub fn volume(mut self, gain: f32) -> Self {
         self.volume = if gain.is_finite() { gain.max(0.0) } else { 1.0 };
         self
@@ -468,6 +473,31 @@ impl Export {
     /// measure, once to encode. Gain is at most 30 dB.
     pub fn loudness(mut self, lufs: f64) -> Self {
         self.loudness = Some(lufs);
+        self
+    }
+
+    /// Brings each audio track's highest sample to `db` dBFS, at most 0,
+    /// such as -1: one gain for the whole track, up or down, so nothing is
+    /// limited. Unlike [`loudness`](Self::loudness) it goes by the peak,
+    /// not by how loud the track sounds, so two tracks normalized alike can
+    /// sound far apart. The audio is read twice; gain is at most 30 dB.
+    /// With a loudness too, the loudness sets the level and `db` is its
+    /// limiter's ceiling instead of -1 dBFS. The order: fades, the level,
+    /// then the [`volume`](Self::volume).
+    pub fn normalize(mut self, db: f64) -> Self {
+        self.normalize = db.is_finite().then_some(db.min(0.0));
+        self
+    }
+
+    /// Leaves out the silence at the start and the end of the range,
+    /// picture and sound: stretches at least `min` long where no sample of
+    /// the source's audio tracks (those [`audio_tracks`](Self::audio_tracks)
+    /// picks) is above `threshold_db` dBFS, such as -50 dB and half a
+    /// second. The audio is read once more first; see
+    /// [`Detect::sound_range`](crate::Detect::sound_range). Nothing is cut
+    /// from a range silent throughout.
+    pub fn trim_silence(mut self, threshold_db: f64, min: Duration) -> Self {
+        self.trim_silence = Some((threshold_db, min));
         self
     }
 
@@ -519,7 +549,7 @@ impl Export {
                     #[cfg(windows)]
                     crate::mf::com_thread()?;
                     let target = self.target.clone();
-                    let result = self.export(progress);
+                    let result = self.trimmed().and_then(|export| export.export(progress));
                     if result.is_err() {
                         let _ = std::fs::remove_file(&target);
                     }
@@ -538,6 +568,7 @@ impl Export {
             codec: self.audio_codec,
             kbps: self.audio_kbps,
             loudness: self.loudness,
+            normalize: self.normalize,
             volume: self.volume,
             rate: self.sample_rate,
             channels: self.channels,
@@ -570,6 +601,20 @@ impl Export {
             planned.push(audio::added_input(path, offset, length)?);
         }
         Ok(audio::mixed(planned, &self.audio_settings()))
+    }
+
+    /// The export with its range cut to the sound, when asked.
+    fn trimmed(mut self) -> Result<Self> {
+        let Some((threshold, min)) = self.trim_silence else { return Ok(self) };
+        let mut detect = crate::Detect::new(&self.source).silence(threshold, min);
+        if let Some(range) = self.range.clone() {
+            detect = detect.range(range);
+        }
+        if let Some(tracks) = self.audio_tracks.clone() {
+            detect = detect.audio_tracks(tracks);
+        }
+        self.range = Some(detect.sound_range()?);
+        Ok(self)
     }
 
     /// The output's frame rate as a fraction when frames go onto its ticks:

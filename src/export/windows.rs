@@ -498,7 +498,8 @@ struct MediaCut<'a> {
 }
 
 /// Decodes, cuts, retimes, fades and encodes one audio track with Media
-/// Foundation, first measuring it if it is to be brought to a loudness.
+/// Foundation, first measuring it if it is to be brought to a loudness or a
+/// peak level.
 fn audio_track(
     cut: &MediaCut,
     mut encoder: SoundEncoder,
@@ -509,17 +510,17 @@ fn audio_track(
 ) -> Result<()> {
     let (rate, channels) = cut.format;
     let total = audio::frames(length, rate);
-    let mut loudness = None;
-    if let Some(target) = settings.loudness {
+    let mut measured = None;
+    if settings.measures() {
         let mut meter = LoudnessMeter::new(rate, channels as u32);
         cut.timed(settings, total, |samples| {
             meter.push(samples);
             Ok(())
         })?;
-        loudness = meter.integrated().map(|measured| (target, measured));
+        measured = Some(audio::Measured::of(&meter));
         cut.reader.seek(0)?;
     }
-    let mut post = audio::Post::new(settings, total, loudness, false);
+    let mut post = audio::Post::new(settings, total, measured, false);
     let mut written = 0i64;
     let mut packets: Vec<Packet> = Vec::new();
     let mut processed = Vec::new();

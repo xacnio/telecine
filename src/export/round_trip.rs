@@ -236,3 +236,25 @@ fn keyframes_come_at_the_interval() {
     }
     assert_eq!(keys.len(), 4, "{keys:?}");
 }
+
+#[test]
+fn trims_the_silence_at_the_ends() {
+    // The late track is silent for its first second.
+    let Some((out, stats)) = export("trim.mkv", |e| e.audio_tracks([1]).trim_silence(-50.0, Duration::from_millis(500)))
+    else {
+        return;
+    };
+    assert_eq!(stats.frames, 30);
+    let (rate, channels, samples) = &sound(&out.0)[0];
+    let seconds = samples.len() as f64 / *channels as f64 / *rate as f64;
+    assert!((seconds - 1.0).abs() < 0.01, "{seconds} s");
+    assert!(level(samples, (*rate, *channels), 880.0, (0.0, 0.1)) > 0.45);
+}
+
+#[test]
+fn normalize_brings_the_peak_to_its_level() {
+    let Some((out, _)) = export("normalize.mkv", |e| e.normalize(-3.0).audio_tracks([0])) else { return };
+    let (_, _, samples) = &sound(&out.0)[0];
+    let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+    assert!((peak - 10f32.powf(-3.0 / 20.0)).abs() < 2e-3, "{peak}");
+}
