@@ -384,13 +384,13 @@ impl Dec<'_> {
                     continue;
                 };
                 let p = &*r.pic;
-                let out = &mut self.s.pred[l][..sw * sh];
+                let out = &mut self.t.pred[l][..sw * sh];
                 if ci == 0 {
                     let plane = Plane { data: p.luma_rows(), stride: p.width, width: p.width, height: p.height };
-                    inter::luma(&plane, sx, sy, m.mv[l], sw, sh, depth, out, &mut self.s.mc);
+                    inter::luma(&plane, sx, sy, m.mv[l], sw, sh, depth, out, &mut self.t.mc);
                 } else {
                     let plane = Plane { data: p.chroma_rows(ci - 1), stride: p.width / 2, width: p.width / 2, height: p.height / 2 };
-                    inter::chroma(&plane, sx, sy, m.mv[l], sw, sh, depth, out, &mut self.s.mc);
+                    inter::chroma(&plane, sx, sy, m.mv[l], sw, sh, depth, out, &mut self.t.mc);
                 }
                 got[l] = true;
             }
@@ -407,7 +407,7 @@ impl Dec<'_> {
             };
             // SAFETY: The block's rows aren't published and no other slice of them lives.
             let out = unsafe { buf.write(sy * stride + sx..(sy + sh - 1) * stride + sx + sw) };
-            let (p0, p1) = (got[0].then(|| &self.s.pred[0][..sw * sh]), got[1].then(|| &self.s.pred[1][..sw * sh]));
+            let (p0, p1) = (got[0].then(|| &self.t.pred[0][..sw * sh]), got[1].then(|| &self.t.pred[1][..sw * sh]));
             inter::store(out, stride, sw, sh, p0, p1, weights, depth);
         }
     }

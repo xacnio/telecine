@@ -240,13 +240,13 @@ impl Dec<'_> {
         let depth = if chroma { self.depth_c } else { self.depth_y };
         let qp = self.qp_for(ci);
         let bd_shift = depth as i32 + log2 as i32 - 5;
-        let lists = self.s.scales.as_ref().filter(|_| self.s.scaling && !(skip && n > 4)).map(|(_, s)| &s.m[log2 as usize - 2][3 * (!intra) as usize + ci]);
+        let lists = self.g.scales.as_ref().filter(|_| self.g.scaling && !(skip && n > 4)).map(|(_, s)| &s.m[log2 as usize - 2][3 * (!intra) as usize + ci]);
         let scale = (LEVEL_SCALE[(qp % 6) as usize] as i64) << (qp / 6);
         let round = 1i64 << (bd_shift - 1);
         let bypass = self.bypass;
         let hiding = self.pps.sign_data_hiding && !bypass;
 
-        let coeffs = &mut self.s.coeffs;
+        let coeffs = &mut self.t.coeffs;
         coeffs[..n * n].fill(0);
         let mut csbf = [[false; 8]; 8];
         let mut greater1_ctx = 1u32;
@@ -389,7 +389,7 @@ impl Dec<'_> {
                 max_y = max_y.max(y);
             }
         }
-        let res = &mut self.s.coeffs[..n * n];
+        let res = &mut self.t.coeffs[..n * n];
         if !bypass {
             if skip {
                 transform::skip(res, log2, depth);
@@ -404,7 +404,7 @@ impl Dec<'_> {
             let at = (yc + y) * stride + xc;
             // SAFETY: The block's rows aren't published and no other slice of them lives.
             let row = unsafe { buf.write(at..at + n) };
-            for (o, &r) in row.iter_mut().zip(&self.s.coeffs[y * n..y * n + n]) {
+            for (o, &r) in row.iter_mut().zip(&self.t.coeffs[y * n..y * n + n]) {
                 *o = (*o as i32 + r).clamp(0, max) as u16;
             }
         }
@@ -436,35 +436,37 @@ impl Dec<'_> {
         if self.l.tile[q] != self.l.tile[p] && !self.pps.loop_filter_across_tiles {
             return false;
         }
-        self.s.ctb_addr[q] == self.s.ctb_addr[p] || self.h.loop_filter_across_slices
+        self.g.ctb_addr.get(q) == self.g.ctb_addr.get(p) || self.h.loop_filter_across_slices
     }
 
     /// Marks a transform block and finds the strengths of its left and top edges.
     fn tu_edges(&mut self, cu: &CuInfo, x0: usize, y0: usize, size: usize, coded: bool) {
         if coded {
-            let w4 = self.s.w4;
+            let w4 = self.g.w4;
             for y in (y0 >> 2)..((y0 + size) >> 2) {
-                for b in &mut self.s.blocks[y * w4 + (x0 >> 2)..y * w4 + ((x0 + size) >> 2)] {
+                for i in y * w4 + (x0 >> 2)..y * w4 + ((x0 + size) >> 2) {
+                    let mut b = self.g.blocks.get(i);
                     b.flags |= CODED;
+                    self.g.blocks.set(i, b);
                 }
             }
         }
         if self.h.deblocking_disabled {
             return;
         }
-        let w4 = self.s.w4;
+        let w4 = self.g.w4;
         if x0.is_multiple_of(8) && (x0 != cu.x0 || self.edge_allowed(x0, y0, true)) {
             for y in (y0..y0 + size).step_by(4) {
                 let bs = self.strength(x0, y, true, true);
-                let e = &mut self.s.bs_v[(y >> 2) * w4 + (x0 >> 2)];
-                *e = (*e).max(bs);
+                let at = (y >> 2) * w4 + (x0 >> 2);
+                self.g.bs_v.set(at, self.g.bs_v.get(at).max(bs));
             }
         }
         if y0.is_multiple_of(8) && (y0 != cu.y0 || self.edge_allowed(x0, y0, false)) {
             for x in (x0..x0 + size).step_by(4) {
                 let bs = self.strength(x, y0, false, true);
-                let e = &mut self.s.bs_h[(y0 >> 2) * w4 + (x >> 2)];
-                *e = (*e).max(bs);
+                let at = (y0 >> 2) * w4 + (x >> 2);
+                self.g.bs_h.set(at, self.g.bs_h.get(at).max(bs));
             }
         }
     }
@@ -493,17 +495,17 @@ impl Dec<'_> {
             Part::P2NxnD => Some(size - quarter),
             _ => None,
         };
-        let w4 = self.s.w4;
+        let w4 = self.g.w4;
         if let Some(d) = vertical.filter(|d| (x0 + d).is_multiple_of(8)) {
             for y in (y0..y0 + size).step_by(4) {
                 let bs = self.strength(x0 + d, y, true, false);
-                self.s.bs_v[(y >> 2) * w4 + ((x0 + d) >> 2)] = bs;
+                self.g.bs_v.set((y >> 2) * w4 + ((x0 + d) >> 2), bs);
             }
         }
         if let Some(d) = horizontal.filter(|d| (y0 + d).is_multiple_of(8)) {
             for x in (x0..x0 + size).step_by(4) {
                 let bs = self.strength(x, y0 + d, false, false);
-                self.s.bs_h[((y0 + d) >> 2) * w4 + (x >> 2)] = bs;
+                self.g.bs_h.set(((y0 + d) >> 2) * w4 + (x >> 2), bs);
             }
         }
     }

@@ -2,7 +2,7 @@
 //! (8.7.2), then sample adaptive offset (8.7.3) one row behind, then the
 //! rows are published for prediction.
 
-use super::slice::{Layout, PictureJob, Scratch, NO_FILTER};
+use super::slice::{Grid, Layout, PictureJob, NO_FILTER};
 use super::tables::{chroma_qp, BETA, TC};
 
 /// How far the filters have come in the picture, in CTB rows.
@@ -30,18 +30,17 @@ impl State {
     }
 }
 
-/// Takes the rows decoded so far as far as the filters can.
-pub(super) fn rows_decoded(job: &PictureJob, l: &Layout, s: &mut Scratch) {
-    while s.filter.decoded < l.hc && super::slice::Dec::row_complete(s, s.filter.decoded) {
-        s.filter.decoded += 1;
-    }
-    run(job, l, s);
+/// Takes the rows decoded so far, `decoded` from the top, as far as the
+/// filters can.
+pub(super) fn rows_decoded(job: &PictureJob, l: &Layout, g: &Grid, f: &mut State, decoded: usize) {
+    f.decoded = decoded.min(l.hc);
+    run(job, l, g, f);
 }
 
 /// Filters what's left once every CTB is decoded or concealed, and publishes it all.
-pub(super) fn finish(job: &PictureJob, l: &Layout, s: &mut Scratch) {
-    s.filter.decoded = l.hc;
-    run(job, l, s);
+pub(super) fn finish(job: &PictureJob, l: &Layout, g: &Grid, f: &mut State) {
+    f.decoded = l.hc;
+    run(job, l, g, f);
     job.pic.publish(job.pic.height);
     #[cfg(test)]
     if let Some(expected) = &job.hash {
@@ -49,22 +48,22 @@ pub(super) fn finish(job: &PictureJob, l: &Layout, s: &mut Scratch) {
     }
 }
 
-fn run(job: &PictureJob, l: &Layout, s: &mut Scratch) {
+fn run(job: &PictureJob, l: &Layout, g: &Grid, f: &mut State) {
     // A row is deblocked once the row below it is decoded, as that row
     // predicts from its last line as it was before.
-    while s.filter.deblocked + 1 < s.filter.decoded || (s.filter.decoded == l.hc && s.filter.deblocked < l.hc) {
-        deblock_row(job, l, s, s.filter.deblocked);
-        s.filter.deblocked += 1;
+    while f.deblocked + 1 < f.decoded || (f.decoded == l.hc && f.deblocked < l.hc) {
+        deblock_row(job, l, g, f.deblocked);
+        f.deblocked += 1;
     }
-    let all = s.filter.deblocked == l.hc;
+    let all = f.deblocked == l.hc;
     let mut published = false;
-    while s.filter.done < l.hc && (s.filter.deblocked > s.filter.done + 1 || all) {
-        sao_row(job, l, s, s.filter.done);
-        s.filter.done += 1;
+    while f.done < l.hc && (f.deblocked > f.done + 1 || all) {
+        sao_row(job, l, g, f, f.done);
+        f.done += 1;
         published = true;
     }
-    if published && s.filter.done < l.hc {
-        job.pic.publish(s.filter.done * l.ctb);
+    if published && f.done < l.hc {
+        job.pic.publish(f.done * l.ctb);
     }
 }
 
@@ -84,47 +83,47 @@ fn plane_rows(job: &PictureJob, p: usize, y0: usize, y1: usize) -> (&mut [u16], 
 
 /// Deblocks CTB row `r`: its vertical edges, then its horizontal ones,
 /// the one on top included.
-fn deblock_row(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
+fn deblock_row(job: &PictureJob, l: &Layout, g: &Grid, r: usize) {
     #[cfg(target_arch = "x86_64")]
     if super::inter::wide() {
         // SAFETY: The CPU has AVX2.
-        return unsafe { deblock_row_avx2(job, l, s, r) };
+        return unsafe { deblock_row_avx2(job, l, g, r) };
     }
-    deblock_row_any(job, l, s, r)
+    deblock_row_any(job, l, g, r)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn deblock_row_avx2(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
-    deblock_row_any(job, l, s, r)
+unsafe fn deblock_row_avx2(job: &PictureJob, l: &Layout, g: &Grid, r: usize) {
+    deblock_row_any(job, l, g, r)
 }
 
 #[inline(always)]
-fn deblock_row_any(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
+fn deblock_row_any(job: &PictureJob, l: &Layout, g: &Grid, r: usize) {
     let pic = &*job.pic;
     let (width, height) = (pic.width, pic.height);
     let y_start = r * l.ctb;
     let y_end = ((r + 1) * l.ctb).min(height);
-    if y_start >= height || !s.filters.iter().any(|f| f.deblock) {
+    if y_start >= height || !g.filters.iter().any(|f| f.deblock) {
         return;
     }
     let depth_y = job.sps.bit_depth_luma;
     let depth_c = job.sps.bit_depth_chroma;
-    let w4 = s.w4;
+    let w4 = g.w4;
     let top = y_start.saturating_sub(4);
     let (luma, stride) = plane_rows(job, 0, top, y_end);
     let params = |x: usize, y: usize, bs: u8, qp: i32| -> (i32, i32, i32) {
-        let slice = s.ctb_slice[l.ctb_of(x, y)] as usize;
-        let f = s.filters.get(slice).copied().unwrap_or_default();
+        let slice = g.ctb_slice.get(l.ctb_of(x, y)) as usize;
+        let f = g.filters.get(slice).copied().unwrap_or_default();
         let beta = BETA[(qp + f.beta_offset).clamp(0, 51) as usize] as i32;
         let tc = TC[(qp + 2 * (bs as i32 - 1) + f.tc_offset).clamp(0, 53) as usize] as i32;
         (beta, tc, f.tc_offset)
     };
-    let block = |x: usize, y: usize| s.blocks[(y >> 2) * w4 + (x >> 2)];
+    let block = |x: usize, y: usize| g.blocks.get((y >> 2) * w4 + (x >> 2));
     // Vertical edges.
     for y in (y_start..y_end).step_by(4) {
         for x in (8..width).step_by(8) {
-            let bs = s.bs_v[(y >> 2) * w4 + (x >> 2)];
+            let bs = g.bs_v.get((y >> 2) * w4 + (x >> 2));
             if bs == 0 {
                 continue;
             }
@@ -138,7 +137,7 @@ fn deblock_row_any(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
     // Horizontal edges.
     for y in (y_start..y_end).step_by(8).filter(|&y| y > 0) {
         for x in (0..width).step_by(4) {
-            let bs = s.bs_h[(y >> 2) * w4 + (x >> 2)];
+            let bs = g.bs_h.get((y >> 2) * w4 + (x >> 2));
             if bs == 0 {
                 continue;
             }
@@ -161,7 +160,7 @@ fn deblock_row_any(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
         };
         for y in (y_start..y_end).step_by(8) {
             for x in (16..width).step_by(16) {
-                if s.bs_v[(y >> 2) * w4 + (x >> 2)] != 2 {
+                if g.bs_v.get((y >> 2) * w4 + (x >> 2)) != 2 {
                     continue;
                 }
                 let (p, q) = (block(x - 1, y), block(x, y));
@@ -172,7 +171,7 @@ fn deblock_row_any(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
         }
         for y in (y_start..y_end).step_by(16).filter(|&y| y > 0) {
             for x in (0..width).step_by(8) {
-                if s.bs_h[(y >> 2) * w4 + (x >> 2)] != 2 {
+                if g.bs_h.get((y >> 2) * w4 + (x >> 2)) != 2 {
                     continue;
                 }
                 let (p, q) = (block(x, y - 1), block(x, y));
@@ -269,44 +268,44 @@ fn chroma_edge(b: &mut [u16], at: usize, step: usize, along: usize, tc: i32, no_
 }
 
 /// Whether SAO at CTB `c` may use samples of CTB `n`.
-fn sao_usable(job: &PictureJob, l: &Layout, s: &Scratch, c: usize, n: usize) -> bool {
+fn sao_usable(job: &PictureJob, l: &Layout, g: &Grid, c: usize, n: usize) -> bool {
     if c == n {
         return true;
     }
     if l.tile[c] != l.tile[n] && !job.pps.loop_filter_across_tiles {
         return false;
     }
-    let (ac, an) = (s.ctb_addr[c], s.ctb_addr[n]);
+    let (ac, an) = (g.ctb_addr.get(c), g.ctb_addr.get(n));
     if ac == an {
         return true;
     }
-    let flag = |rs: usize| s.filters.get(s.ctb_slice[rs] as usize).is_some_and(|f| f.across_slices);
+    let flag = |rs: usize| g.filters.get(g.ctb_slice.get(rs) as usize).is_some_and(|f| f.across_slices);
     if l.rs_to_ts[n] < l.rs_to_ts[c] { flag(c) } else { flag(n) }
 }
 
 /// Sample adaptive offset of CTB row `r`.
-fn sao_row(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
+fn sao_row(job: &PictureJob, l: &Layout, g: &Grid, f: &mut State, r: usize) {
     #[cfg(target_arch = "x86_64")]
     if super::inter::wide() {
         // SAFETY: The CPU has AVX2.
-        return unsafe { sao_row_avx2(job, l, s, r) };
+        return unsafe { sao_row_avx2(job, l, g, f, r) };
     }
-    sao_row_any(job, l, s, r)
+    sao_row_any(job, l, g, f, r)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn sao_row_avx2(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
-    sao_row_any(job, l, s, r)
+unsafe fn sao_row_avx2(job: &PictureJob, l: &Layout, g: &Grid, f: &mut State, r: usize) {
+    sao_row_any(job, l, g, f, r)
 }
 
 #[inline(always)]
-fn sao_row_any(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
+fn sao_row_any(job: &PictureJob, l: &Layout, g: &Grid, f: &mut State, r: usize) {
     let pic = &*job.pic;
-    if !s.filters.iter().any(|f| f.sao_luma || f.sao_chroma) {
+    if !g.filters.iter().any(|f| f.sao_luma || f.sao_chroma) {
         return;
     }
-    let w4 = s.w4;
+    let w4 = g.w4;
     for p in 0..3 {
         let sub = (p > 0) as usize;
         let (w, h) = (pic.width >> sub, pic.height >> sub);
@@ -321,7 +320,6 @@ fn sao_row_any(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
         // Deblocked samples: line 0 is the one above the row.
         let below = (y0 + rows < h) as usize;
         {
-            let f = &mut s.filter;
             let lines = &mut f.lines[p];
             let (src, _) = plane_rows(job, p, y0, y0 + rows + below);
             lines[w..w + src.len()].copy_from_slice(src);
@@ -330,11 +328,11 @@ fn sao_row_any(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
             }
             f.saved[p].copy_from_slice(&lines[rows * w..rows * w + w]);
         }
-        let lines = &s.filter.lines[p];
+        let lines = &f.lines[p];
         let (out, stride) = plane_rows(job, p, y0, y0 + rows);
         for cx in 0..l.wc {
             let rs = r * l.wc + cx;
-            let sao = &s.sao[rs];
+            let sao = &g.sao.get(rs);
             let kind = sao.kind[p];
             if kind == 0 {
                 continue;
@@ -346,9 +344,9 @@ fn sao_row_any(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
             let shift = 2 - sub;
             let guarded = (0..rows).step_by(1 << shift).any(|y| {
                 let by = ((y0 + y) << sub) >> 2;
-                (0..cols).step_by(1 << shift).any(|x| s.blocks[by * w4 + (((x0 + x) << sub) >> 2)].flags & NO_FILTER != 0)
+                (0..cols).step_by(1 << shift).any(|x| g.blocks.get(by * w4 + (((x0 + x) << sub) >> 2)).flags & NO_FILTER != 0)
             });
-            let skip = |x: usize, y: usize| guarded && s.blocks[(((y0 + y) << sub) >> 2) * w4 + (((x0 + x) << sub) >> 2)].flags & NO_FILTER != 0;
+            let skip = |x: usize, y: usize| guarded && g.blocks.get((((y0 + y) << sub) >> 2) * w4 + (((x0 + x) << sub) >> 2)).flags & NO_FILTER != 0;
             if kind == 1 {
                 let band_shift = depth - 5;
                 let mut table = [0i32; 32];
@@ -380,7 +378,7 @@ fn sao_row_any(job: &PictureJob, l: &Layout, s: &mut Scratch, r: usize) {
                     let (nx, ny) = (cx as isize + i as isize - 1, r as isize + j as isize - 1);
                     // Outside the picture the bounds decide.
                     let inside = nx >= 0 && ny >= 0 && (nx as usize) < l.wc && (ny as usize) < l.hc;
-                    *u = !inside || sao_usable(job, l, s, rs, ny as usize * l.wc + nx as usize);
+                    *u = !inside || sao_usable(job, l, g, rs, ny as usize * l.wc + nx as usize);
                 }
             }
             let edge_map = [1i32, 2, 0, 3, 4];

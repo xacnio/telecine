@@ -2,7 +2,9 @@
 //! tree, tiles and wavefront substreams, prediction, residuals and
 //! reconstruction, with the in-loop filters following row by row.
 
-use std::sync::Arc;
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::cabac::{self, Cabac, Contexts};
 use super::filter;
@@ -30,6 +32,9 @@ pub(super) struct SliceJob {
     pub data: Vec<u8>,
     /// Where `slice_segment_data()` starts in `data`.
     pub start: usize,
+    /// Where each substream starts in `data`, by the entry points; empty
+    /// when they don't add up.
+    pub substreams: Vec<usize>,
     pub lists: [Vec<RefPic>; 2],
 }
 
@@ -41,6 +46,8 @@ pub(super) struct PictureJob {
     pub slices: Vec<SliceJob>,
     /// What parts no slice covers are copied from.
     pub fallback: Option<Arc<Picture>>,
+    /// Threads that may decode wavefront rows of the picture together.
+    pub row_threads: usize,
     #[cfg(test)]
     pub hash: Option<super::hash::Expected>,
 }
@@ -184,33 +191,122 @@ pub(super) struct SliceFilter {
     pub sao_chroma: bool,
 }
 
+/// Values the threads decoding a picture share. Each is written by one
+/// thread before others read it, the order of wavefront rows keeping them
+/// apart.
+pub(super) struct Cells<T>(Vec<UnsafeCell<T>>);
+
+// SAFETY: See above; no element is written while another thread reads it.
+unsafe impl<T: Send> Sync for Cells<T> {}
+
+impl<T> Default for Cells<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T: Copy> Cells<T> {
+    fn reset(&mut self, len: usize, value: T) {
+        self.0.clear();
+        self.0.resize_with(len, || UnsafeCell::new(value));
+    }
+
+    #[inline(always)]
+    pub fn get(&self, i: usize) -> T {
+        // SAFETY: No thread writes this element now (see the type).
+        unsafe { *self.0[i].get() }
+    }
+
+    #[inline(always)]
+    pub fn set(&self, i: usize, value: T) {
+        // SAFETY: Only this thread touches this element now (see the type).
+        unsafe { *self.0[i].get() = value }
+    }
+}
+
+/// What the threads decoding a picture share.
+#[derive(Default)]
+pub(super) struct Grid {
+    /// 4x4 blocks of the CTB-aligned picture, rows of `w4`.
+    pub blocks: Cells<Block>,
+    pub w4: usize,
+    /// Boundary strength of the left and the top edge of each 4x4 block.
+    pub bs_v: Cells<u8>,
+    pub bs_h: Cells<u8>,
+    /// Slice segment index of each CTB, `u16::MAX` before it is decoded.
+    pub ctb_slice: Cells<u16>,
+    /// SliceAddrRs of each CTB, -1 before it is decoded.
+    pub ctb_addr: Cells<i32>,
+    pub sao: Cells<Sao>,
+    pub filters: Vec<SliceFilter>,
+    pub scales: Option<(hevc::ScalingLists, Box<Scales>)>,
+    /// Whether the picture uses scaling lists.
+    pub scaling: bool,
+}
+
+/// Buffers of one decoding thread.
+pub(super) struct Local {
+    pub mc: inter::Buffers,
+    pub pred: [Vec<i16>; 2],
+    pub coeffs: Vec<i32>,
+}
+
+impl Default for Local {
+    fn default() -> Self {
+        Self { mc: Default::default(), pred: [vec![0; 64 * 64], vec![0; 64 * 64]], coeffs: vec![0; 32 * 32] }
+    }
+}
+
+/// State of a picture decoded one CTB after another.
+#[derive(Default)]
+pub(super) struct Seq {
+    /// CTBs left to decode in each CTB row.
+    row_left: Vec<u32>,
+    /// Complete rows from the top.
+    rows: usize,
+    wpp: Option<Contexts>,
+    dependent: Option<(Contexts, i32)>,
+    pub filter: filter::State,
+}
+
 /// Per thread buffers kept from picture to picture.
 #[derive(Default)]
 pub(super) struct Scratch {
     layout: Option<(Arc<Sps>, Arc<Pps>, Arc<Layout>)>,
-    /// 4x4 blocks of the CTB-aligned picture, rows of `w4`.
-    pub blocks: Vec<Block>,
-    pub w4: usize,
-    /// Boundary strength of the left and the top edge of each 4x4 block.
-    pub bs_v: Vec<u8>,
-    pub bs_h: Vec<u8>,
-    /// Slice segment index of each CTB, `u16::MAX` before it is decoded.
-    pub ctb_slice: Vec<u16>,
-    /// SliceAddrRs of each CTB, -1 before it is decoded.
-    pub ctb_addr: Vec<i32>,
-    pub sao: Vec<Sao>,
-    pub filters: Vec<SliceFilter>,
-    /// CTBs left to decode in each CTB row.
-    row_left: Vec<u32>,
-    wpp: Option<Contexts>,
-    dependent: Option<(Contexts, i32)>,
-    pub scales: Option<(hevc::ScalingLists, Box<Scales>)>,
-    /// Whether the picture uses scaling lists.
-    pub scaling: bool,
-    pub mc: inter::Buffers,
-    pub pred: [Vec<i16>; 2],
-    pub coeffs: Vec<i32>,
-    pub filter: filter::State,
+    pub g: Grid,
+    pub t: Local,
+    pub seq: Seq,
+    /// Buffers of the threads helping with wavefront rows.
+    helpers: Vec<Local>,
+}
+
+/// How far each CTB row of a picture decoded by rows in parallel has come.
+struct Rows {
+    /// CTBs done in each row.
+    done: Vec<AtomicUsize>,
+    /// The contexts after each row's second CTB.
+    contexts: Vec<Mutex<Option<Contexts>>>,
+    lock: Mutex<()>,
+    changed: Condvar,
+}
+
+impl Rows {
+    fn set(&self, row: usize, done: usize) {
+        self.done[row].store(done, Ordering::Release);
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.changed.notify_all();
+    }
+
+    /// Waits until `row` has `count` CTBs done.
+    fn wait(&self, row: usize, count: usize) {
+        if self.done[row].load(Ordering::Acquire) >= count {
+            return;
+        }
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.done[row].load(Ordering::Acquire) < count {
+            guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// Scaling factors m[x][y] by size, for the six matrices (8.6.4.2).
@@ -269,54 +365,19 @@ pub(super) fn decode_picture(job: &PictureJob, s: &mut Scratch) {
     let l = &*layout;
     let w4 = (l.wc * l.ctb) / 4;
     let h4 = (l.hc * l.ctb) / 4;
-    s.w4 = w4;
-    s.blocks.clear();
-    s.blocks.resize(w4 * h4, Block::default());
-    s.bs_v.clear();
-    s.bs_v.resize(w4 * h4, 0);
-    s.bs_h.clear();
-    s.bs_h.resize(w4 * h4, 0);
     let ctbs = l.wc * l.hc;
-    s.ctb_slice.clear();
-    s.ctb_slice.resize(ctbs, u16::MAX);
-    s.ctb_addr.clear();
-    s.ctb_addr.resize(ctbs, -1);
-    s.sao.clear();
-    s.sao.resize(ctbs, Sao::default());
-    s.row_left.clear();
-    s.row_left.resize(l.hc, l.wc as u32);
-    s.wpp = None;
-    s.dependent = None;
-    s.filters.clear();
-    if s.coeffs.len() < 32 * 32 {
-        s.coeffs = vec![0; 32 * 32];
-    }
-    for p in &mut s.pred {
-        if p.len() < 64 * 64 {
-            *p = vec![0; 64 * 64];
-        }
-    }
-    let scaling = job.sps.scaling.as_ref().map(|s| job.pps.scaling.as_ref().unwrap_or(s));
-    s.scaling = scaling.is_some();
-    if let Some(lists) = scaling {
-        let fresh = match &s.scales {
-            Some((old, _)) => old.lists != lists.lists || old.dc != lists.dc,
-            None => true,
-        };
-        if fresh {
-            s.scales = Some((lists.clone(), Scales::new(lists)));
-        }
-    }
-    // SAFETY: Nothing reads a picture's motion before its rows are published.
-    unsafe { pic.motion.write(0..pic.motion.len()) }.fill(Motion::INTRA);
-    s.filter.start(job, l);
-
-    let mut previous_addr = -1;
-    for (index, slice) in job.slices.iter().enumerate() {
+    let g = &mut s.g;
+    g.w4 = w4;
+    g.blocks.reset(w4 * h4, Block::default());
+    g.bs_v.reset(w4 * h4, 0);
+    g.bs_h.reset(w4 * h4, 0);
+    g.ctb_slice.reset(ctbs, u16::MAX);
+    g.ctb_addr.reset(ctbs, -1);
+    g.sao.reset(ctbs, Sao::default());
+    g.filters.clear();
+    for slice in &job.slices {
         let h = &slice.header;
-        let addr = if h.dependent && previous_addr >= 0 { previous_addr } else { h.address as i32 };
-        previous_addr = addr;
-        s.filters.push(SliceFilter {
+        g.filters.push(SliceFilter {
             deblock: !h.deblocking_disabled,
             beta_offset: h.beta_offset_div2 * 2,
             tc_offset: h.tc_offset_div2 * 2,
@@ -324,25 +385,112 @@ pub(super) fn decode_picture(job: &PictureJob, s: &mut Scratch) {
             sao_luma: h.sao_luma,
             sao_chroma: h.sao_chroma,
         });
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut d = Dec::new(job, l, s, index, addr);
-            let _ = d.slice();
-        }));
-        if run.is_err() {
-            break;
+    }
+    let scaling = job.sps.scaling.as_ref().map(|s| job.pps.scaling.as_ref().unwrap_or(s));
+    g.scaling = scaling.is_some();
+    if let Some(lists) = scaling {
+        let fresh = match &g.scales {
+            Some((old, _)) => old.lists != lists.lists || old.dc != lists.dc,
+            None => true,
+        };
+        if fresh {
+            g.scales = Some((lists.clone(), Scales::new(lists)));
+        }
+    }
+    let seq = &mut s.seq;
+    seq.row_left.clear();
+    seq.row_left.resize(l.hc, l.wc as u32);
+    seq.rows = 0;
+    seq.wpp = None;
+    seq.dependent = None;
+    // SAFETY: Nothing reads a picture's motion before its rows are published.
+    unsafe { pic.motion.write(0..pic.motion.len()) }.fill(Motion::INTRA);
+    seq.filter.start(job, l);
+
+    if by_rows(job, l) {
+        decode_rows(job, l, s);
+    } else {
+        let mut previous_addr = -1;
+        for (index, slice) in job.slices.iter().enumerate() {
+            let h = &slice.header;
+            let addr = if h.dependent && previous_addr >= 0 { previous_addr } else { h.address as i32 };
+            previous_addr = addr;
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut d = Dec::new(job, l, &s.g, &mut s.t, Some(&mut s.seq), None, index, addr);
+                let _ = d.slice();
+            }));
+            if run.is_err() {
+                break;
+            }
         }
     }
     let rest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        conceal(job, l, s);
-        filter::finish(job, l, s);
+        conceal(job, l, &s.g);
+        filter::finish(job, l, &s.g, &mut s.seq.filter);
     }));
     if rest.is_err() {
         pic.publish(pic.height);
     }
 }
 
+/// Whether the picture is one slice of wavefront rows whose entry points
+/// say where each starts, which threads can then decode together.
+fn by_rows(job: &PictureJob, l: &Layout) -> bool {
+    let [slice] = &job.slices[..] else { return false };
+    job.row_threads > 1
+        && job.pps.entropy_sync
+        && !job.pps.tiles
+        && l.hc > 1
+        && slice.header.address == 0
+        && slice.substreams.len() == l.hc
+}
+
+/// Decodes the rows of a [`by_rows`] picture on helper threads, each row
+/// a CTB or two behind the one above, and filters rows here as they
+/// complete.
+fn decode_rows(job: &PictureJob, l: &Layout, s: &mut Scratch) {
+    let threads = job.row_threads.min(l.hc);
+    let rows = Rows {
+        done: (0..l.hc).map(|_| AtomicUsize::new(0)).collect(),
+        contexts: (0..l.hc).map(|_| Mutex::new(None)).collect(),
+        lock: Mutex::new(()),
+        changed: Condvar::new(),
+    };
+    if s.helpers.len() < threads {
+        s.helpers.resize_with(threads, Local::default);
+    }
+    let (g, seq, helpers) = (&s.g, &mut s.seq, &mut s.helpers[..threads]);
+    std::thread::scope(|scope| {
+        for (i, t) in helpers.iter_mut().enumerate() {
+            let rows = &rows;
+            let work = move || {
+                for r in (i..l.hc).step_by(threads) {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = Dec::new(job, l, g, t, None, Some(rows), 0, 0).row(r);
+                    }));
+                    // Whatever became of it, the rows below go on.
+                    rows.set(r, l.wc);
+                }
+            };
+            if std::thread::Builder::new().name(format!("hevc decode rows {i}")).spawn_scoped(scope, work).is_err() {
+                for r in (i..l.hc).step_by(threads) {
+                    rows.set(r, l.wc);
+                }
+            }
+        }
+        let mut complete = 0;
+        while complete < l.hc {
+            rows.wait(complete, l.wc);
+            while complete < l.hc && rows.done[complete].load(Ordering::Acquire) >= l.wc {
+                complete += 1;
+            }
+            filter::rows_decoded(job, l, g, &mut seq.filter, complete);
+        }
+    });
+}
+
 /// Fills the CTBs no slice decoded from the fallback picture, or grey.
-fn conceal(job: &PictureJob, l: &Layout, s: &mut Scratch) {
+fn conceal(job: &PictureJob, l: &Layout, g: &Grid) {
     let pic = &*job.pic;
     let depth = job.sps.bit_depth_luma;
     let depth_c = job.sps.bit_depth_chroma;
@@ -351,7 +499,7 @@ fn conceal(job: &PictureJob, l: &Layout, s: &mut Scratch) {
         f.wait(f.height);
     }
     for rs in 0..l.wc * l.hc {
-        if s.ctb_slice[rs] != u16::MAX {
+        if g.ctb_slice.get(rs) != u16::MAX {
             continue;
         }
         let (x0, y0) = ((rs % l.wc) * l.ctb, (rs / l.wc) * l.ctb);
@@ -375,11 +523,11 @@ fn conceal(job: &PictureJob, l: &Layout, s: &mut Scratch) {
         }
         for y in (y0..y1).step_by(4) {
             for x in (x0..x1).step_by(4) {
-                s.blocks[(y / 4) * s.w4 + x / 4] = Block { flags: INTRA | NO_FILTER, depth: 0, mode: 1, qp: 26 };
+                g.blocks.set((y / 4) * g.w4 + x / 4, Block { flags: INTRA | NO_FILTER, depth: 0, mode: 1, qp: 26 });
             }
         }
-        s.ctb_slice[rs] = u16::MAX - 1;
-        s.ctb_addr[rs] = -2;
+        g.ctb_slice.set(rs, u16::MAX - 1);
+        g.ctb_addr.set(rs, -2);
     }
 }
 
@@ -392,7 +540,12 @@ pub(super) struct Dec<'a> {
     pub pps: &'a Pps,
     pub l: &'a Layout,
     pub pic: &'a Picture,
-    pub s: &'a mut Scratch,
+    pub g: &'a Grid,
+    pub t: &'a mut Local,
+    /// The picture's state when it is decoded one CTB after another.
+    seq: Option<&'a mut Seq>,
+    /// Progress of the rows when they are decoded in parallel.
+    rows: Option<&'a Rows>,
     pub index: usize,
     /// SliceAddrRs.
     pub addr: i32,
@@ -423,7 +576,17 @@ pub(super) struct Dec<'a> {
 }
 
 impl<'a> Dec<'a> {
-    fn new(job: &'a PictureJob, l: &'a Layout, s: &'a mut Scratch, index: usize, addr: i32) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        job: &'a PictureJob,
+        l: &'a Layout,
+        g: &'a Grid,
+        t: &'a mut Local,
+        seq: Option<&'a mut Seq>,
+        rows: Option<&'a Rows>,
+        index: usize,
+        addr: i32,
+    ) -> Self {
         let slice = &job.slices[index];
         let h = &slice.header;
         let (sps, pps) = (&*job.sps, &*job.pps);
@@ -465,7 +628,10 @@ impl<'a> Dec<'a> {
             pps,
             l,
             pic: &job.pic,
-            s,
+            g,
+            t,
+            seq,
+            rows,
             index,
             addr,
             slice_qp,
@@ -491,8 +657,8 @@ impl<'a> Dec<'a> {
     }
 
     #[inline(always)]
-    pub fn block(&self, x: usize, y: usize) -> &Block {
-        &self.s.blocks[(y >> 2) * self.s.w4 + (x >> 2)]
+    pub fn block(&self, x: usize, y: usize) -> Block {
+        self.g.blocks.get((y >> 2) * self.g.w4 + (x >> 2))
     }
 
     /// Whether the luma sample at `xn`, `yn` is decoded and in the slice
@@ -507,7 +673,7 @@ impl<'a> Dec<'a> {
             return false;
         }
         let ctb = self.l.ctb_of(xn, yn);
-        self.s.ctb_addr[ctb] == self.addr && self.l.tile[ctb] == self.l.tile[self.ctb_rs]
+        self.g.ctb_addr.get(ctb) == self.addr && self.l.tile[ctb] == self.l.tile[self.ctb_rs]
     }
 
     /// Motion of the 4x4 block at luma `x`, `y` of this picture.
@@ -520,10 +686,12 @@ impl<'a> Dec<'a> {
     }
 
     fn set_blocks(&mut self, x0: usize, y0: usize, size: usize, f: impl Fn(&mut Block)) {
-        let w4 = self.s.w4;
+        let w4 = self.g.w4;
         for y in (y0 >> 2)..((y0 + size) >> 2) {
-            for b in &mut self.s.blocks[y * w4 + (x0 >> 2)..y * w4 + ((x0 + size) >> 2)] {
-                f(b);
+            for i in y * w4 + (x0 >> 2)..y * w4 + ((x0 + size) >> 2) {
+                let mut b = self.g.blocks.get(i);
+                f(&mut b);
+                self.g.blocks.set(i, b);
             }
         }
     }
@@ -542,7 +710,7 @@ impl<'a> Dec<'a> {
         let mut c = Cabac::new(data, self.slice.start, fresh);
         let mut first = true;
         if self.h.dependent
-            && let Some((_, qp)) = self.s.dependent
+            && let Some((_, qp)) = self.seq.as_ref().and_then(|s| s.dependent)
         {
             self.last_qp = qp;
             self.first_qg = false;
@@ -563,12 +731,12 @@ impl<'a> Dec<'a> {
                 c.ctx = if new_tile {
                     fresh
                 } else if row_start {
-                    match &self.s.wpp {
-                        Some(ctx) if up() => *ctx,
+                    match self.seq.as_ref().and_then(|s| s.wpp) {
+                        Some(ctx) if up() => ctx,
                         _ => fresh,
                     }
                 } else if self.h.dependent {
-                    self.s.dependent.map_or(fresh, |d| d.0)
+                    self.seq.as_ref().and_then(|s| s.dependent).map_or(fresh, |d| d.0)
                 } else {
                     fresh
                 };
@@ -577,13 +745,16 @@ impl<'a> Dec<'a> {
                 }
             }
             first = false;
-            self.s.ctb_addr[rs] = self.addr;
-            self.s.ctb_slice[rs] = self.index as u16;
+            self.g.ctb_addr.set(rs, self.addr);
+            self.g.ctb_slice.set(rs, self.index as u16);
             self.sao_syntax(&mut c, cx, cy)?;
             self.quadtree(&mut c, self.ctb_x, self.ctb_y, l.ctb_log2, 0)?;
             let end = c.terminate() == 1;
-            if self.pps.entropy_sync && cx == l.tile_x0[cx] as usize + 1 {
-                self.s.wpp = Some(c.ctx);
+            if self.pps.entropy_sync
+                && cx == l.tile_x0[cx] as usize + 1
+                && let Some(seq) = self.seq.as_deref_mut()
+            {
+                seq.wpp = Some(c.ctx);
             }
             if c.overrun() {
                 return bad();
@@ -591,8 +762,10 @@ impl<'a> Dec<'a> {
             self.ctb_done(cy);
             ts += 1;
             if end {
-                if self.pps.dependent_slices {
-                    self.s.dependent = Some((c.ctx, self.last_qp));
+                if self.pps.dependent_slices
+                    && let Some(seq) = self.seq.as_deref_mut()
+                {
+                    seq.dependent = Some((c.ctx, self.last_qp));
                 }
                 return Ok(());
             }
@@ -610,14 +783,63 @@ impl<'a> Dec<'a> {
 
     /// One CTB decoded; the filters take the rows that are complete.
     fn ctb_done(&mut self, row: usize) {
-        self.s.row_left[row] = self.s.row_left[row].saturating_sub(1);
-        if self.s.row_left[row] == 0 {
-            filter::rows_decoded(self.job, self.l, self.s);
+        if let Some(rows) = self.rows {
+            rows.set(row, self.ctb_rs % self.l.wc + 1);
+            return;
+        }
+        let Some(seq) = self.seq.as_deref_mut() else { return };
+        seq.row_left[row] = seq.row_left[row].saturating_sub(1);
+        if seq.row_left[row] == 0 {
+            while seq.rows < self.l.hc && seq.row_left[seq.rows] == 0 {
+                seq.rows += 1;
+            }
+            filter::rows_decoded(self.job, self.l, self.g, &mut seq.filter, seq.rows);
         }
     }
 
-    pub fn row_complete(s: &Scratch, row: usize) -> bool {
-        s.row_left[row] == 0
+    /// One wavefront row of a picture of one slice, the row above being
+    /// decoded at the same time: each CTB waits for the one above and to
+    /// its right.
+    fn row(&mut self, r: usize) -> Result<(), ()> {
+        let (l, Some(rows)) = (self.l, self.rows) else { return bad() };
+        if !(-(6 * (self.depth_y as i32 - 8))..=51).contains(&self.slice_qp) {
+            return bad();
+        }
+        let start = *self.slice.substreams.get(r).ok_or(())?;
+        let fresh = cabac::contexts(self.init_type, self.slice_qp);
+        let mut ctx = fresh;
+        if r > 0 && l.wc > 1 {
+            rows.wait(r - 1, 2);
+            if let Some(above) = *rows.contexts[r - 1].lock().unwrap_or_else(|e| e.into_inner()) {
+                ctx = above;
+            }
+        }
+        let mut c = Cabac::new(&self.slice.data, start, ctx);
+        self.first_qg = true;
+        for cx in 0..l.wc {
+            if r > 0 {
+                rows.wait(r - 1, (cx + 2).min(l.wc));
+            }
+            let rs = r * l.wc + cx;
+            self.ctb_rs = rs;
+            (self.ctb_x, self.ctb_y) = (cx << l.ctb_log2, r << l.ctb_log2);
+            self.g.ctb_addr.set(rs, self.addr);
+            self.g.ctb_slice.set(rs, self.index as u16);
+            self.sao_syntax(&mut c, cx, r)?;
+            self.quadtree(&mut c, self.ctb_x, self.ctb_y, l.ctb_log2, 0)?;
+            let end = c.terminate() == 1;
+            if cx == 1 {
+                *rows.contexts[r].lock().unwrap_or_else(|e| e.into_inner()) = Some(c.ctx);
+            }
+            if c.overrun() {
+                return bad();
+            }
+            self.ctb_done(r);
+            if end {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// sao() (7.3.8.3).
@@ -629,15 +851,15 @@ impl<'a> Dec<'a> {
         let rs = cy * l.wc + cx;
         if cx > 0 {
             let left = rs - 1;
-            if self.s.ctb_addr[left] == self.addr && l.tile[left] == l.tile[rs] && c.decision(SAO_MERGE) == 1 {
-                self.s.sao[rs] = self.s.sao[left];
+            if self.g.ctb_addr.get(left) == self.addr && l.tile[left] == l.tile[rs] && c.decision(SAO_MERGE) == 1 {
+                self.g.sao.set(rs, self.g.sao.get(left));
                 return Ok(());
             }
         }
         if cy > 0 {
             let up = rs - l.wc;
-            if self.s.ctb_addr[up] == self.addr && l.tile[up] == l.tile[rs] && c.decision(SAO_MERGE) == 1 {
-                self.s.sao[rs] = self.s.sao[up];
+            if self.g.ctb_addr.get(up) == self.addr && l.tile[up] == l.tile[rs] && c.decision(SAO_MERGE) == 1 {
+                self.g.sao.set(rs, self.g.sao.get(up));
                 return Ok(());
             }
         }
@@ -684,7 +906,7 @@ impl<'a> Dec<'a> {
                 }
             }
         }
-        self.s.sao[rs] = sao;
+        self.g.sao.set(rs, sao);
         Ok(())
     }
 

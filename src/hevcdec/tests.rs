@@ -26,9 +26,12 @@ pub(super) fn access_units(data: &[u8]) -> Vec<Vec<u8>> {
     units
 }
 
-fn decode_with(data: &[u8], threads: usize, verify: Option<Arc<hash::Results>>) -> Result<Vec<Frame>> {
+/// Decodes on `threads`, each picture's wavefront rows on `rows` of them
+/// when given, checking the pictures' hashes into `verify`.
+fn decode_with(data: &[u8], threads: usize, rows: Option<usize>, verify: Option<Arc<hash::Results>>) -> Result<Vec<Frame>> {
     let mut d = HevcDecoder::with_threads(threads)?;
     d.cpu.verify = verify;
+    d.cpu.rows = rows;
     let mut frames = Vec::new();
     for (i, unit) in access_units(data).iter().enumerate() {
         d.decode(unit, i as i64)?;
@@ -57,13 +60,13 @@ const B: &[u8] = include_bytes!("testdata/b.265");
 #[test]
 fn matches_the_picture_hashes() {
     for (data, sum) in [(A, 0x8a8e_4fb3_7181_4f7a), (B, 0x2f92_f7e6_a752_612e)] {
-        for threads in [1, 4] {
+        for (threads, rows) in [(1, None), (4, None), (1, Some(3)), (3, Some(2))] {
             let results = Arc::new(hash::Results::default());
-            let frames = decode_with(data, threads, Some(results.clone())).unwrap();
+            let frames = decode_with(data, threads, rows, Some(results.clone())).unwrap();
             assert_eq!(frames.len(), 10);
             assert_eq!(results.matched.load(Ordering::Relaxed), 10);
             assert_eq!(results.failed.load(Ordering::Relaxed), 0);
-            assert_eq!(checksum(&frames), sum, "{threads} threads");
+            assert_eq!(checksum(&frames), sum, "{threads} threads, rows {rows:?}");
         }
     }
 }
@@ -79,7 +82,7 @@ fn decodes_the_streams_of_the_hardware_tests() {
         (include_bytes!("../hwdec/testdata/h.265"), 0x2e8a_1b99_d177_af14),
     ];
     for (i, (data, sum)) in streams.into_iter().enumerate() {
-        let frames = decode_with(data, threads(), None).unwrap();
+        let frames = decode_with(data, threads(), None, None).unwrap();
         assert_eq!(frames.len(), 12);
         assert_eq!(checksum(&frames), sum, "stream {i}");
     }
@@ -115,7 +118,7 @@ fn survives_damaged_streams() {
         if round % 5 == 0 {
             data.truncate((next() % len) as usize);
         }
-        let _ = decode_with(&data, 2, None);
+        let _ = decode_with(&data, 2, Some(2), None);
     }
     assert_eq!(PANICS.load(Ordering::Relaxed), 0);
 }
@@ -161,12 +164,14 @@ fn planar(frames: &[Frame], data: &[u8]) -> Vec<u8> {
 /// Every `.bit` or `.bin` under `TC_HEVC_CONFORMANCE` (a folder of the
 /// conformance packages, one folder each), checked against the picture
 /// hashes of its SEI messages and the MD5 of the whole output, where its
-/// package has one. `TC_HEVC_ONLY` picks streams by name.
+/// package has one. `TC_HEVC_ONLY` picks streams by name, `TC_HEVC_ROWS`
+/// sets the threads for wavefront rows.
 #[test]
 #[ignore]
 fn conformance() {
     let dir = std::path::PathBuf::from(std::env::var("TC_HEVC_CONFORMANCE").expect("TC_HEVC_CONFORMANCE"));
     let only = std::env::var("TC_HEVC_ONLY").ok();
+    let rows = std::env::var("TC_HEVC_ROWS").ok().and_then(|r| r.parse().ok());
     let mut streams = Vec::new();
     let mut stack = vec![dir];
     while let Some(d) = stack.pop() {
@@ -187,7 +192,7 @@ fn conformance() {
         let data = std::fs::read(&path).unwrap();
         let results = Arc::new(hash::Results::default());
         let started = std::time::Instant::now();
-        let frames = match decode_with(&data, threads(), Some(results.clone())) {
+        let frames = match decode_with(&data, threads(), rows, Some(results.clone())) {
             Ok(f) => f,
             Err(Error::Unsupported(why)) => {
                 println!("{name}: refused, {why}");
@@ -241,7 +246,8 @@ fn conformance() {
 }
 
 /// Decodes the HEVC in the file `TC_HEVC_SPEED` (MPEG-TS, MP4 or MKV) as
-/// a player would and prints the rate; `TC_HEVC_THREADS` sets the threads.
+/// a player would and prints the rate; `TC_HEVC_THREADS` sets the threads,
+/// `TC_HEVC_ROWS` those for wavefront rows.
 #[test]
 #[ignore]
 fn decodes_fast_enough() {
@@ -265,6 +271,7 @@ fn decodes_fast_enough() {
     let threads = std::env::var("TC_HEVC_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(threads);
     for round in 0..3 {
         let mut d = HevcDecoder::with_threads(threads).unwrap();
+        d.cpu.rows = std::env::var("TC_HEVC_ROWS").ok().and_then(|r| r.parse().ok());
         if !config.is_empty() {
             d.configure(&config).unwrap();
         }

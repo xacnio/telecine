@@ -1,7 +1,8 @@
 //! HEVC decoding on the CPU: Main, Main 10 and Main Still Picture, 4:2:0,
 //! written from ITU-T H.265. Parameter sets, reference picture sets and
 //! output order come from [`hwdec`](crate::hwdec); this side decodes the
-//! slices, one picture a thread, each waiting on the rows of its references.
+//! slices, one picture a thread, each waiting on the rows of its references,
+//! and the wavefront rows of a picture on the threads left over.
 
 mod cabac;
 mod filter;
@@ -383,6 +384,9 @@ struct Cpu {
     verify: Option<Arc<hash::Results>>,
     #[cfg(test)]
     expected: Vec<hash::Digest>,
+    /// Threads for wavefront rows, fixed.
+    #[cfg(test)]
+    rows: Option<usize>,
 }
 
 impl Cpu {
@@ -404,6 +408,8 @@ impl Cpu {
             verify: None,
             #[cfg(test)]
             expected: Vec::new(),
+            #[cfg(test)]
+            rows: None,
         }
     }
 
@@ -422,6 +428,17 @@ impl Cpu {
         {
             self.spare.push(p.into_buffers());
         }
+    }
+
+    /// Threads for the wavefront rows of the next picture: those not busy
+    /// with other pictures.
+    fn row_threads(&self) -> usize {
+        #[cfg(test)]
+        if let Some(n) = self.rows {
+            return n;
+        }
+        let busy = self.slots.iter().flatten().filter(|p| !p.complete()).count();
+        self.count.saturating_sub(busy).max(1)
     }
 
     /// The parameter sets as shared values, the same as last time's when equal.
@@ -529,13 +546,15 @@ impl Accel for Cpu {
             if !complete {
                 continue;
             }
-            let data = unit_data(p.nal(unit));
+            let nal = p.nal(unit);
+            let data = unit_data(nal);
             let start = header.header_bytes as usize;
             if start >= data.len() {
                 continue;
             }
+            let substreams = substreams(nal, start, &header, data.len() - slice::PADDING);
             refs_by_slice.push([0, 1].map(|l| lists[l].iter().map(|r| (r.poc, r.long)).collect()));
-            slices.push(SliceJob { header, data, start, lists });
+            slices.push(SliceJob { header, data, start, substreams, lists });
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
@@ -547,6 +566,7 @@ impl Accel for Cpu {
             pps,
             slices,
             fallback: self.last.clone(),
+            row_threads: self.row_threads(),
             #[cfg(test)]
             hash: self.verify.clone().map(|results| hash::Expected { digests: std::mem::take(&mut self.expected), results }),
         };
@@ -575,6 +595,39 @@ impl Accel for Cpu {
     fn vp9(&mut self, _: &vp9::Picture) -> Result<()> {
         Err(Error::Unsupported("this decoder takes HEVC only".into()))
     }
+}
+
+/// Where each substream of a slice segment starts in its RBSP, `start`
+/// being the first, by the entry points (which count bytes of the NAL
+/// unit); empty when they run past its `len` bytes.
+fn substreams(nal: &[u8], start: usize, header: &crate::hevc::Slice, len: usize) -> Vec<usize> {
+    // Places of the emulation prevention bytes in the NAL unit.
+    let mut skipped = Vec::new();
+    let mut zeros = 0;
+    for (i, &b) in nal.iter().enumerate() {
+        if zeros >= 2 && b == 3 {
+            skipped.push(i);
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+    }
+    let mut at = start;
+    for &p in &skipped {
+        if p <= at {
+            at += 1;
+        }
+    }
+    let mut out = vec![start];
+    for &offset in &header.entry_points {
+        at += offset as usize + 1;
+        let rbsp = at - skipped.iter().take_while(|&&p| p < at).count();
+        if rbsp >= len {
+            return Vec::new();
+        }
+        out.push(rbsp);
+    }
+    out
 }
 
 /// A slice NAL unit without emulation prevention bytes, padded.

@@ -104,9 +104,9 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   interlaced video, High 10, 4:2:2 or 4:4:4. GPU decoders may take them.
 - The crate's own HEVC decoder takes Main, Main 10 and Main Still Picture
   (4:2:0, 8 to 10 bits) only; range extensions go to libde265 where it is
-  installed. It decodes a picture per thread, each picture's CTB rows one
-  after another, so a stream whose pictures all depend on the one before
-  gains little from more threads.
+  installed. Threads take a picture each, and the wavefront rows of a
+  picture when they are free; tiles and pictures of several slices are
+  decoded one CTB after another.
 - Video codecs other than H.264, HEVC, VP8, VP9, AV1, MPEG-1 and MPEG-2
   (MPEG-4 Part 2, VC-1, ProRes and others) are not decoded; VP8 is not
   encoded, and is decoded on the CPU only. MPEG-1 and MPEG-2 are decoded on
@@ -253,7 +253,7 @@ twice real time for 1080p60 on one core and faster with more), and so are VP8
 1080p on one core), HEVC (Main, Main 10 and Main Still Picture, every tool
 of version 1, tiles, wavefronts and PCM included; bit-exact on all 147
 conformance streams of version 1, about 70 frames a second of 1080p on one
-core and 300 on 16), VP9 (profiles 0 to 3, 10 and 12-bit included,
+core and 340 on 16), VP9 (profiles 0 to 3, 10 and 12-bit included,
 4:4:4, 4:2:2 and 4:4:0 brought to 4:2:0; bit-exact on libvpx's test vectors;
 about 110 frames a second for 1080p on one core, over 300 on 16 with four
 tile columns), and MPEG-1 and MPEG-2 video (Main and 4:2:2
