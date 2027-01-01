@@ -85,14 +85,15 @@ fn build_x264(nasm: Option<&str>) {
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("x264");
     std::fs::create_dir_all(&out).unwrap();
-    let windows = std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows";
-    write_config(&out, nasm.is_some(), windows);
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let windows = os == "windows";
+    write_config(&out, nasm.is_some(), &os);
 
     let mut objects = Vec::new();
     if let Some(nasm) = nasm {
-        objects.push(nasm_object(nasm, &src, &out, "common/x86/cpu-a.asm", false, windows));
+        objects.push(nasm_object(nasm, &src, &out, "common/x86/cpu-a.asm", false, &os));
         for file in ASM_X {
-            objects.push(nasm_object(nasm, &src, &out, file, true, windows));
+            objects.push(nasm_object(nasm, &src, &out, file, true, &os));
         }
     }
 
@@ -132,12 +133,12 @@ fn build_x264(nasm: Option<&str>) {
     }
 }
 
-fn write_config(out: &Path, asm: bool, windows: bool) {
+fn write_config(out: &Path, asm: bool, os: &str) {
     let mut config = String::new();
     if asm {
         config.push_str("#define HAVE_MMX 1\n");
     }
-    if windows {
+    if os == "windows" {
         config.push_str(
             "#define SYS_WINDOWS 1
 #define HAVE_WIN32THREAD 1
@@ -150,15 +151,17 @@ fn write_config(out: &Path, asm: bool, windows: bool) {
 ",
         );
     } else {
-        config.push_str(
-            "#define SYS_LINUX 1
+        // macOS has no malloc.h.
+        let (sys, malloc_h) = if os == "macos" { ("MACOSX", 0) } else { ("LINUX", 1) };
+        config.push_str(&format!(
+            "#define SYS_{sys} 1
 #define HAVE_WIN32THREAD 0
 #define HAVE_POSIXTHREAD 1
-#define HAVE_MALLOC_H 1
+#define HAVE_MALLOC_H {malloc_h}
 #define HAVE_STRTOK_R 1
 #define HAVE_SYSCONF 1
-",
-        );
+"
+        ));
     }
     config.push_str(
         "#define ARCH_X86_64 1
@@ -197,14 +200,17 @@ fn write_config(out: &Path, asm: bool, windows: bool) {
 }
 
 /// Assembles one file; `templated` ones are built for 8-bit with the `x264_8` prefix.
-fn nasm_object(nasm: &str, src: &Path, out: &Path, file: &str, templated: bool, windows: bool) -> PathBuf {
+fn nasm_object(nasm: &str, src: &Path, out: &Path, file: &str, templated: bool, os: &str) -> PathBuf {
     let object = out.join(file.replace(['/', '.'], "_") + ".obj");
     let mut cmd = Command::new(nasm);
     cmd.arg(format!("-I{}/", src.display()))
         .arg(format!("-I{}/", src.join("common/x86").display()))
         .args(["-DARCH_X86_64=1", "-DSTACK_ALIGNMENT=16"]);
-    if windows {
+    if os == "windows" {
         cmd.args(["-f", "win64"]);
+    } else if os == "macos" {
+        // Mach-O symbols carry a leading underscore.
+        cmd.args(["-f", "macho64", "-DPIC", "-DPREFIX"]);
     } else {
         cmd.args(["-f", "elf64", "-DPIC"]);
     }
