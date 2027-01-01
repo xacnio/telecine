@@ -1258,8 +1258,7 @@ pub(crate) mod tests {
 
     /// The test streams decode on the CPU to what a reference decoder gives,
     /// where the system has decoders for them: the codec libraries or its
-    /// own. Not c.265 and g.265, whose chroma libde265 gets wrong (its own
-    /// player too). The times here are the decoding order, which libde265's
+    /// own. The times here are the decoding order, which some decoders'
     /// pictures come back in, so the order of pictures is left out.
     #[test]
     fn decodes_hevc_and_vp9_on_the_cpu() {
@@ -1290,7 +1289,9 @@ pub(crate) mod tests {
         };
         let ivf = |data| crate::webp::vp8::tests::ivf(data).into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>();
         let cases = [
+            ("c.265", VideoCodec::Hevc, hevc(include_bytes!("../hwdec/testdata/c.265")), 0x100b135848ddd183),
             ("d.265", VideoCodec::Hevc, hevc(include_bytes!("../hwdec/testdata/d.265")), 0x1a72883ad0c0df20),
+            ("g.265", VideoCodec::Hevc, hevc(include_bytes!("../hwdec/testdata/g.265")), 0xd3ab12a5e184e3a5),
             ("h.265", VideoCodec::Hevc, hevc(include_bytes!("../hwdec/testdata/h.265")), 0xcc8c97e94480eaa3),
             ("i.ivf", VideoCodec::Vp9, ivf(include_bytes!("../hwdec/testdata/i.ivf")), 0x00af8bf72d162ef2),
             ("j.ivf", VideoCodec::Vp9, ivf(include_bytes!("../hwdec/testdata/j.ivf")), 0xd3d9fae68d4e7d95),
