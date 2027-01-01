@@ -30,6 +30,25 @@ use crate::output::{self, Container, Outputs};
 use crate::sound_encode::SoundEncoder as Encoder;
 use crate::stream::{Stream, StreamStats};
 
+/// Priority of the recording against other programs, a game above all.
+///
+/// macOS and Linux have no public way to raise a process's GPU scheduling
+/// priority, so this raises the threads that capture and feed the encoder
+/// instead: on macOS to the user-interactive quality of service, on Linux to
+/// nice -10, or for `Realtime` the round-robin real-time policy. Linux allows
+/// either only with `CAP_SYS_NICE` or a high enough `RLIMIT_NICE` or
+/// `RLIMIT_RTPRIO`; [`Info::gpu_priority`] says what took effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum GpuPriority {
+    /// Leave the priority alone.
+    Normal,
+    /// Ahead of normal threads.
+    #[default]
+    High,
+    /// Real-time scheduling on Linux; the same as `High` on macOS.
+    Realtime,
+}
+
 /// Settings for a recording. Start it with [`RecorderBuilder::start`].
 #[derive(Clone, Debug)]
 pub struct RecorderBuilder {
@@ -49,6 +68,9 @@ pub struct RecorderBuilder {
     pub(crate) area: Option<(u32, u32, u32, u32)>,
     pub(crate) keyframe_secs: u32,
     pub(crate) cursor: bool,
+    pub(crate) client_area: bool,
+    pub(crate) secondary_windows: Option<bool>,
+    pub(crate) gpu_priority: GpuPriority,
     pub(crate) audio: Vec<AudioInput>,
     pub(crate) mix_name: String,
     #[cfg(target_os = "macos")]
@@ -91,6 +113,9 @@ impl RecorderBuilder {
             area: None,
             keyframe_secs: 2,
             cursor: true,
+            client_area: true,
+            secondary_windows: None,
+            gpu_priority: GpuPriority::default(),
             audio: vec![AudioInput::new(AudioSource::System, "System")],
             mix_name: "Mix".into(),
             #[cfg(target_os = "macos")]
@@ -229,6 +254,34 @@ impl RecorderBuilder {
     /// Draws the mouse pointer, on by default.
     pub fn cursor(mut self, on: bool) -> Self {
         self.cursor = on;
+        self
+    }
+
+    /// For a window source, records only its client area, without the title
+    /// bar and borders. On by default. On X11 that is the application's own
+    /// window inside the window manager's frame; on macOS the window less the
+    /// system's standard title bar height, unless it fills a display. Under
+    /// Wayland the desktop decides what a picked window shows.
+    pub fn client_area(mut self, on: bool) -> Self {
+        self.client_area = on;
+        self
+    }
+
+    /// Whether a window's menus and pop-ups are recorded with it; off by
+    /// default. On X11 these are the windows of the same X client stacked over
+    /// it; other windows in front of it never show (given the Composite
+    /// extension). On macOS this records the window's app on the window's
+    /// display, cut to the window: its menus show, and so do windows it opens
+    /// later, but the window can't leave that display.
+    pub fn secondary_windows(mut self, on: bool) -> Self {
+        self.secondary_windows = Some(on);
+        self
+    }
+
+    /// How the recording's threads are scheduled against a game's. High by
+    /// default. See [`GpuPriority`] for what each system does.
+    pub fn gpu_priority(mut self, priority: GpuPriority) -> Self {
+        self.gpu_priority = priority;
         self
     }
 
@@ -384,6 +437,8 @@ pub struct Info {
     pub width: u32,
     /// Height of the video.
     pub height: u32,
+    /// The priority that took effect.
+    pub gpu_priority: GpuPriority,
     /// Picks the same source next time: see [`RecorderBuilder::portal_token`].
     /// `None` without the screen sharing dialog, or when the desktop doesn't
     /// remember choices.

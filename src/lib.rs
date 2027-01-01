@@ -225,7 +225,7 @@ pub use soft::Preset;
 #[cfg(target_os = "macos")]
 pub use macos::Source;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use session::{Info, Recorder, RecorderBuilder, Stats};
+pub use session::{GpuPriority, Info, Recorder, RecorderBuilder, Stats};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use video_decode::{DecodedFrame, Decoder, FrameReader, VideoDecoder};
 #[cfg(any(target_os = "macos", target_os = "linux"))]

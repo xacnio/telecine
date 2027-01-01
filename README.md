@@ -31,7 +31,7 @@ lists every gap.
 |---|---|---|---|
 | Status | Complete, tested on real hardware | Most features ([gaps](#whats-missing)); built and checked, not run on a Mac yet | Most features ([gaps](#whats-missing)); tested in containers, recording not run on a real desktop yet |
 | System | Windows 10 1903 or later | macOS 12.3 or later | X11, or Wayland through the desktop portal |
-| Capture | Monitor, window (client area or whole), fixed area of either | Display, part of one, window | Monitor, part of one, window; under Wayland the one picked in the screen sharing dialog |
+| Capture | Monitor, window (client area or whole, with its pop-ups or without), fixed area of either | Display, part of one, window (client area or whole, with its menus or without) | Monitor, part of one, window (client area or whole, with its pop-ups or without); under Wayland the one picked in the screen sharing dialog |
 | Video encoding | NVENC, Media Foundation (AMD, Intel), x264, x265, SVT-AV1; CPU: VP9 | VideoToolbox: H.264, HEVC; CPU: VP9 | VA-API: H.264; CPU: x264, x265, SVT-AV1, VP9 |
 | Audio capture | System, one process, all but one process, any playback device, microphones | The same; system sound and processes need macOS 13, a playback device macOS 14.2 | The same, from PulseAudio or PipeWire |
 | Audio tracks while recording | One per source, mixed or both; volume, mute, noise suppression, delay; volume and mute change live | The same | The same |
@@ -54,8 +54,13 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 **On macOS and Linux, compared with Windows**
 
-- Capturing a window's client area alone, secondary windows and the GPU
-  priority setting are Windows only.
+- There is no public way to raise a process's GPU scheduling priority, so
+  `gpu_priority` raises the recording threads' CPU priority instead (on Linux
+  only with `CAP_SYS_NICE` or a high enough `RLIMIT_NICE`).
+- macOS finds a window's client area by cutting the system's standard title
+  bar height off its top: an app that draws into its title bar loses that
+  strip. Under Wayland a window picked in the dialog comes as the desktop
+  draws it, so the client area and secondary windows settings don't apply.
 - macOS encodes only H.264 and HEVC on the GPU; AV1 needs the `svt-av1`
   feature. Linux encodes only H.264 on the GPU (VA-API); HEVC and AV1 need the
   `x265` or `svt-av1` feature.
@@ -70,6 +75,8 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 - macOS: nothing has run on a Mac yet. The code is built and linted for
   macOS, and the parts shared with the other systems are tested there.
+  Window capture's client area and menus rest on ScreenCaptureKit's source
+  rectangle, untried on a window.
 - Linux: tested in containers, VA-API through a translated driver and NVDEC
   through a passed-through GPU. Recording, the player's full screen and drag
   and drop, and PipeWire's own latency have not run on a real desktop yet.
@@ -110,8 +117,13 @@ Windows.Graphics.Capture records a monitor, a window (its client area or the
 whole window), or a fixed area of either. Frames stay on the GPU from capture
 to encoder.
 
-On macOS, ScreenCaptureKit records a display, part of one or a window. On
-Linux, X11 records a monitor, part of one or a window. Under Wayland the user
+On macOS, ScreenCaptureKit records a display, part of one or a window: its
+client area (the window less the title bar) or the whole window, and with
+secondary windows the window's app on its display cut to the window, so its
+menus show. On Linux, X11 records a monitor, part of one or a window: the
+application's own window or the window manager's frame around it, read with
+the Composite extension so windows in front don't show; with secondary
+windows, the pop-ups and dialogs of the same X client over it. Under Wayland the user
 picks a monitor or window in the desktop's screen sharing dialog (the
 xdg-desktop-portal ScreenCast interface) and the frames come over PipeWire;
 a token from the first recording skips the dialog the next time.

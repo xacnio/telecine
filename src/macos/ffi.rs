@@ -407,7 +407,13 @@ unsafe extern "C" {
     pub fn CGMainDisplayID() -> u32;
     pub fn CGPreflightScreenCaptureAccess() -> bool;
     pub fn CGRequestScreenCaptureAccess() -> bool;
+    pub fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFTypeRef;
+    pub fn CGRectMakeWithDictionaryRepresentation(dictionary: CFTypeRef, rect: *mut objc2_core_foundation::CGRect) -> bool;
+    pub static kCGWindowBounds: CFTypeRef;
 }
+
+/// `kCGWindowListOptionIncludingWindow`.
+pub const WINDOW_LIST_INCLUDING: u32 = 1 << 3;
 
 /// An owned CoreFoundation object, released on drop.
 pub struct Cf(pub CFTypeRef);

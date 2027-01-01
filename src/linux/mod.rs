@@ -1,7 +1,7 @@
 //! Recording on Linux: X11 or Wayland portal capture, VA-API or CPU encoding,
 //! PulseAudio sound. Also video decoding with VA-API.
 
-mod capture;
+pub(crate) mod capture;
 mod convert;
 pub(crate) mod encoder;
 mod pipewire;

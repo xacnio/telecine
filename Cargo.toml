@@ -98,7 +98,7 @@ objc2-screen-capture-kit = { version = "0.3", default-features = false, features
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 libloading = "0.8"
-x11rb = { version = "0.14", features = ["randr", "shm", "xfixes"] }
+x11rb = { version = "0.14", features = ["composite", "randr", "shm", "xfixes"] }
 # The desktop portal, for screen capture under Wayland.
 zbus = "5"
 

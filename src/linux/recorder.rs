@@ -3,16 +3,34 @@
 //! on the CPU by x264, x265, SVT-AV1 or the crate's VP9 encoder.
 
 use crate::error::{Error, Result};
-use crate::session::{Info, RecorderBuilder, Running};
+use crate::session::{GpuPriority, Info, RecorderBuilder, Running};
 
 pub(crate) use encoding::run;
+
+/// Raises the calling thread as far as `wanted` and the system allow, and
+/// returns what took effect.
+pub(crate) fn raise_thread(wanted: GpuPriority) -> GpuPriority {
+    let realtime = || {
+        let param = libc::sched_param { sched_priority: 10 };
+        // SAFETY: Changes only this thread's scheduling.
+        unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_RR, &param) == 0 }
+    };
+    // SAFETY: As above; on Linux a thread id names one thread here.
+    let nice = || unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -10) == 0 };
+    match wanted {
+        GpuPriority::Normal => GpuPriority::Normal,
+        GpuPriority::Realtime if realtime() => GpuPriority::Realtime,
+        _ if nice() => GpuPriority::High,
+        _ => GpuPriority::Normal,
+    }
+}
 
 mod encoding {
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
     use std::time::Duration;
 
-    use super::super::capture::Screen;
+    use super::super::capture::{Screen, WindowOptions};
     use super::super::convert::{draw_pointer, to_nv12, Nv12};
     use super::super::sound::open_audio;
     use super::super::encoder::{EncoderSettings, VideoEncoder};
@@ -42,24 +60,39 @@ mod encoding {
 
     pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Result<Info>>) -> Result<()> {
         let setup = (|| {
-            let screen = Screen::open(cfg.source, cfg.area, cfg.cursor, cfg.portal_token.as_deref())?;
+            let window =
+                WindowOptions { client_area: cfg.client_area, secondary: cfg.secondary_windows.unwrap_or(false) };
+            let screen = Screen::open(cfg.source, cfg.area, cfg.cursor, cfg.portal_token.as_deref(), window)?;
             let (width, height) = cfg.size.unwrap_or_else(|| session::fit(screen.size(), cfg.max_height));
             let (codec, encoder_name) = open_encoder(&cfg, width, height)?;
 
             let audio = session::Audio::open(&cfg, &running.levels, |source| open_audio(source, cfg.audio_rate, &running.stop))?;
             let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(cfg.fps as usize * 2 + 256);
-            let info = Info { encoder: encoder_name, width, height, portal_token: screen.token() };
+            let info = Info {
+                encoder: encoder_name,
+                width,
+                height,
+                gpu_priority: GpuPriority::Normal,
+                portal_token: screen.token(),
+            };
             let started = session::begin(&cfg, (width, height), audio, (&mux_tx, mux_rx), &running)?;
             // A few frames of slack; beyond that the pacer drops.
             let (frames_tx, frames_rx) = mpsc::sync_channel::<(Nv12, i64)>(3);
+            let wanted = cfg.gpu_priority;
             let (spare_tx, spare_rx) = mpsc::channel::<Nv12>();
             let encoder = std::thread::Builder::new()
                 .name("telecine encoder".into())
-                .spawn(move || encode(codec, frames_rx, spare_tx, mux_tx))
+                .spawn(move || {
+                    // Not a CPU encoder, whose threads would follow and crowd out a game.
+                    if matches!(codec, VideoEncoder::Va(_)) {
+                        raise_thread(wanted.min(GpuPriority::High));
+                    }
+                    encode(codec, frames_rx, spare_tx, mux_tx)
+                })
                 .map_err(Error::Io)?;
             Ok((screen, (width, height), started, encoder, frames_tx, spare_rx, info))
         })();
-        let (mut screen, size, started, encoder, frames_tx, spare_rx, info) = match setup {
+        let (mut screen, size, started, encoder, frames_tx, spare_rx, mut info) = match setup {
             Ok(parts) => parts,
             Err(err) => {
                 running.stop.store(true, Ordering::Release);
@@ -67,6 +100,8 @@ mod encoding {
                 return Ok(());
             }
         };
+        // After the other threads started, which would inherit it.
+        info.gpu_priority = raise_thread(cfg.gpu_priority);
         let _ = ready.send(Ok(info));
 
         let paced = pace(&cfg, &mut screen, size, started.start, &running, frames_tx, spare_rx);
@@ -208,6 +243,29 @@ mod encoding {
     }
 }
 
+#[cfg(test)]
+mod priority {
+    use super::*;
+
+    /// What took effect is what the thread runs with.
+    #[test]
+    fn raises_the_thread_as_far_as_allowed() {
+        std::thread::spawn(|| {
+            let got = raise_thread(GpuPriority::High);
+            // SAFETY: Plain queries on this thread.
+            let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t) };
+            eprintln!("{got:?} at nice {nice}");
+            assert_eq!(got == GpuPriority::High, nice == -10);
+            let got = raise_thread(GpuPriority::Realtime);
+            let policy = unsafe { libc::sched_getscheduler(0) };
+            assert_eq!(got == GpuPriority::Realtime, policy == libc::SCHED_RR, "{got:?}");
+            assert_eq!(raise_thread(GpuPriority::Normal), GpuPriority::Normal);
+        })
+        .join()
+        .unwrap();
+    }
+}
+
 #[cfg(all(test, feature = "x264"))]
 mod tests {
     use std::time::Duration;
@@ -238,6 +296,50 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert!((50..=70).contains(&frames), "{frames} frames");
+    }
+
+    /// A window recorded with and without its frame, at the priority asked.
+    #[test]
+    #[ignore = "needs an X display"]
+    fn records_a_window() {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
+
+        let conn = crate::linux::capture::tests::connect();
+        let root = conn.setup().roots[0].root;
+        let id = conn.generate_id().unwrap();
+        let aux = CreateWindowAux::new().background_pixel(0x00ff00);
+        conn.create_window(0, id, root, 40, 40, 320, 240, 0, WindowClass::INPUT_OUTPUT, 0, &aux).unwrap();
+        conn.map_window(id).unwrap();
+        conn.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+
+        let path = std::env::temp_dir().join(format!("telecine-window-{}.mkv", std::process::id()));
+        for (client_area, priority) in [(true, crate::GpuPriority::High), (false, crate::GpuPriority::Normal)] {
+            let recorder = Recorder::builder(&path)
+                .container(Container::Mkv)
+                .source(crate::Source::Window(id))
+                .client_area(client_area)
+                .gpu_priority(priority)
+                .cursor(false)
+                .fps(30)
+                .system_audio(false)
+                .start()
+                .unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            let info = recorder.info().clone();
+            let shot = recorder.snapshot(1000).unwrap();
+            let stats = recorder.stop().unwrap();
+            eprintln!("{info:?} {stats:?}");
+            if client_area {
+                assert_eq!((info.width, info.height), (320, 240));
+                assert_eq!(colour(&shot), 1);
+            } else {
+                assert!(info.width >= 320 && info.height >= 240);
+                assert_eq!(info.gpu_priority, crate::GpuPriority::Normal);
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// The colour the middle of `picture` is closest to: 0 blue, 1 green, 2 red.

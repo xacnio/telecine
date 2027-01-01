@@ -15,11 +15,32 @@ use crate::error::{Error, Result};
 use crate::frame::{to_nv12, Nv12};
 use crate::image::Picture;
 use crate::mux::MuxMsg;
-use crate::session::{self, Info, RecorderBuilder, Running};
+use crate::session::{self, GpuPriority, Info, RecorderBuilder, Running};
+
+/// Raises the calling thread to the user-interactive quality of service
+/// unless `wanted` is normal, and returns what took effect.
+fn raise_thread(wanted: GpuPriority) -> GpuPriority {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+    }
+    // `QOS_CLASS_USER_INTERACTIVE`.
+    const USER_INTERACTIVE: u32 = 0x21;
+    // SAFETY: Changes only this thread's quality of service.
+    match wanted {
+        GpuPriority::Normal => GpuPriority::Normal,
+        _ if unsafe { pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) } == 0 => GpuPriority::High,
+        _ => GpuPriority::Normal,
+    }
+}
+
+/// Finds what `cfg` records.
+fn target(cfg: &RecorderBuilder) -> Result<Target> {
+    Target::find(cfg.source, cfg.client_area, cfg.secondary_windows.unwrap_or(false))
+}
 
 pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Result<Info>>) -> Result<()> {
     let setup = (|| {
-        let target = Target::find(cfg.source)?;
+        let target = target(&cfg)?;
         let source_size = cfg.area.map_or(target.size, |a| (a.2, a.3));
         let (width, height) = cfg.size.unwrap_or_else(|| session::fit(source_size, cfg.max_height));
 
@@ -42,6 +63,7 @@ pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Resu
             microphone: false,
             exclude_own_audio: false,
             audio_rate: cfg.audio_rate,
+            high_priority: cfg.gpu_priority != GpuPriority::Normal,
         };
         let capture = Capture::start(&target, &options, shared)?;
         // Start the clock on a live capture.
@@ -49,7 +71,7 @@ pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Resu
         while capture.shared.arrived.load(Ordering::Acquire) == 0 && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(2));
         }
-        let info = Info { encoder: encoder.name().to_string(), width, height };
+        let info = Info { encoder: encoder.name().to_string(), width, height, gpu_priority: GpuPriority::Normal };
         let started = match session::begin(&cfg, (width, height), audio, (&mux_tx, mux_rx), &running) {
             Ok(started) => started,
             Err(err) => {
@@ -60,13 +82,14 @@ pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Resu
         Ok((capture, options, encoder, started, info))
     })();
 
-    let (mut capture, options, encoder, started, info) = match setup {
+    let (mut capture, options, encoder, started, mut info) = match setup {
         Ok(parts) => parts,
         Err(err) => {
             let _ = ready.send(Err(err));
             return Ok(());
         }
     };
+    info.gpu_priority = raise_thread(cfg.gpu_priority);
     let size = (info.width, info.height);
     let _ = ready.send(Ok(info));
 
@@ -85,7 +108,7 @@ pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Resu
 
 /// Opens the capture again, the area where it is now.
 fn restart(cfg: &RecorderBuilder, capture: &mut Capture, options: &Options) -> Result<()> {
-    let target = Target::find(cfg.source)?;
+    let target = target(cfg)?;
     let options = Options { area: capture.area(), ..options.clone() };
     let fresh = Capture::start(&target, &options, capture.shared.clone())?;
     capture.stop();
@@ -174,6 +197,7 @@ fn pace(
         if let Some(tx) = live.restart.lock().unwrap().take() {
             let _ = tx.send(restart(cfg, capture, options));
         }
+        let _ = capture.follow();
         if let Some(changed) = live.cover_since(&mut cover_version) {
             cover = changed.map(|p| {
                 let mut frame = Nv12::new(width, height);

@@ -72,7 +72,6 @@ pub struct Args {
     #[arg(long)]
     window: Option<String>,
     /// Keeps the window's title bar and borders.
-    #[cfg(windows)]
     #[arg(long)]
     full_window: bool,
     /// Moves the sound this many milliseconds earlier (later when negative),
@@ -348,6 +347,7 @@ pub fn run(args: Args) -> Result<()> {
         .fps(args.fps)
         .rate_control(crate::convert::rate(args.bitrate, args.max_bitrate, args.quality))
         .cursor(!args.no_cursor)
+        .client_area(!args.full_window)
         .audio_tracks(audio_inputs(&args, args.pid)?)
         .audio_codec(args.audio.into())
         .audio_bitrate_kbps(args.audio_bitrate);

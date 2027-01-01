@@ -7,16 +7,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchRetained};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyClass, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, ClassType, DefinedClass};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
 use objc2_foundation::{NSArray, NSError, NSString};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCRunningApplication, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
-    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
 use super::ffi::{self, Cf, CFTypeRef};
@@ -252,13 +252,73 @@ pub(crate) struct Target {
     /// Physical pixels per point.
     scale: f64,
     display: bool,
+    follow: Option<Follow>,
 }
 
 // SAFETY: Content filters are immutable once made.
 unsafe impl Send for Target {}
 
+/// A window recorded in part, followed as it moves and changes size.
+#[derive(Clone, Copy)]
+struct Follow {
+    id: u32,
+    /// Where the window is, in points.
+    frame: CGRect,
+    /// The display's origin when the window is cut out of its display,
+    /// `None` when the window is recorded alone.
+    display: Option<CGPoint>,
+    /// Points cut off the top: the title bar.
+    inset: f64,
+}
+
+impl Follow {
+    /// The stream's source rectangle for the window at `frame`.
+    fn rect(&self, frame: CGRect) -> CGRect {
+        let inset = self.inset.min(frame.size.height / 2.0);
+        let origin = match self.display {
+            Some(display) => CGPoint { x: frame.origin.x - display.x, y: frame.origin.y - display.y + inset },
+            None => CGPoint { x: 0.0, y: inset },
+        };
+        CGRect { origin, size: CGSize { width: frame.size.width, height: frame.size.height - inset } }
+    }
+}
+
+/// Where window `id` is now, in points, from the window server.
+fn window_frame(id: u32) -> Option<CGRect> {
+    // SAFETY: A list the call returns, read within its count; the
+    // dictionary belongs to it.
+    unsafe {
+        let list = Cf::owned(ffi::CGWindowListCopyWindowInfo(ffi::WINDOW_LIST_INCLUDING, id))?;
+        if ffi::CFArrayGetCount(list.0) < 1 {
+            return None;
+        }
+        let bounds = ffi::CFDictionaryGetValue(ffi::CFArrayGetValueAtIndex(list.0, 0), ffi::kCGWindowBounds);
+        let mut rect = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 0.0, height: 0.0 } };
+        (!bounds.is_null() && ffi::CGRectMakeWithDictionaryRepresentation(bounds, &mut rect)).then_some(rect)
+    }
+}
+
+/// Height of the system's standard title bar, in points.
+fn title_bar() -> f64 {
+    let Some(class) = AnyClass::get(c"NSWindow") else { return 28.0 };
+    let content = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 400.0, height: 400.0 } };
+    // `NSWindowStyleMaskTitled`.
+    let titled = 1usize;
+    // SAFETY: A class method that only measures.
+    let frame: CGRect = unsafe { msg_send![class, frameRectForContentRect: content, styleMask: titled] };
+    let height = frame.size.height - content.size.height;
+    if (1.0..100.0).contains(&height) { height } else { 28.0 }
+}
+
+fn contains(rect: CGRect, (x, y): (f64, f64)) -> bool {
+    x >= rect.origin.x && y >= rect.origin.y && x < rect.origin.x + rect.size.width && y < rect.origin.y + rect.size.height
+}
+
 impl Target {
-    pub fn find(source: Source) -> Result<Self> {
+    /// `client_area` cuts off a window's title bar; `secondary` records the
+    /// window's app on its display, cut to the window, so its menus and
+    /// pop-ups show.
+    pub fn find(source: Source, client_area: bool, secondary: bool) -> Result<Self> {
         // SAFETY: Plain queries; the request shows the system prompt once.
         if !unsafe { ffi::CGPreflightScreenCaptureAccess() } {
             unsafe { ffi::CGRequestScreenCaptureAccess() };
@@ -272,7 +332,7 @@ impl Target {
         let content = shareable()?;
         // SAFETY: Objects from the capture service, used as documented.
         unsafe {
-            let (filter, points, display) = match source {
+            let (filter, points, display, follow) = match source {
                 Source::PrimaryMonitor | Source::Monitor(_) => {
                     let id = match source {
                         Source::Monitor(id) => id,
@@ -288,7 +348,7 @@ impl Target {
                         &display,
                         &NSArray::new(),
                     );
-                    (filter, (display.width() as f64, display.height() as f64), true)
+                    (filter, (display.width() as f64, display.height() as f64), true, None)
                 }
                 Source::Window(id) => {
                     let window = content
@@ -296,22 +356,63 @@ impl Target {
                         .iter()
                         .find(|w| w.windowID() == id)
                         .ok_or_else(|| Error::Unsupported(format!("no window {id} to capture")))?;
-                    let filter = SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window);
                     let frame = window.frame();
-                    (filter, (frame.size.width, frame.size.height), false)
+                    let centre = (frame.origin.x + frame.size.width / 2.0, frame.origin.y + frame.size.height / 2.0);
+                    let displays = content.displays();
+                    let full_screen = displays.iter().any(|d| {
+                        let f = d.frame();
+                        (f.origin.x, f.origin.y, f.size.width, f.size.height)
+                            == (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height)
+                    });
+                    let inset = if client_area && window.windowLayer() == 0 && !full_screen { title_bar() } else { 0.0 };
+                    let follow = Follow { id, frame, display: None, inset };
+                    let (filter, follow) = if secondary {
+                        let display = displays
+                            .iter()
+                            .find(|d| contains(d.frame(), centre))
+                            .or_else(|| displays.firstObject())
+                            .ok_or_else(|| Error::Unsupported("no display to capture the window on".into()))?;
+                        let app = window
+                            .owningApplication()
+                            .ok_or_else(|| Error::Unsupported(format!("window {id} has no app")))?;
+                        let pid = app.processID();
+                        // The app's other windows stay out; its menus and pop-ups come in.
+                        let others: Vec<Retained<SCWindow>> = content
+                            .windows()
+                            .iter()
+                            .filter(|w| {
+                                w.windowID() != id
+                                    && w.windowLayer() == 0
+                                    && w.owningApplication().is_some_and(|a| a.processID() == pid)
+                            })
+                            .collect();
+                        let filter = SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
+                            SCContentFilter::alloc(),
+                            &display,
+                            &NSArray::from_retained_slice(&[app]),
+                            &NSArray::from_retained_slice(&others),
+                        );
+                        (filter, Follow { display: Some(display.frame().origin), ..follow })
+                    } else {
+                        (SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window), follow)
+                    };
+                    let rect = follow.rect(frame);
+                    let follow = (secondary || follow.inset > 0.0).then_some(follow);
+                    (filter, (rect.size.width, rect.size.height), false, follow)
                 }
             };
             // The filter's own measure, where the system has it, includes the pixel scale.
             let (points, scale) = if SCShareableContent::class().metaclass().responds_to(sel!(infoForFilter:)) {
                 let info = SCShareableContent::infoForFilter(&filter);
                 let rect = info.contentRect();
-                ((rect.size.width, rect.size.height), info.pointPixelScale() as f64)
+                let measured = if follow.is_some() { points } else { (rect.size.width, rect.size.height) };
+                (measured, info.pointPixelScale() as f64)
             } else {
                 (points, 1.0)
             };
             let scale = if scale > 0.0 { scale } else { 1.0 };
             let size = ((points.0 * scale).round().max(2.0) as u32, (points.1 * scale).round().max(2.0) as u32);
-            Ok(Self { filter, size, scale, display })
+            Ok(Self { filter, size, scale, display, follow })
         }
     }
 }
@@ -327,6 +428,8 @@ pub(crate) struct Options {
     pub microphone: bool,
     pub exclude_own_audio: bool,
     pub audio_rate: u32,
+    /// Frames come in on a user-interactive queue.
+    pub high_priority: bool,
 }
 
 pub(crate) struct Capture {
@@ -337,6 +440,8 @@ pub(crate) struct Capture {
     area: Option<(u32, u32, u32, u32)>,
     bounds: (u32, u32),
     scale: f64,
+    /// The window followed and the source rectangle last set for it.
+    follow: Option<(Follow, CGRect)>,
     stopped: std::sync::atomic::AtomicBool,
     _output: Retained<Output>,
     _queue: DispatchRetained<DispatchQueue>,
@@ -362,6 +467,11 @@ impl Capture {
             config.setPixelFormat(ffi::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
             config.setShowsCursor(options.cursor);
             config.setQueueDepth(5);
+            let follow = target.follow.map(|follow| {
+                let rect = follow.rect(window_frame(follow.id).unwrap_or(follow.frame));
+                config.setSourceRect(rect);
+                (follow, rect)
+            });
             if let Some((x, y, width, height)) = options.area {
                 if !target.display {
                     return Err(Error::Unsupported("an area is recorded only from a display".into()));
@@ -397,7 +507,9 @@ impl Capture {
                 &config,
                 Some(ProtocolObject::from_ref(&*output)),
             );
-            let queue = DispatchQueue::new("telecine capture", None);
+            let attribute =
+                options.high_priority.then(|| DispatchQueueAttr::with_qos_class(None, DispatchQoS::UserInteractive, 0));
+            let queue = DispatchQueue::new("telecine capture", attribute.as_deref());
             let mut kinds = vec![SCStreamOutputType::Screen];
             if options.system_audio {
                 kinds.push(SCStreamOutputType::Audio);
@@ -417,6 +529,7 @@ impl Capture {
                 area: options.area,
                 bounds: target.size,
                 scale: target.scale,
+                follow,
                 stopped: Default::default(),
                 _output: output,
                 _queue: queue,
@@ -445,6 +558,26 @@ impl Capture {
             wait(|handler| self.stream.updateConfiguration_completionHandler(&self.config, Some(handler)), "Moving the area")?;
         }
         self.area = Some((x, y, width, height));
+        Ok(())
+    }
+
+    /// Keeps a window recorded in part in view after it moved or changed size.
+    pub fn follow(&mut self) -> Result<()> {
+        let Some((follow, last)) = self.follow else { return Ok(()) };
+        let Some(frame) = window_frame(follow.id) else { return Ok(()) };
+        let rect = follow.rect(frame);
+        let same = |a: CGRect, b: CGRect| {
+            (a.origin.x, a.origin.y, a.size.width, a.size.height) == (b.origin.x, b.origin.y, b.size.width, b.size.height)
+        };
+        if same(rect, last) {
+            return Ok(());
+        }
+        // SAFETY: A running stream and its own configuration.
+        unsafe {
+            self.config.setSourceRect(rect);
+            wait(|handler| self.stream.updateConfiguration_completionHandler(&self.config, Some(handler)), "Following the window")?;
+        }
+        self.follow = Some((follow, rect));
         Ok(())
     }
 
@@ -588,6 +721,7 @@ impl Capture {
                 area: None,
                 bounds: (2, 2),
                 scale: 1.0,
+                follow: None,
                 stopped: Default::default(),
                 _output: output,
                 _queue: queue,
