@@ -1,8 +1,10 @@
 //! H.264 decoding on the CPU: Constrained Baseline, Main and the High
 //! profiles up to High 4:4:4 Predictive (8 to 14 bits, monochrome to 4:4:4,
-//! lossless), progressive frames, written from ITU-T H.264. Parameter sets, reference marking, lists and output order
-//! come from [`hwdec`](crate::hwdec); this side decodes the slices, one
-//! picture a thread, each waiting on the rows of its references.
+//! lossless), frames, field pictures and MBAFF frames, written from ITU-T
+//! H.264. Parameter sets, reference marking, lists and output order come
+//! from [`hwdec`](crate::hwdec); this side decodes the slices, one picture
+//! a thread, each waiting on the rows of its references. Interlaced frames
+//! come out deinterlaced unless asked not to.
 
 mod bits;
 mod cabac;
@@ -12,6 +14,7 @@ mod deblock;
 mod idct;
 mod inter;
 mod intra;
+mod mbaff;
 mod picture;
 mod slice;
 mod tables;
@@ -25,6 +28,7 @@ use std::thread::JoinHandle;
 use crate::bitstream::{rbsp, Signal};
 use crate::error::Result;
 use crate::hwdec::{self, h264, hevc, vp9, Accel, Layout, Shown};
+use crate::deinterlace::{lone_field, progressive};
 use crate::VideoCodec;
 use picture::{AnyPic, Buffers, Format, Picture, Sample};
 use slice::{PictureJob, RefPic, Scratch, SliceJob};
@@ -61,11 +65,23 @@ pub(crate) struct H264Decoder {
     cpu: Cpu,
     /// Flushed: every picture still waiting comes out.
     flushed: bool,
+    deinterlace: bool,
+    /// The last interlaced frame as it was decoded, woven, to tell moving
+    /// areas from still ones in the next.
+    prev: Option<Frame>,
 }
 
 impl H264Decoder {
     pub fn new() -> Result<Self> {
-        Ok(Self { front: hwdec::Decoder::new(VideoCodec::H264)?, cpu: Cpu::new(threads()), flushed: false })
+        let front = hwdec::Decoder::new(VideoCodec::H264)?;
+        Ok(Self { front, cpu: Cpu::new(threads()), flushed: false, deinterlace: true, prev: None })
+    }
+
+    /// Whether interlaced frames come out deinterlaced (the default), or
+    /// as their two fields woven together.
+    pub fn set_deinterlace(&mut self, on: bool) {
+        self.deinterlace = on;
+        self.prev = None;
     }
 
     /// Takes an `avcC` record.
@@ -88,18 +104,30 @@ impl H264Decoder {
         self.front.reset();
         self.cpu.reset();
         self.flushed = false;
+        self.prev = None;
     }
 
     /// The next picture in display order. While more units come, one still
     /// decoding waits unless too many are queued.
     pub fn receive(&mut self) -> Option<Frame> {
         let (pic, time, shown) = self.next()?;
-        let frame = match &pic {
+        let woven = match &pic {
             AnyPic::Narrow(p) => packed(p, time, shown),
             AnyPic::Wide(p) => packed(p, time, shown),
         };
         self.cpu.reclaim(pic);
-        Some(frame)
+        Some(if !woven.interlaced || !self.deinterlace {
+            self.prev = None;
+            woven
+        } else if shown.fields != 3 {
+            self.prev = None;
+            lone_field(woven, shown.fields == 2)
+        } else {
+            let prev = self.prev.take().filter(|p| (p.stride, p.rows, p.bit_depth) == (woven.stride, woven.rows, woven.bit_depth));
+            let out = progressive(&woven, prev.as_ref());
+            self.prev = Some(woven);
+            out
+        })
     }
 
     /// The next picture to show, decoded.
@@ -120,7 +148,8 @@ fn threads() -> usize {
 }
 
 /// The visible part of the picture as packed NV12 or P010. 4:2:2 and
-/// 4:4:4 chroma is averaged down to 4:2:0.
+/// 4:4:4 chroma is averaged down to 4:2:0, in line pairs of the same field
+/// when the picture is interlaced.
 fn packed<T: Sample>(pic: &Picture<T>, time: i64, shown: Shown) -> Frame {
     let (x, y, width, height) = shown.area;
     let (x, y, w, h) = (x as usize, y as usize, width as usize, height as usize);
@@ -131,34 +160,41 @@ fn packed<T: Sample>(pic: &Picture<T>, time: i64, shown: Shown) -> Frame {
     let bytes = 1 + wide as usize;
     let cs = pic.strides().1;
     let (cx, cw) = (x / 2, (x + w) / 2 - x / 2);
-    let mut data = Vec::with_capacity((w * h + cw * 2 * (h / 2)) * bytes);
-    // Samples as bytes: P010 keeps the value in the top bits.
-    let put = |data: &mut Vec<u8>, v: i32, d: u8| {
-        if wide {
-            data.extend_from_slice(&((v << (16 - d)) as u16).to_le_bytes());
+    let size = (w * h + cw * 2 * (h / 2)) * bytes;
+    let mut data = Vec::with_capacity(size);
+    let planes = [0, 1, 2].map(|p| pic.view(p, None));
+    for r in y..y + h {
+        let row = &planes[0].line(r)[x..x + w];
+        if let Some(b) = T::bytes(row) {
+            data.extend_from_slice(b);
         } else {
-            data.push(v as u8);
-        }
-    };
-    for row in (y..y + h).map(|r| pic.line(0, r)) {
-        if wide {
-            for v in &row[x..x + w] {
-                put(&mut data, v.int(), depth[0]);
-            }
-        } else {
-            data.extend(row[x..x + w].iter().map(|v| v.int() as u8));
+            let at = data.len();
+            data.resize(at + w * bytes, 0);
+            put_row(&mut data[at..], row, wide, 16 - depth[0] as u32);
         }
     }
+    let at = data.len();
+    data.resize(size, 0);
     let last = pic.height_mbs * pic.chroma_mb_height() - 1;
-    for r in 0..h / 2 {
+    let mut pair = vec![T::default(); 2 * cw];
+    for (out, r) in data[at..].chunks_exact_mut(cw * 2 * bytes).zip(0..h / 2) {
         // The chroma lines this output line takes.
         let (a, b) = match format.chroma {
             0 | 1 => (y / 2 + r, y / 2 + r),
+            _ if shown.interlaced => (y + (r & 1) + (r >> 1) * 4, (y + (r & 1) + (r >> 1) * 4 + 2).min(last)),
             _ => (y + 2 * r, (y + 2 * r + 1).min(last)),
         };
-        let lines = [1, 2].map(|p| (pic.line(p, a), pic.line(p, b)));
-        for i in 0..cw {
-            for (la, lb) in lines {
+        let [(ua, ub), (va, vb)] = [1, 2].map(|p| (planes[p].line(a), planes[p].line(b)));
+        if format.chroma <= 1
+            && let (Some(u), Some(v)) = (T::bytes(&ua[cx..cx + cw]), T::bytes(&va[cx..cx + cw]))
+        {
+            for (o, (&u, &v)) in out.as_chunks_mut::<2>().0.iter_mut().zip(u.iter().zip(v)) {
+                *o = [u, v];
+            }
+            continue;
+        }
+        for (i, o) in pair.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            for (k, (la, lb)) in [(ua, ub), (va, vb)].into_iter().enumerate() {
                 let v = match format.chroma {
                     0 | 1 => la[cx + i].int(),
                     2 => (la[cx + i].int() + lb[cx + i].int() + 1) >> 1,
@@ -167,11 +203,29 @@ fn packed<T: Sample>(pic: &Picture<T>, time: i64, shown: Shown) -> Frame {
                         (la[c].int() + la[d].int() + lb[c].int() + lb[d].int() + 2) >> 2
                     }
                 };
-                put(&mut data, v, depth[1]);
+                o[k] = T::of(v);
             }
         }
+        put_row(out, &pair, wide, 16 - depth[1] as u32);
     }
-    Frame { data, stride: w * bytes, rows: h, width, height, time, signal: shown.signal, bit_depth, interlaced: false, top_field_first: false }
+    let (interlaced, top_field_first) = (shown.interlaced, shown.top_field_first);
+    Frame { data, stride: w * bytes, rows: h, width, height, time, signal: shown.signal, bit_depth, interlaced, top_field_first }
+}
+
+/// Samples as bytes: P010 keeps the value in the top bits, `shift` up.
+#[inline(always)]
+fn put_row<T: Sample>(out: &mut [u8], row: &[T], wide: bool, shift: u32) {
+    if let Some(b) = T::bytes(row) {
+        out.copy_from_slice(b);
+    } else if wide {
+        for (o, v) in out.as_chunks_mut::<2>().0.iter_mut().zip(row) {
+            *o = ((v.int() << shift) as u16).to_le_bytes();
+        }
+    } else {
+        for (o, v) in out.iter_mut().zip(row) {
+            *o = v.int() as u8;
+        }
+    }
 }
 
 /// A decoded picture's visible samples in its own format, for tests.
@@ -205,7 +259,8 @@ fn planes<T: Sample>(pic: &Picture<T>, shown: Shown) -> Planes {
     let format = pic.format;
     let (sx, sy) = format.shift();
     let cut = |p: usize, x: usize, y: usize, w: usize, h: usize| -> Vec<u16> {
-        (y..y + h).flat_map(|r| pic.line(p, r)[x..x + w].iter().map(|v| v.int() as u16)).collect()
+        let v = pic.view(p, None);
+        (y..y + h).flat_map(|r| v.line(r)[x..x + w].iter().map(|v| v.int() as u16)).collect()
     };
     let chroma = |p: usize| if format.chroma == 0 { Vec::new() } else { cut(p, x >> sx, y >> sy, w >> sx, h >> sy) };
     Planes { width: w, height: h, format, planes: [cut(0, x, y, w, h), chroma(1), chroma(2)] }
@@ -213,8 +268,8 @@ fn planes<T: Sample>(pic: &Picture<T>, shown: Shown) -> Planes {
 
 /// A picture to decode, of either sample size.
 enum Work {
-    Narrow(PictureJob<u8>),
-    Wide(PictureJob<u16>),
+    Narrow(Box<PictureJob<u8>>),
+    Wide(Box<PictureJob<u16>>),
 }
 
 /// Worker threads taking whole pictures in decoding order.
@@ -325,7 +380,7 @@ impl Kept for u8 {
         &mut cpu.spare
     }
     fn work(job: PictureJob<Self>) -> Work {
-        Work::Narrow(job)
+        Work::Narrow(Box::new(job))
     }
 }
 
@@ -334,7 +389,7 @@ impl Kept for u16 {
         &mut cpu.spare_wide
     }
     fn work(job: PictureJob<Self>) -> Work {
-        Work::Wide(job)
+        Work::Wide(Box::new(job))
     }
 }
 
@@ -475,7 +530,8 @@ impl Cpu {
             }
         };
         let _ = pic.slices[field.unwrap_or(0)].set(refs_by_slice);
-        let job = PictureJob { pic: pic.clone(), sps, pps, field, poc, slices, filters, fallback: last };
+        let pocs = [p.top, p.bottom];
+        let job = PictureJob { pic: pic.clone(), sps, pps, field, poc, pocs, slices, filters, fallback: last };
         self.last = Some(T::wrap(pic));
         let generation = self.generation.load(Ordering::Acquire);
         let workers = self.workers.get_or_insert_with(|| Workers::start(self.count, self.generation.clone()));
@@ -537,9 +593,6 @@ impl Accel for Cpu {
     }
 
     fn h264(&mut self, p: &h264::Picture) -> Result<()> {
-        if p.sps.mbaff {
-            return Err(crate::Error::Unsupported("interlaced H.264 (MBAFF) isn't decoded on the CPU".into()));
-        }
         let sps = &p.sps;
         let (chroma, separate) = (sps.chroma_format as u8, sps.separate_planes);
         let luma = sps.bit_depth_luma as u8;
@@ -594,8 +647,10 @@ mod tests {
         units
     }
 
+    /// The pictures of `data`, interlaced ones woven.
     pub(super) fn decode_all(data: &[u8]) -> Result<Vec<Frame>> {
         let mut d = H264Decoder::new()?;
+        d.set_deinterlace(false);
         let mut frames = Vec::new();
         for (i, unit) in access_units(data).iter().enumerate() {
             d.decode(unit, i as i64)?;
@@ -630,11 +685,33 @@ mod tests {
         }
     }
 
-    /// x264 `--tff` codes MBAFF frames, which the CPU decoder refuses.
+    /// x264 `--tff` codes MBAFF frames; they decode woven, as
+    /// `ffmpeg -f rawvideo` gives them, marked top field first.
     #[test]
-    fn refuses_interlaced() {
-        let err = decode_all(include_bytes!("testdata/mbaff.264")).err();
-        assert!(matches!(err, Some(crate::Error::Unsupported(_))), "{err:?}");
+    fn decodes_mbaff() {
+        let frames = decode_all(include_bytes!("testdata/mbaff.264")).unwrap();
+        assert!(frames.iter().all(|f| f.interlaced && f.top_field_first));
+        assert_eq!((frames.len(), checksum(&frames)), (2, 0x55c0_ef4d_022d_ffa5));
+    }
+
+    /// Deinterlaced by default: the first field's lines stay as decoded.
+    #[test]
+    fn deinterlaces_mbaff() {
+        let woven = decode_all(include_bytes!("testdata/mbaff.264")).unwrap();
+        let mut d = H264Decoder::new().unwrap();
+        let mut frames = Vec::new();
+        for (i, unit) in access_units(include_bytes!("testdata/mbaff.264")).iter().enumerate() {
+            d.decode(unit, i as i64).unwrap();
+            frames.extend(std::iter::from_fn(|| d.receive()));
+        }
+        d.flush().unwrap();
+        frames.extend(std::iter::from_fn(|| d.receive()));
+        assert_eq!(frames.len(), woven.len());
+        for (f, w) in frames.iter().zip(&woven) {
+            assert!(!f.interlaced && f.top_field_first);
+            let rows = f.data.chunks(f.stride).zip(w.data.chunks(w.stride));
+            assert!(rows.take(f.rows).step_by(2).all(|(a, b)| a == b));
+        }
     }
 
     /// Where a decoded picture first differs from the reference planes of
@@ -860,7 +937,8 @@ mod tests {
     }
 
     /// Decodes the H.264 in the file `TC_H264_SPEED` (MPEG-TS, MP4 or MKV)
-    /// as a player would, unit by unit, and prints the rate.
+    /// as a player would, unit by unit, and prints the rate; interlaced
+    /// frames stay woven with `TC_H264_WOVEN` set.
     #[test]
     #[ignore]
     fn decodes_fast_enough() {
@@ -878,6 +956,7 @@ mod tests {
         for round in 0..3 {
             let mut d = H264Decoder::new().unwrap();
             d.cpu = Cpu::new(threads);
+            d.set_deinterlace(std::env::var_os("TC_H264_WOVEN").is_none());
             if !track.config.is_empty() {
                 d.configure(&track.config).unwrap();
             }

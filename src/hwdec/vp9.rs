@@ -65,6 +65,7 @@ fn shown(width: u32, height: u32, header: &Header) -> Shown {
         area: (0, 0, width.next_multiple_of(2), height.next_multiple_of(2)),
         signal: Signal { full_range: header.full_range, matrix, ..Signal::default() },
         bit_depth: header.bit_depth,
+        ..Shown::default()
     }
 }
 

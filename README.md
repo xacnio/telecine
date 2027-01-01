@@ -19,7 +19,8 @@ lists every gap.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
 - **Editing and export**: cut, crop, scale, watermark, join, repair, thumbnails, GIFs.
 - **Video decoding**: H.264, HEVC, VP9 and AV1 on the GPU (D3D11, NVDEC, VA-API, VideoToolbox),
-  and on the CPU: H.264, HEVC, VP8, VP9, MPEG-1 and MPEG-2 with decoders of its own, AV1 with the system's.
+  and on the CPU: H.264 (to High 4:4:4, 10-bit and interlaced included), HEVC, VP8, VP9, MPEG-1 and MPEG-2
+  with decoders of its own, AV1 with the system's.
 - **Pictures**: open and save JPEG, PNG, WebP, JPEG XL, HEIC, AVIF, TIFF and more, with codecs of its own
   for most; animated GIF, WebP, APNG and JPEG XL, and converting between them.
 - **Playback**: read, decode and play files and live streams (HLS, DASH).
@@ -100,8 +101,9 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 **On every system**
 
-- The crate's own H.264 decoder takes progressive 8-bit 4:2:0 only: no
-  interlaced video, High 10, 4:2:2 or 4:4:4. GPU decoders may take them.
+- The crate's own H.264 decoder takes no slice groups (FMO) and none of the
+  Extended profile's SP and SI slices or data partitioning. It shows 4:2:2
+  and 4:4:4 as 4:2:0.
 - The crate's own HEVC decoder takes Main, Main 10 and Main Still Picture
   (4:2:0, 8 to 10 bits) only; range extensions go to libde265 where it is
   installed. Threads take a picture each, and the wavefront rows of a
@@ -246,9 +248,11 @@ display order with their colour information (BT.601, BT.709, BT.2020, PQ, HLG):
 | Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP9), the CPU | NV12 or P010 in memory |
 | macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it), the CPU | NV12 or P010 in memory |
 
-On the CPU, H.264 is decoded by a decoder of this crate (progressive 8-bit
-4:2:0, Baseline to High, bit-exact on the conformance streams it takes, about
-twice real time for 1080p60 on one core and faster with more), and so are VP8
+On the CPU, H.264 is decoded by a decoder of this crate (Baseline to High
+4:4:4 Predictive: 8 to 14 bits, 4:2:0, 4:2:2 and 4:4:4 shown as 4:2:0,
+lossless, field pictures and MBAFF frames; bit-exact on the conformance
+streams it takes, about twice real time for 1080p60 on one core and faster
+with more), and so are VP8
 (bit-exact on the test vectors of RFC 6386, about 200 frames a second for
 1080p on one core), HEVC (Main, Main 10 and Main Still Picture, every tool
 of version 1, tiles, wavefronts and PCM included; bit-exact on all 147
@@ -259,7 +263,7 @@ about 110 frames a second for 1080p on one core, over 300 on 16 with four
 tile columns), and MPEG-1 and MPEG-2 video (Main and 4:2:2
 profiles, frame and field pictures, every motion type; over 60 dB PSNR
 against a reference decoder, 200 to 400 frames a second for 1080i on one
-core). Interlaced MPEG-2 frames come deinterlaced unless
+core). Interlaced H.264 and MPEG-2 frames come deinterlaced unless
 `set_deinterlace(false)` asks for the woven fields, which `DecodedFrame` then
 marks. AV1 uses the system's libdav1d, and HEVC's range extensions libde265,
 loaded when first needed; macOS also looks in `/opt/homebrew/lib`,

@@ -19,11 +19,16 @@ pub(crate) struct Shown {
     pub area: (u32, u32, u32, u32),
     pub signal: Signal,
     pub bit_depth: u8,
+    /// Two fields woven into a frame, not a progressive frame.
+    pub interlaced: bool,
+    pub top_field_first: bool,
+    /// Fields decoded: 1 the top one, 2 the bottom one, 3 both.
+    pub fields: u8,
 }
 
 impl Default for Shown {
     fn default() -> Self {
-        Self { area: (0, 0, 0, 0), signal: Signal::default(), bit_depth: 8 }
+        Self { area: (0, 0, 0, 0), signal: Signal::default(), bit_depth: 8, interlaced: false, top_field_first: false, fields: 3 }
     }
 }
 

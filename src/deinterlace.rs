@@ -1,6 +1,8 @@
 //! Motion-adaptive deinterlacing: still areas keep the woven lines, moving areas get
 //! edge-based line averaging (ELA) from the kept field, blended by the amount of motion.
 
+use crate::h264dec::Frame;
+
 /// Frame difference up to which a sample counts as still (noise).
 const STILL: u8 = 3;
 /// Comb height up to which a sample counts as clean, for a frame with no previous one.
@@ -10,10 +12,80 @@ const RAMP: u8 = 16;
 /// How much better than the vertical, and than its mirror, a slant has to match to be used.
 const BIAS: u8 = 20;
 
+/// A sample: a byte, or 16 bits with the value in the top bits. The limits above count
+/// in steps of the top 8 bits.
+pub(crate) trait Px: Copy + Ord + Default + Send + Sync {
+    /// `v`, a count of 8-bit steps, in this sample's steps.
+    fn steps(v: u8) -> Self;
+    /// The sample in 8-bit steps, rounded down.
+    fn level(self) -> u16;
+    fn abs_diff(self, o: Self) -> Self;
+    fn saturating_sub(self, o: Self) -> Self;
+    /// Half the sum, rounded up.
+    fn mean(self, o: Self) -> Self;
+    /// `self` and `o` weighted `ramp - k` to `k`.
+    fn blend(self, o: Self, k: u16, ramp: u16) -> Self;
+}
+
+impl Px for u8 {
+    #[inline(always)]
+    fn steps(v: u8) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn level(self) -> u16 {
+        u16::from(self)
+    }
+    #[inline(always)]
+    fn abs_diff(self, o: Self) -> Self {
+        u8::abs_diff(self, o)
+    }
+    #[inline(always)]
+    fn saturating_sub(self, o: Self) -> Self {
+        u8::saturating_sub(self, o)
+    }
+    #[inline(always)]
+    fn mean(self, o: Self) -> Self {
+        ((u16::from(self) + u16::from(o) + 1) >> 1) as u8
+    }
+    #[inline(always)]
+    fn blend(self, o: Self, k: u16, ramp: u16) -> Self {
+        ((u16::from(self) * (ramp - k) + u16::from(o) * k + ramp / 2) / ramp) as u8
+    }
+}
+
+impl Px for u16 {
+    #[inline(always)]
+    fn steps(v: u8) -> Self {
+        u16::from(v) << 8
+    }
+    #[inline(always)]
+    fn level(self) -> u16 {
+        self >> 8
+    }
+    #[inline(always)]
+    fn abs_diff(self, o: Self) -> Self {
+        u16::abs_diff(self, o)
+    }
+    #[inline(always)]
+    fn saturating_sub(self, o: Self) -> Self {
+        u16::saturating_sub(self, o)
+    }
+    #[inline(always)]
+    fn mean(self, o: Self) -> Self {
+        ((u32::from(self) + u32::from(o) + 1) >> 1) as u16
+    }
+    #[inline(always)]
+    fn blend(self, o: Self, k: u16, ramp: u16) -> Self {
+        let (k, ramp) = (u32::from(k), u32::from(ramp));
+        ((u32::from(self) * (ramp - k) + u32::from(o) * k + ramp / 2) / ramp) as u16
+    }
+}
+
 /// One progressive frame from the woven interlaced frame `cur`: the first field in time
 /// stays, the other field's lines are kept where the picture is still against `prev` and
 /// rebuilt from the kept field where it moves. `step` is 1 for luma, 2 for interleaved UV.
-pub(crate) fn deinterlace(cur: &[u8], prev: Option<&[u8]>, width: usize, height: usize, step: usize, top_field_first: bool, out: &mut [u8]) {
+pub(crate) fn deinterlace<S: Px>(cur: &[S], prev: Option<&[S]>, width: usize, height: usize, step: usize, top_field_first: bool, out: &mut [S]) {
     let size = width * height;
     if size == 0 {
         return;
@@ -32,8 +104,8 @@ pub(crate) fn deinterlace(cur: &[u8], prev: Option<&[u8]>, width: usize, height:
 
 /// [`deinterlace`] of the rows from `first` on, into `out`.
 #[allow(clippy::too_many_arguments)]
-fn rows(cur: &[u8], prev: Option<&[u8]>, width: usize, height: usize, step: usize, rebuilt: usize, first: usize, out: &mut [u8]) {
-    let (mut line, mut moved, mut spread) = (vec![0u8; width], vec![0u8; width], vec![0u8; width]);
+fn rows<S: Px>(cur: &[S], prev: Option<&[S]>, width: usize, height: usize, step: usize, rebuilt: usize, first: usize, out: &mut [S]) {
+    let (mut line, mut moved, mut spread) = (vec![S::default(); width], vec![S::default(); width], vec![S::default(); width]);
     for (y, o) in out.chunks_exact_mut(width).enumerate() {
         let y = first + y;
         let woven = row(cur, width, y);
@@ -49,7 +121,7 @@ fn rows(cur: &[u8], prev: Option<&[u8]>, width: usize, height: usize, step: usiz
                 for (i, m) in moved.iter_mut().enumerate() {
                     *m = a[i].abs_diff(pa[i]).max(woven[i].abs_diff(pw[i])).max(b[i].abs_diff(pb[i]));
                 }
-                STILL
+                S::steps(STILL)
             }
             None => {
                 // How far the woven sample sticks out past both kept neighbours, on the same side.
@@ -57,27 +129,27 @@ fn rows(cur: &[u8], prev: Option<&[u8]>, width: usize, height: usize, step: usiz
                     let (w, a, b) = (woven[i], a[i], b[i]);
                     *m = w.saturating_sub(a).min(w.saturating_sub(b)).max(a.saturating_sub(w).min(b.saturating_sub(w)));
                 }
-                CLEAN
+                S::steps(CLEAN)
             }
         };
         widen(&moved, step, &mut spread);
         let ramp = u16::from(RAMP);
         for (((o, &w), &s), &m) in o.iter_mut().zip(woven).zip(&line).zip(&spread) {
-            let k = u16::from(m.saturating_sub(floor).min(RAMP));
-            *o = ((u16::from(w) * (ramp - k) + u16::from(s) * k + ramp / 2) / ramp) as u8;
+            let k = m.saturating_sub(floor).level().min(ramp);
+            *o = w.blend(s, k, ramp);
         }
     }
 }
 
 /// Rebuilds the lines of the field that is not kept, in place, from the kept field alone:
 /// for a field picture that has no partner.
-pub(crate) fn fill_field(plane: &mut [u8], width: usize, height: usize, step: usize, keep_bottom: bool) {
+pub(crate) fn fill_field<S: Px>(plane: &mut [S], width: usize, height: usize, step: usize, keep_bottom: bool) {
     let size = width * height;
     if size == 0 {
         return;
     }
     let (plane, step) = (&mut plane[..size], step.max(1));
-    let mut line = vec![0u8; width];
+    let mut line = vec![S::default(); width];
     for y in (usize::from(!keep_bottom)..height).step_by(2) {
         let Some((above, below)) = neighbours(y, height) else {
             continue;
@@ -87,7 +159,7 @@ pub(crate) fn fill_field(plane: &mut [u8], width: usize, height: usize, step: us
     }
 }
 
-fn row(plane: &[u8], width: usize, y: usize) -> &[u8] {
+fn row<S>(plane: &[S], width: usize, y: usize) -> &[S] {
     &plane[y * width..(y + 1) * width]
 }
 
@@ -99,7 +171,7 @@ fn neighbours(y: usize, height: usize) -> Option<(usize, usize)> {
 }
 
 /// Each sample's largest value over itself and its left and right neighbours.
-fn widen(src: &[u8], step: usize, dst: &mut [u8]) {
+fn widen<S: Px>(src: &[S], step: usize, dst: &mut [S]) {
     dst.copy_from_slice(src);
     let width = src.len();
     if width > step {
@@ -114,14 +186,14 @@ fn widen(src: &[u8], step: usize, dst: &mut [u8]) {
 
 /// The line between `a` and `b`, edge-directed: inside straight from shifted slices, near
 /// the left and right ends with the samples clamped to the line.
-fn interpolate(a: &[u8], b: &[u8], step: usize, out: &mut [u8]) {
+fn interpolate<S: Px>(a: &[S], b: &[S], step: usize, out: &mut [S]) {
     let width = out.len();
     let margin = 3 * step;
     let inner = width.saturating_sub(2 * margin);
     if inner > 0 {
         let out = &mut out[margin..margin + inner];
-        let a: [&[u8]; 7] = std::array::from_fn(|k| &a[k * step..][..out.len()]);
-        let b: [&[u8]; 7] = std::array::from_fn(|k| &b[k * step..][..out.len()]);
+        let a: [&[S]; 7] = std::array::from_fn(|k| &a[k * step..][..out.len()]);
+        let b: [&[S]; 7] = std::array::from_fn(|k| &b[k * step..][..out.len()]);
         for (j, o) in out.iter_mut().enumerate() {
             // SAFETY: Every slice is `out.len()` long.
             *o = unsafe { ela(&a.map(|v| *v.get_unchecked(j)), &b.map(|v| *v.get_unchecked(j))) };
@@ -131,7 +203,7 @@ fn interpolate(a: &[u8], b: &[u8], step: usize, out: &mut [u8]) {
     for i in (0..left).chain((margin + inner).max(left)..width) {
         let (component, at) = (i % step, i / step);
         let last = (width - 1 - component) / step;
-        let near = |v: &[u8]| std::array::from_fn(|k| v[component + (at + k).saturating_sub(3).min(last) * step]);
+        let near = |v: &[S]| std::array::from_fn(|k| v[component + (at + k).saturating_sub(3).min(last) * step]);
         out[i] = ela(&near(a), &near(b));
     }
 }
@@ -141,12 +213,12 @@ fn interpolate(a: &[u8], b: &[u8], step: usize, out: &mut [u8]) {
 /// is used only when it matches clearly better than the vertical and than its mirror, the
 /// steeper one only when it also beats the shallower, and the result stays within the
 /// range of the six nearest samples so thin lines and noise can't make new extremes.
-/// All in bytes with plain selects, so the loop over a line vectorizes well.
+/// Plain selects only, so the loop over a line vectorizes well.
 #[inline(always)]
-fn ela(a: &[u8; 7], b: &[u8; 7]) -> u8 {
-    let mean = |x: u8, y: u8| ((u16::from(x) + u16::from(y) + 1) >> 1) as u8;
+fn ela<S: Px>(a: &[S; 7], b: &[S; 7]) -> S {
+    let mean = |x: S, y: S| x.mean(y);
     // Mismatch of a direction: the three pairs' differences, the middle one counted twice.
-    let cost = |x: [u8; 3], y: [u8; 3]| mean(mean(x[0].abs_diff(y[0]), x[2].abs_diff(y[2])), x[1].abs_diff(y[1]));
+    let cost = |x: [S; 3], y: [S; 3]| mean(mean(x[0].abs_diff(y[0]), x[2].abs_diff(y[2])), x[1].abs_diff(y[1]));
     let vertical = cost([a[2], a[3], a[4]], [b[2], b[3], b[4]]);
     let right = cost([a[3], a[4], a[5]], [b[1], b[2], b[3]]);
     let left = cost([a[1], a[2], a[3]], [b[3], b[4], b[5]]);
@@ -156,11 +228,72 @@ fn ela(a: &[u8; 7], b: &[u8; 7]) -> u8 {
     let far = if to_right { right2 } else { left2 };
     let near_value = if to_right { mean(a[4], b[2]) } else { mean(a[2], b[4]) };
     let far_value = if to_right { mean(a[5], b[1]) } else { mean(a[1], b[5]) };
-    let slant = if near.saturating_sub(far) >= BIAS { far_value } else { near_value };
-    let value = if (vertical.saturating_sub(near) >= BIAS) & (mirror - near >= BIAS) { slant } else { mean(a[3], b[3]) };
+    let bias = S::steps(BIAS);
+    let slant = if near.saturating_sub(far) >= bias { far_value } else { near_value };
+    let value = if (vertical.saturating_sub(near) >= bias) & (mirror.saturating_sub(near) >= bias) { slant } else { mean(a[3], b[3]) };
     let low = a[2].min(a[3]).min(a[4]).min(b[2]).min(b[3]).min(b[4]);
     let high = a[2].max(a[3]).max(a[4]).max(b[2]).max(b[3]).max(b[4]);
     value.max(low).min(high)
+}
+
+// Frames of the CPU decoders.
+
+/// One progressive frame from the two fields woven in `cur`, NV12 or P010,
+/// `prev` the woven frame before it.
+pub(crate) fn progressive(cur: &Frame, prev: Option<&Frame>) -> Frame {
+    let (w, h, tff) = (cur.width as usize, cur.rows, cur.top_field_first);
+    let data = if cur.bit_depth > 8 {
+        let (c, p) = (words(&cur.data), prev.map(|p| words(&p.data)));
+        let mut out = vec![0u16; c.len()];
+        planes(&c, p.as_deref(), w, h, tff, &mut out);
+        out.iter().flat_map(|v| v.to_le_bytes()).collect()
+    } else {
+        let mut out = vec![0u8; cur.data.len()];
+        planes(&cur.data, prev.map(|p| &p.data[..]), w, h, tff, &mut out);
+        out
+    };
+    Frame {
+        data,
+        stride: cur.stride,
+        rows: h,
+        width: cur.width,
+        height: cur.height,
+        time: cur.time,
+        signal: cur.signal,
+        bit_depth: cur.bit_depth,
+        interlaced: false,
+        top_field_first: tff,
+    }
+}
+
+/// A frame of which one field alone was decoded, the other rebuilt from it.
+pub(crate) fn lone_field(mut f: Frame, bottom: bool) -> Frame {
+    let (w, h) = (f.width as usize, f.rows);
+    if f.bit_depth > 8 {
+        let mut v = words(&f.data);
+        let (luma, chroma) = v.split_at_mut(w * h);
+        fill_field(luma, w, h, 1, bottom);
+        fill_field(chroma, w, h / 2, 2, bottom);
+        f.data = v.iter().flat_map(|v| v.to_le_bytes()).collect();
+    } else {
+        let (luma, chroma) = f.data.split_at_mut(w * h);
+        fill_field(luma, w, h, 1, bottom);
+        fill_field(chroma, w, h / 2, 2, bottom);
+    }
+    f.interlaced = false;
+    f
+}
+
+/// P010 bytes as samples.
+fn words(data: &[u8]) -> Vec<u16> {
+    data.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect()
+}
+
+/// [`deinterlace`] of an NV12 or P010 picture `w` x `h`.
+fn planes<S: Px>(cur: &[S], prev: Option<&[S]>, w: usize, h: usize, tff: bool, out: &mut [S]) {
+    let (luma, chroma) = out.split_at_mut(w * h);
+    deinterlace(&cur[..w * h], prev.map(|p| &p[..w * h]), w, h, 1, tff, luma);
+    deinterlace(&cur[w * h..], prev.map(|p| &p[w * h..]), w, h / 2, 2, tff, chroma);
 }
 
 #[cfg(test)]
@@ -429,8 +562,33 @@ mod tests {
         let mut out = [7u8; 1];
         deinterlace(&[200], None, 1, 1, 1, false, &mut out);
         assert_eq!(out, [200]);
-        deinterlace(&[], None, 0, 4, 1, true, &mut []);
-        fill_field(&mut [], 3, 0, 2, true);
+        deinterlace::<u8>(&[], None, 0, 4, 1, true, &mut []);
+        fill_field::<u16>(&mut [], 3, 0, 2, true);
+    }
+
+    /// 16-bit samples, the value in the top bits, come out as bytes do, but
+    /// for the odd slant that rounding turns the other way.
+    #[test]
+    fn wide_samples_match_bytes() {
+        let wide = |p: &[u8]| -> Vec<u16> { p.iter().map(|&v| u16::from(v) << 8 | 0x80).collect() };
+        let off = |w: &[u16], n: &[u8]| w.iter().zip(n).filter(|&(&w, &n)| (w >> 8).abs_diff(u16::from(n)) > 1).count();
+        for tff in [true, false] {
+            for scene in [&bar(3.) as &dyn Fn(f32, f32, f32) -> f32, &block(2.), &diagonal(1., 3.), &half_still] {
+                let (prev, cur) = (woven(&scene, W, H, 0, tff), woven(&scene, W, H, 1, tff));
+                for (step, with_prev) in [(1, true), (1, false), (2, true)] {
+                    let narrow = run(&cur, with_prev.then_some(&prev[..]), W, H, step, tff);
+                    let (wp, wc) = (wide(&prev), wide(&cur));
+                    let mut out = vec![0u16; W * H];
+                    deinterlace(&wc, with_prev.then_some(&wp[..]), W, H, step, tff, &mut out);
+                    assert!(off(&out, &narrow) <= W * H / 500, "tff {tff} step {step} prev {with_prev}");
+                }
+                let mut plane = wide(&cur);
+                fill_field(&mut plane, W, H, 1, tff);
+                let mut bytes = cur.clone();
+                fill_field(&mut bytes, W, H, 1, tff);
+                assert!(off(&plane, &bytes) <= W * H / 500, "fill_field tff {tff}");
+            }
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use crate::deinterlace::{deinterlace, fill_field};
+use crate::deinterlace::{lone_field, progressive};
 use crate::error::Result;
 use crate::h264dec::Frame;
 use crate::mpeg2::{Decoded, Decoder};
@@ -74,7 +74,7 @@ impl Mpeg2Decoder {
                 lone_field(woven, d.fields[1])
             } else {
                 let prev = self.prev.take().filter(|p| (p.width, p.height) == (woven.width, woven.height));
-                let out = progressive(&woven, prev.as_ref(), d.top_field_first);
+                let out = progressive(&woven, prev.as_ref());
                 self.prev = Some(woven);
                 out
             };
@@ -127,39 +127,6 @@ fn nv12(d: &Decoded) -> Frame {
         interlaced: d.interlaced,
         top_field_first: d.top_field_first,
     }
-}
-
-/// One progressive frame from the two fields woven in `cur`.
-fn progressive(cur: &Frame, prev: Option<&Frame>, top_field_first: bool) -> Frame {
-    let (w, h) = (cur.stride, cur.rows);
-    let mut data = vec![0; cur.data.len()];
-    let (luma, chroma) = data.split_at_mut(w * h);
-    let prev_luma = prev.map(|p| &p.data[..w * h]);
-    let prev_chroma = prev.map(|p| &p.data[w * h..]);
-    deinterlace(&cur.data[..w * h], prev_luma, w, h, 1, top_field_first, luma);
-    deinterlace(&cur.data[w * h..], prev_chroma, w, h / 2, 2, top_field_first, chroma);
-    Frame {
-        data,
-        stride: w,
-        rows: h,
-        width: cur.width,
-        height: cur.height,
-        time: cur.time,
-        signal: cur.signal,
-        bit_depth: 8,
-        interlaced: false,
-        top_field_first: cur.top_field_first,
-    }
-}
-
-/// A frame of which one field alone was decoded, the other rebuilt from it.
-fn lone_field(mut f: Frame, bottom: bool) -> Frame {
-    let (w, h) = (f.stride, f.rows);
-    let (luma, chroma) = f.data.split_at_mut(w * h);
-    fill_field(luma, w, h, 1, bottom);
-    fill_field(chroma, w, h / 2, 2, bottom);
-    f.interlaced = false;
-    f
 }
 
 #[cfg(test)]

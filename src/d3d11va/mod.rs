@@ -369,6 +369,7 @@ pub struct VideoDecoder {
     /// While the GPU decoder has shown nothing, what it was given, for the
     /// CPU decoder to start again from.
     trial: Option<Vec<Given>>,
+    deinterlace: bool,
 }
 
 /// A unit and its time, or `None` for a flush.
@@ -531,7 +532,7 @@ impl VideoDecoder {
     /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`: the GPU's, or the CPU's where the
     /// GPU has none, and for VP8 and MPEG-2 the CPU's. Share the device
     /// between threads only with its multithread protection on. Interlaced
-    /// MPEG-2 comes out deinterlaced unless
+    /// H.264 and MPEG-2 decoded on the CPU come out deinterlaced unless
     /// [`set_deinterlace`](Self::set_deinterlace) says otherwise.
     pub fn new(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
         if matches!(codec, VideoCodec::Vp8 | VideoCodec::Mpeg2) {
@@ -558,20 +559,21 @@ impl VideoDecoder {
             VideoCodec::Mpeg2 => return Err(Error::Unsupported("D3D11 decoding isn't used for MPEG-2 here".into())),
         };
         let inner = Inner::Gpu { accel: Dxva { engine, output: Output::default() }, codec: hwdec::Decoder::new(codec)? };
-        Ok(Self { inner, codec, device: device.clone(), record: Vec::new(), trial: None })
+        Ok(Self { inner, codec, device: device.clone(), record: Vec::new(), trial: None, deinterlace: true })
     }
 
-    /// A decoder for `codec` on the CPU: this crate's own for H.264 (up to
-    /// High, 8-bit 4:2:0, progressive), VP8, VP9 (profiles 0 to 3, 4:4:4
-    /// and 4:2:2 brought to 4:2:0) and MPEG-1/MPEG-2 (4:2:0 and 4:2:2, shown
-    /// as 4:2:0); for HEVC (Main and Main 10) and AV1 (Main), libde265 or
-    /// libdav1d where the program's folder or `PATH` has them
-    /// (`libde265.dll`, `dav1d.dll`, or their MinGW names), else the decoders
-    /// of Windows and the Store's video extensions, in software. Its pictures
+    /// A decoder for `codec` on the CPU: this crate's own for H.264 (High
+    /// 4:4:4 Predictive down, interlaced too, shown as 4:2:0), VP8, VP9
+    /// (profiles 0 to 3, 4:4:4 and 4:2:2 brought to 4:2:0) and
+    /// MPEG-1/MPEG-2 (4:2:0 and 4:2:2, shown as 4:2:0); for HEVC (Main and
+    /// Main 10) and AV1 (Main), libde265 or libdav1d where the program's
+    /// folder or `PATH` has them (`libde265.dll`, `dav1d.dll`, or their MinGW
+    /// names), else the decoders of Windows and the Store's video
+    /// extensions, in software. Its pictures
     /// are copied to NV12 or P010 textures on `device`.
     pub fn cpu(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
         let cpu = Box::new(Cpu::new(codec)?);
-        Ok(Self { inner: Inner::Cpu(cpu), codec, device: device.clone(), record: Vec::new(), trial: None })
+        Ok(Self { inner: Inner::Cpu(cpu), codec, device: device.clone(), record: Vec::new(), trial: None, deinterlace: true })
     }
 
     /// Whether the CPU decodes, rather than the GPU.
@@ -579,10 +581,11 @@ impl VideoDecoder {
         matches!(self.inner, Inner::Cpu(_))
     }
 
-    /// Whether interlaced MPEG-2 pictures come out deinterlaced, one
-    /// picture a frame (the default), or as their two fields woven
-    /// together, marked [`interlaced`](DecodedFrame::interlaced).
+    /// Whether interlaced H.264 and MPEG-2 pictures the CPU decodes come out
+    /// deinterlaced, one picture a frame (the default), or as their two
+    /// fields woven together, marked [`interlaced`](DecodedFrame::interlaced).
     pub fn set_deinterlace(&mut self, on: bool) {
+        self.deinterlace = on;
         if let Inner::Cpu(cpu) = &mut self.inner {
             cpu.decoder.set_deinterlace(on);
         }
@@ -722,6 +725,7 @@ impl VideoDecoder {
             Ok(cpu) => Box::new(cpu),
             Err(second) => return Err(Error::Unsupported(format!("{}; {}", reason(&first), reason(&second)))),
         };
+        cpu.decoder.set_deinterlace(self.deinterlace);
         if !self.record.is_empty() {
             cpu.decoder.configure(&self.record)?;
         }

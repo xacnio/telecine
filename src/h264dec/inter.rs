@@ -20,7 +20,18 @@ pub(super) struct Plane<'a, T> {
     pub height: usize,
 }
 
-impl<T: Sample> Plane<'_, T> {
+impl<'a, T: Sample> Plane<'a, T> {
+    /// Line `y` of the frame.
+    #[inline(always)]
+    pub fn line(&self, y: usize) -> &'a [T] {
+        let (data, y) = match self.bottom {
+            Some(b) if y & 1 == 1 => (b, y >> 1),
+            Some(_) => (self.data, y >> 1),
+            None => (self.data, y),
+        };
+        &data[y * self.stride..y * self.stride + self.width]
+    }
+
     /// The `w` x `h` samples from (`x`, `y`) with rows `w` apart, read in
     /// place when inside the picture, else copied to `buf`.
     #[inline(always)]

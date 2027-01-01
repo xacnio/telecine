@@ -23,6 +23,8 @@ struct Frame {
     bottom: i32,
     /// Fields decoded: 1 the top one, 2 the bottom one.
     fields: u8,
+    /// Coded as two fields or as an MBAFF frame.
+    interlaced: bool,
     /// Marking of the top and of the bottom field.
     marks: [Reference; 2],
     output: bool,
@@ -362,6 +364,7 @@ impl State {
                 matrix: sps.matrix,
             },
             bit_depth,
+            ..Shown::default()
         };
 
         let max_frame_num = 1u32 << sps.log2_max_frame_num;
@@ -419,6 +422,7 @@ impl State {
             top,
             bottom,
             fields: 0,
+            interlaced: field || sps.mbaff,
             marks: [Reference::None; 2],
             output: true,
             time,
@@ -485,7 +489,7 @@ impl State {
             self.slide(sps, 0, |n| if n as i32 > current { n as i32 - max as i32 } else { n as i32 });
             self.dpb.retain(|p| p.referenced() || p.output);
             let marks = [Reference::Short; 2];
-            self.dpb.push(Frame { slot: usize::MAX, frame_num: num, top: poc, bottom: poc, fields: 3, marks, output: false, time: 0 });
+            self.dpb.push(Frame { slot: usize::MAX, frame_num: num, top: poc, bottom: poc, fields: 3, interlaced: false, marks, output: false, time: 0 });
             num = (num + 1) % max;
         }
         self.prev_ref_frame_num = (frame_num + max - 1) % max;
@@ -737,12 +741,15 @@ impl State {
         let Some(i) = waiting.min_by_key(|(_, p)| p.poc()).map(|(i, _)| i) else {
             return false;
         };
-        let (slot, time) = (self.dpb[i].slot, self.dpb[i].time);
+        let f = &self.dpb[i];
+        let (slot, time) = (f.slot, f.time);
+        // A lone field counts as the first one.
+        let shown = Shown { interlaced: f.interlaced, top_field_first: f.fields & 2 == 0 || f.fields == 3 && f.top <= f.bottom, fields: f.fields, ..self.shown };
         self.dpb[i].output = false;
         if !self.dpb[i].referenced() {
             self.dpb.remove(i);
         }
-        accel.output(slot, time, self.shown);
+        accel.output(slot, time, shown);
         true
     }
 }

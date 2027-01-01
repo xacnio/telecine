@@ -112,7 +112,13 @@ impl<T: Sample> Elements<T> for Arith<'_, '_> {
             match d.locate(x, y) {
                 None => 0,
                 Some((None, blk)) => (d.cur.ref_ctx[list] >> b8(blk)) as usize & 1,
-                Some((Some(a), blk)) => (d.mbinfo(a).ref_ctx[list] >> b8(blk)) as usize & 1,
+                Some((Some(a), blk)) => {
+                    let m = d.mbinfo(a);
+                    // A frame macroblock counts a field neighbour's index
+                    // above 1 (9.3.3.1.1.6); the high bits hold those.
+                    let shift = if d.mbaff && !d.field && m.flags & FIELD != 0 { 4 } else { 0 };
+                    (m.ref_ctx[list] >> (b8(blk) + shift)) as usize & 1
+                }
             }
         };
         let (x, y) = (bx as i32, by as i32);
@@ -140,7 +146,15 @@ impl<T: Sample> Elements<T> for Arith<'_, '_> {
             match d.locate(x, y) {
                 None => [0, 0],
                 Some((None, blk)) => d.mvd_cur[list][blk].map(u32::from),
-                Some((Some(a), blk)) => d.scratch.mvd[a][list][blk].map(u32::from),
+                Some((Some(a), blk)) => {
+                    let [h, v] = d.scratch.mvd[a][list][blk].map(u32::from);
+                    // Vertical differences in the current macroblock's lines.
+                    match (d.mbaff, d.field, d.mbinfo(a).flags & FIELD != 0) {
+                        (true, false, true) => [h, v * 2],
+                        (true, true, false) => [h, v / 2],
+                        _ => [h, v],
+                    }
+                }
             }
         };
         let (x, y) = (bx as i32, by as i32);
@@ -283,15 +297,23 @@ impl<T: Sample> Decoder<'_, T> {
     }
 
     pub(super) fn cabac_mb(&mut self, s: &SliceState<T>, c: &mut Cabac) -> Result<()> {
-        if s.kind != h264::I {
-            let off = if s.kind == h264::B { 24 } else { 11 };
-            let inc = self.avail(A, |m| m.flags & SKIP == 0) + self.avail(B, |m| m.flags & SKIP == 0);
-            if c.decision(off + inc) == 1 {
-                self.mb.kind = if s.kind == h264::B { Kind::BSkip } else { Kind::PSkip };
-                self.last_dqp = false;
-                return Ok(());
-            }
+        if s.kind != h264::I && self.cabac_skip(s, c) {
+            self.mb.kind = if s.kind == h264::B { Kind::BSkip } else { Kind::PSkip };
+            self.last_dqp = false;
+            return Ok(());
         }
+        self.cabac_layer(s, c)
+    }
+
+    /// mb_skip_flag.
+    pub(super) fn cabac_skip(&self, s: &SliceState<T>, c: &mut Cabac) -> bool {
+        let off = if s.kind == h264::B { 24 } else { 11 };
+        let inc = self.avail(A, |m| m.flags & SKIP == 0) + self.avail(B, |m| m.flags & SKIP == 0);
+        c.decision(off + inc) == 1
+    }
+
+    /// A macroblock not skipped, from mb_type on.
+    pub(super) fn cabac_layer(&mut self, s: &SliceState<T>, c: &mut Cabac) -> Result<()> {
         let t = self.mb_type(s, c)?;
         self.set_type(s, t)?;
         let kind = self.mb.kind;
@@ -449,12 +471,8 @@ impl<T: Sample> Decoder<'_, T> {
 
     /// Chroma AC blocks sit two to a row, `ch / 4` rows.
     fn chroma_cbf_inc(&self, p: usize, blk: usize) -> usize {
-        let (cx, cy) = (blk % 2, blk / 2);
-        let last_row = 2 * (self.ch / 4 - 1);
-        let bit = |b: usize| cbf_blk(1 + p, b);
-        let a = if cx > 0 { Some((None, bit(blk - 1))) } else { self.nbs[A].map(|m| (Some(m), bit(blk + 1))) };
-        let b = if cy > 0 { Some((None, bit(blk - 2))) } else { self.nbs[B].map(|m| (Some(m), bit(blk + last_row))) };
-        self.cbf_cond(a) + 2 * self.cbf_cond(b)
+        let at = |left: bool| self.chroma_nb(blk, left).map(|(mb, b)| (mb, cbf_blk(1 + p, b)));
+        self.cbf_cond(at(true)) + 2 * self.cbf_cond(at(false))
     }
 
     /// Luma, or a 4:4:4 chroma plane `p` coded like it.

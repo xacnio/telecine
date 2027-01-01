@@ -228,7 +228,7 @@ impl State {
         let [left, right, top, bottom] = sps.crop;
         let width = sps.width.saturating_sub(left + right).max(2) & !1;
         let height = sps.height.saturating_sub(top + bottom).max(2) & !1;
-        self.shown = Shown { area: (left & !1, top & !1, width, height), signal: sps.signal, bit_depth };
+        self.shown = Shown { area: (left & !1, top & !1, width, height), signal: sps.signal, bit_depth, ..Shown::default() };
 
         let max_lsb = 1i32 << sps.log2_max_poc_lsb;
         let lsb = header.poc_lsb as i32;

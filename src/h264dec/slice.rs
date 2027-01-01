@@ -49,6 +49,8 @@ pub(super) struct PictureJob<T> {
     /// The field decoded, `None` for a frame.
     pub field: Option<usize>,
     pub poc: i32,
+    /// Order counts of the frame's top and bottom field.
+    pub pocs: [i32; 2],
     pub slices: Vec<SliceJob<T>>,
     pub filters: Vec<SliceFilter>,
     /// What macroblocks no slice covers are copied from.
@@ -266,6 +268,18 @@ pub(super) struct SliceState<'a, T> {
     pub dist_scale: Vec<Option<i32>>,
     /// The list 0 index of each picture id direct prediction maps to.
     pub col_map: Vec<(u32, i8)>,
+    /// What field macroblocks of a frame take in place of the above, by
+    /// parity; empty unless the frame mixes field and frame macroblocks.
+    pub fields: Vec<FieldRefs<T>>,
+}
+
+/// The reference fields of a field macroblock in a frame (8.4.2.1): each
+/// frame of a list gives its field of the macroblock's parity, then the
+/// other one.
+pub(super) struct FieldRefs<T> {
+    pub lists: [Vec<RefPic<T>>; 2],
+    pub implicit: Option<Vec<[i32; 2]>>,
+    pub dist_scale: Vec<Option<i32>>,
 }
 
 /// The picture-wide side of decoding, and the macroblock being decoded.
@@ -274,9 +288,19 @@ pub(super) struct Decoder<'a, T: Sample> {
     pub pic: &'a Picture<T>,
     pub width: usize,
     pub height: usize,
-    /// Samples a line in luma and in chroma.
+    /// Samples from one line of the current macroblock to the next, in
+    /// luma and in chroma: two picture lines for field macroblocks of a
+    /// frame.
     pub stride: usize,
     pub cstride: usize,
+    /// Samples a picture line in luma and in chroma.
+    pub pst: [usize; 2],
+    /// MbaffFrameFlag: macroblocks come in pairs, each pair frame or
+    /// field coded.
+    pub mbaff: bool,
+    /// The top macroblocks of the pairs left, above, above right and
+    /// above left, when in the slice (MBAFF).
+    pub pairs: [Option<usize>; 4],
     pub scratch: &'a mut Scratch<T>,
     pub scales: *const Scales,
     /// Rows deblocked and published.
@@ -304,7 +328,8 @@ pub(super) struct Decoder<'a, T: Sample> {
     /// The macroblock is a field macroblock: coefficients come in field
     /// scan order, CABAC takes field contexts.
     pub field: bool,
-    // The macroblock being decoded.
+    // The macroblock being decoded; `addr` is its place in raster order,
+    // a pair's top macroblock a row above its bottom one in MBAFF.
     pub addr: usize,
     pub mbx: usize,
     pub mby: usize,
@@ -367,6 +392,9 @@ pub(super) fn decode_picture<T: Sample>(job: &PictureJob<T>, scratch: &mut Scrat
         height,
         stride,
         cstride,
+        pst: [stride, cstride],
+        mbaff: job.sps.mbaff && job.field.is_none(),
+        pairs: [None; 4],
         scratch,
         scales,
         finished: 0,
@@ -407,7 +435,13 @@ pub(super) fn decode_picture<T: Sample>(job: &PictureJob<T>, scratch: &mut Scrat
                 break;
             }
         }
-        let rest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.finish_rows(height)));
+        let rest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if d.mbaff {
+                d.finish_pairs(height / 2);
+            } else {
+                d.finish_rows(height);
+            }
+        }));
         if rest.is_err() {
             break;
         }
@@ -423,7 +457,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
         unsafe { &self.pic.mbs.read(at..at + 1)[0] }
     }
 
-    fn set_mbinfo(&self, addr: usize, m: MbInfo) {
+    pub fn set_mbinfo(&self, addr: usize, m: MbInfo) {
         let at = self.mb_base + addr;
         // SAFETY: This thread alone writes the picture's macroblocks; no
         // reference into them lives here.
@@ -464,8 +498,14 @@ impl<'a, T: Sample> Decoder<'a, T> {
 
     /// Macroblock width and height and the line stride of plane `p`.
     #[inline(always)]
-    fn geometry(&self, p: usize) -> (usize, usize, usize) {
-        if p == 0 { (16, 16, self.stride) } else { (self.cw, self.ch, self.cstride) }
+    pub fn geometry(&self, p: usize) -> (usize, usize, usize) {
+        if p == 0 { (16, 16, self.pst[0]) } else { (self.cw, self.ch, self.pst[1]) }
+    }
+
+    /// Samples from one line of the macroblock to the next in plane `p`.
+    #[inline(always)]
+    pub fn mb_stride(&self, p: usize) -> usize {
+        if p == 0 { self.stride } else { self.cstride }
     }
 
     /// Lines `first..end` of plane `p` of the picture decoded (of the
@@ -483,15 +523,25 @@ impl<'a, T: Sample> Decoder<'a, T> {
         unsafe { self.shared(p).write((base + first) * st..(base + end) * st) }
     }
 
-    /// The current macroblock row of plane `p`, and where the macroblock
-    /// starts across it.
+    /// The current macroblock row of plane `p` (in MBAFF the pair rows
+    /// above and of the macroblock), and where the macroblock's first
+    /// sample is in it; its lines are [`mb_stride`](Self::mb_stride) apart.
     ///
     /// # Safety
     ///
-    /// No other slice of the row lives while this one does.
+    /// No other slice of the rows lives while this one does.
     #[allow(clippy::mut_from_ref)]
     unsafe fn row_mut(&self, p: usize) -> (&'a mut [T], usize) {
-        let (mw, mh, _) = self.geometry(p);
+        let (mw, mh, st) = self.geometry(p);
+        if self.mbaff {
+            let (pair, b) = (self.mby >> 1, self.mby & 1);
+            let first = pair.saturating_sub(1) * 2 * mh;
+            let line = pair * 2 * mh + if self.field { b } else { mh * b };
+            // SAFETY: The pair rows are not published (see `finish_pairs`);
+            // the caller keeps other slices of them away.
+            let rows = unsafe { self.lines_mut(p, first, (pair + 1) * 2 * mh) };
+            return (rows, (line - first) * st + self.mbx * mw);
+        }
         // SAFETY: The current row is not published; the caller keeps other
         // slices of it away.
         let rows = unsafe { self.lines_mut(p, self.mby * mh, (self.mby + 1) * mh) };
@@ -508,7 +558,8 @@ impl<'a, T: Sample> Decoder<'a, T> {
         let h = &job.header;
         let pps = &*self.job.pps;
         let total = self.width * self.height;
-        let mut addr = h.first_mb as usize;
+        // In MBAFF frames slices start at a pair.
+        let mut addr = h.first_mb as usize * (1 + self.mbaff as usize);
         if addr >= total {
             return;
         }
@@ -525,6 +576,16 @@ impl<'a, T: Sample> Decoder<'a, T> {
         *self.mb = Mb::default();
         let start = h.header_bits as usize - 8;
         let data = &job.data[1..];
+        if self.mbaff {
+            let _ = if pps.cabac {
+                let init = if state.kind == h264::I { 0 } else { 1 + h.cabac_init_idc as usize };
+                let mut c = Cabac::new(&data[..data.len() - PADDING], start.div_ceil(8), init, qp);
+                self.mbaff_cabac(&state, &mut c, addr)
+            } else {
+                self.mbaff_cavlc(&state, &mut Reader::new(data, start), addr)
+            };
+            return;
+        }
         let result = if pps.cabac {
             let mut pos = start;
             // cabac_alignment_one_bit
@@ -600,6 +661,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
             implicit: None,
             dist_scale: Vec::new(),
             col_map: Vec::new(),
+            fields: Vec::new(),
         };
         let lists_used = if kind == h264::B { 2 } else if kind == h264::P { 1 } else { 0 };
         for l in 0..lists_used {
@@ -620,30 +682,56 @@ impl<'a, T: Sample> Decoder<'a, T> {
                 }
             }
             s.explicit = Some((e, w.luma_log2_denom, w.chroma_log2_denom));
-        } else if kind == h264::B && pps.weighted_bipred_idc == 2 {
+        }
+        let implicit = s.explicit.is_none() && kind == h264::B && pps.weighted_bipred_idc == 2;
+        // Implicit weights and DistScaleFactors of lists as seen from order
+        // count `poc`.
+        let weights = |poc: i32, lists: &[Vec<RefPic<T>>; 2]| {
             let mut t = Vec::with_capacity(lists[0].len() * lists[1].len());
             for r0 in &lists[0] {
                 for r1 in &lists[1] {
-                    t.push(implicit_weights(self.job.poc, r0, r1));
+                    t.push(implicit_weights(poc, r0, r1));
                 }
             }
-            s.implicit = Some(t);
+            t
+        };
+        let dist_scale = |poc: i32, lists: &[Vec<RefPic<T>>; 2]| {
+            let p1 = &lists[1][0];
+            let scale = |r0: &RefPic<T>| {
+                let td = (p1.poc - r0.poc).clamp(-128, 127);
+                if r0.long || td == 0 {
+                    return None;
+                }
+                let tb = (poc - r0.poc).clamp(-128, 127);
+                let tx = (16384 + (td / 2).abs()) / td;
+                Some(((tb * tx + 32) >> 6).clamp(-1024, 1023))
+            };
+            lists[0].iter().map(scale).collect::<Vec<_>>()
+        };
+        if implicit {
+            s.implicit = Some(weights(self.job.poc, lists));
         }
         if kind == h264::B {
-            let p1 = &lists[1][0];
-            for r0 in &lists[0] {
-                let td = (p1.poc - r0.poc).clamp(-128, 127);
-                s.dist_scale.push(if r0.long || td == 0 {
-                    None
-                } else {
-                    let tb = (self.job.poc - r0.poc).clamp(-128, 127);
-                    let tx = (16384 + (td / 2).abs()) / td;
-                    Some(((tb * tx + 32) >> 6).clamp(-1024, 1023))
-                });
-            }
+            s.dist_scale = dist_scale(self.job.poc, lists);
             for (i, r0) in lists[0].iter().enumerate().rev() {
                 s.col_map.retain(|&(key, _)| key != r0.key);
                 s.col_map.push((r0.key, i as i8));
+            }
+        }
+        if self.mbaff {
+            for (b, &poc) in self.job.pocs.iter().enumerate() {
+                let field = |r: &RefPic<T>, f: usize| RefPic {
+                    pic: r.pic.clone(),
+                    field: Some(f),
+                    key: r.pic.key(Some(f)),
+                    poc: r.pocs[f],
+                    pocs: r.pocs,
+                    long: r.long,
+                };
+                let lists = [0, 1].map(|l| lists[l].iter().flat_map(|r| [field(r, b), field(r, 1 - b)]).collect::<Vec<_>>());
+                let implicit = implicit.then(|| weights(poc, &lists));
+                let dist_scale = if kind == h264::B { dist_scale(poc, &lists) } else { Vec::new() };
+                s.fields.push(FieldRefs { lists, implicit, dist_scale });
             }
         }
         Some(s)
@@ -651,9 +739,13 @@ impl<'a, T: Sample> Decoder<'a, T> {
 
     /// Sets up the macroblock at `addr`: neighbours, and the rows above
     /// finished.
-    fn start_mb(&mut self, s: &SliceState<T>, addr: usize) -> Result<()> {
+    pub fn start_mb(&mut self, s: &SliceState<T>, addr: usize) -> Result<()> {
         let (x, y) = (addr % self.width, addr / self.width);
-        self.finish_rows(y);
+        if self.mbaff {
+            self.finish_pairs((y >> 1).saturating_sub(1));
+        } else {
+            self.finish_rows(y);
+        }
         if self.mbinfo(addr).slice != NONE {
             return bad();
         }
@@ -662,12 +754,23 @@ impl<'a, T: Sample> Decoder<'a, T> {
         self.mby = y;
         let w = self.width;
         let avail = |d: &Self, ok: bool, a: usize| (ok && d.mbinfo(a).slice == s.index).then_some(a);
-        self.nbs = [
-            avail(self, x > 0, addr.wrapping_sub(1)),
-            avail(self, y > 0, addr.wrapping_sub(w)),
-            avail(self, y > 0 && x + 1 < w, addr.wrapping_sub(w).wrapping_add(1)),
-            avail(self, y > 0 && x > 0, addr.wrapping_sub(w + 1)),
-        ];
+        if self.mbaff {
+            // Neighbours come from set_field once the pair's coding is known.
+            let (top, py) = (addr - (y & 1) * w, y >> 1);
+            self.pairs = [
+                avail(self, x > 0, top.wrapping_sub(1)),
+                avail(self, py > 0, top.wrapping_sub(2 * w)),
+                avail(self, py > 0 && x + 1 < w, top.wrapping_sub(2 * w).wrapping_add(1)),
+                avail(self, py > 0 && x > 0, top.wrapping_sub(2 * w + 1)),
+            ];
+        } else {
+            self.nbs = [
+                avail(self, x > 0, addr.wrapping_sub(1)),
+                avail(self, y > 0, addr.wrapping_sub(w)),
+                avail(self, y > 0 && x + 1 < w, addr.wrapping_sub(w).wrapping_add(1)),
+                avail(self, y > 0 && x > 0, addr.wrapping_sub(w + 1)),
+            ];
+        }
         self.cur = MbInfo { slice: s.index, ..MbInfo::default() };
         self.mvd_cur = Default::default();
         self.done = 0;
@@ -684,7 +787,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
     }
 
     /// After parsing: motion, reconstruction, and the macroblock's data kept.
-    fn finish_mb(&mut self, s: &SliceState<T>) -> Result<()> {
+    pub fn finish_mb(&mut self, s: &SliceState<T>) -> Result<()> {
         let kind = self.mb.kind;
         let intra = matches!(kind, Kind::INxN | Kind::I16 | Kind::Pcm);
         if !intra {
@@ -768,6 +871,46 @@ impl<'a, T: Sample> Decoder<'a, T> {
         }
     }
 
+    /// [`finish_rows`](Self::finish_rows) for the pair rows of an MBAFF
+    /// frame above `pairs`. Intra prediction reads the pair row above the
+    /// current one as decoded, so that one is left for later.
+    pub fn finish_pairs(&mut self, pairs: usize) {
+        let planes = if self.cat == 0 { 1 } else { 3 };
+        while self.finished < pairs {
+            let r = self.finished;
+            self.conceal_row(2 * r);
+            self.conceal_row(2 * r + 1);
+            let ([stride, cs], ch) = (self.pst, self.ch);
+            // Field filtering of a top edge reaches 8 lines up.
+            let first = (r * 32).saturating_sub(8);
+            let cfirst = (r * 2 * ch).saturating_sub(8);
+            let w = self.width;
+            let base = self.mb_base;
+            // SAFETY: Pair rows from `r - 1` on are not published yet;
+            // nothing else of them is borrowed.
+            unsafe {
+                let mbs = self.pic.mbs.read(base + 2 * r * w..base + (2 * r + 2) * w);
+                let above = (r > 0).then(|| self.pic.mbs.read(base + (2 * r - 2) * w..base + 2 * r * w));
+                let chroma = |p: usize| if planes == 3 { self.lines_mut(p, cfirst, (r + 1) * 2 * ch) } else { Default::default() };
+                let mut rows = deblock::Rows {
+                    planes: [self.lines_mut(0, first, (r + 1) * 32), chroma(1), chroma(2)],
+                    top: [r * 32 - first, r * 2 * ch - cfirst],
+                    stride: [stride, cs],
+                    chroma: self.cat,
+                    shift: (self.sx, self.sy),
+                    depth: self.pic.format.depth,
+                    field: false,
+                };
+                deblock::filter_pairs(&mut rows, w, mbs, above, &self.job.filters);
+            }
+            self.finished = r + 1;
+            if !self.pic.format.separate {
+                let done = if 2 * self.finished == self.height { self.height } else { 2 * r };
+                self.pic.publish(None, done);
+            }
+        }
+    }
+
     /// Macroblocks of row `r` no slice decoded: copied from the fallback
     /// picture, or grey.
     fn conceal_row(&mut self, r: usize) {
@@ -820,6 +963,9 @@ impl<'a, T: Sample> Decoder<'a, T> {
         if bx >= 0 && by >= 0 && bx < 4 && by < 4 {
             return Some((None, (bx + 4 * by) as usize));
         }
+        if self.mbaff {
+            return self.locate_mbaff(bx, by);
+        }
         let (n, blk) = if by < 0 {
             if bx < 0 {
                 (D, 15)
@@ -836,11 +982,23 @@ impl<'a, T: Sample> Decoder<'a, T> {
         self.nbs[n].map(|a| (Some(a), blk))
     }
 
-    /// Reference index and motion vector of the neighbouring block, for
-    /// motion vector prediction; intra macroblocks give (-1, 0).
+    /// [`locate`](Self::locate) for luma sample (`xn`, `yn`): which sample
+    /// of a block matters next to pairs coded the other way.
     #[inline(always)]
-    pub fn nb_motion(&self, list: usize, bx: i32, by: i32) -> Option<(i8, [i16; 2])> {
-        let (mb, blk) = self.locate(bx, by)?;
+    fn locate_sample(&self, xn: i32, yn: i32) -> Option<(Option<usize>, usize)> {
+        if self.mbaff && !((0..16).contains(&xn) && (0..16).contains(&yn)) {
+            let (pos, xw, ym, _) = self.neighbour(xn, yn, 16, 16)?;
+            return Some((Some(pos), xw / 4 + 4 * (ym / 4)));
+        }
+        self.locate(xn >> 2, yn >> 2)
+    }
+
+    /// Reference index and motion vector of the block with luma sample
+    /// (`xn`, `yn`), for motion vector prediction; intra macroblocks give
+    /// (-1, 0).
+    #[inline(always)]
+    pub fn nb_motion(&self, list: usize, xn: i32, yn: i32) -> Option<(i8, [i16; 2])> {
+        let (mb, blk) = self.locate_sample(xn, yn)?;
         match mb {
             None => {
                 if self.done & (1 << blk) == 0 {
@@ -853,9 +1011,25 @@ impl<'a, T: Sample> Decoder<'a, T> {
                 if m.intra() {
                     return Some((-1, [0, 0]));
                 }
-                Some((m.ref_idx[list][b8(blk)], m.mv[list][blk]))
+                let (r, mv) = (m.ref_idx[list][b8(blk)], m.mv[list][blk]);
+                // Field and frame neighbours in MBAFF frames (8-217 to 8-220).
+                if self.mbaff && r >= 0 {
+                    match (self.field, m.flags & FIELD != 0) {
+                        (true, false) => return Some((r * 2, [mv[0], mv[1] / 2])),
+                        (false, true) => return Some((r >> 1, [mv[0], mv[1].wrapping_mul(2)])),
+                        _ => {}
+                    }
+                }
+                Some((r, mv))
             }
         }
+    }
+
+    /// The reference lists of the current macroblock: of fields for field
+    /// macroblocks of MBAFF frames.
+    #[inline(always)]
+    pub fn lists<'s>(&self, s: &'s SliceState<T>) -> &'s [Vec<RefPic<T>>; 2] {
+        if self.mbaff && self.field { &s.fields[self.mby & 1].lists } else { s.lists }
     }
 
     /// 8.4.1.3: the motion vector predictor of a partition at 4x4 position
@@ -863,9 +1037,10 @@ impl<'a, T: Sample> Decoder<'a, T> {
     /// the directional cases of 16x8 and 8x16.
     #[allow(clippy::too_many_arguments)]
     pub fn mvp(&self, list: usize, x: i32, y: i32, w: i32, refi: i8, shape: u8, part: usize) -> [i16; 2] {
+        let (x, y) = (4 * x, 4 * y);
         let a = self.nb_motion(list, x - 1, y);
         let b = self.nb_motion(list, x, y - 1);
-        let c = self.nb_motion(list, x + w, y - 1).or_else(|| self.nb_motion(list, x - 1, y - 1));
+        let c = self.nb_motion(list, x + 4 * w, y - 1).or_else(|| self.nb_motion(list, x - 1, y - 1));
         let none = (-1i8, [0i16; 2]);
         let (ra, rb, rc) = (a.unwrap_or(none), b.unwrap_or(none), c.unwrap_or(none));
         match (shape, part) {
@@ -903,6 +1078,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
             }
         }
     }
+
 
     /// 8.4.1: motion vectors and reference indices of the macroblock.
     fn motion(&mut self, s: &SliceState<T>) -> Result<()> {
@@ -963,8 +1139,9 @@ impl<'a, T: Sample> Decoder<'a, T> {
                 }
             }
         }
+        let lists = self.lists(s);
         for l in 0..2 {
-            if self.cur.ref_idx[l].iter().any(|&r| r >= 0 && r as usize >= s.lists[l].len()) {
+            if self.cur.ref_idx[l].iter().any(|&r| r >= 0 && r as usize >= lists[l].len()) {
                 return bad();
             }
         }
@@ -981,7 +1158,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
         for (l, r) in refs.iter_mut().enumerate() {
             let a = self.nb_motion(l, -1, 0).map_or(-1, |n| n.0);
             let b = self.nb_motion(l, 0, -1).map_or(-1, |n| n.0);
-            let c = self.nb_motion(l, 4, -1).or_else(|| self.nb_motion(l, -1, -1)).map_or(-1, |n| n.0);
+            let c = self.nb_motion(l, 16, -1).or_else(|| self.nb_motion(l, -1, -1)).map_or(-1, |n| n.0);
             let min_positive = |x: i8, y: i8| if x >= 0 && y >= 0 { x.min(y) } else { x.max(y) };
             *r = min_positive(a, min_positive(b, c));
         }
@@ -1008,34 +1185,47 @@ impl<'a, T: Sample> Decoder<'a, T> {
             Some((refs, mvs)) => (0..2).any(|l| refs[l] == 0 && mvs[l] != [0, 0]),
             None => true,
         };
-        // colPic (8.4.1.2.1): a field of it when its fields are stored
-        // apart, the one nearer in order for a frame.
+        // The parity of a field macroblock of a frame, and of the field of
+        // colPic nearer in order for a frame macroblock.
+        let mbaff_field = self.mbaff && self.field;
+        let parity = self.parity.unwrap_or(self.mby & 1);
+        let nearer = || {
+            let poc = self.job.poc;
+            if (r1.pocs[0] - poc).abs() < (r1.pocs[1] - poc).abs() { 0 } else { 1 }
+        };
+        // colPic (8.4.1.2.1): a field of it when its fields are stored apart.
         let col_field = match (col.fields, self.parity) {
             (false, _) => None,
             (true, Some(_)) => r1.field,
-            (true, None) => {
-                let poc = self.job.poc;
-                Some(if (r1.pocs[0] - poc).abs() < (r1.pocs[1] - poc).abs() { 0 } else { 1 })
-            }
+            (true, None) => Some(if mbaff_field { parity } else { nearer() }),
         };
-        // mbAddrCol, with yM as a function of yCol, and vertMvScale: -1
-        // frame to field, 1 field to frame (Table 8-8).
-        let (w, addr) = (self.width, self.addr);
-        let y8 = qy / 2;
-        let (col_addr, scale) = match (self.parity, col_field) {
-            (Some(_), None) => (2 * w * (addr / w) + addr % w + w * y8, -1),
-            (None, Some(_)) => (w * (addr / (2 * w)) + addr % w, 1),
-            _ => (addr, 0),
+        // The row of mbAddrCol where colPic keeps it, and vertMvScale: -1
+        // frame to field, 1 field to frame (Table 8-8). In a frame with
+        // field macroblock pairs a pair's top macroblock is its top field's.
+        let (w, x, y8) = (self.width, self.mbx, qy / 2);
+        let field_row = if mbaff_field { self.mby >> 1 } else { self.mby };
+        let pair_field = |row: usize| {
+            // The whole pair is waited for before its coding is read.
+            col.wait(None, (row | 1) * 16 + 15);
+            col.mb(self.colour, 0, row * w + x).flags & FIELD != 0
         };
+        let (col_row, scale) = match (self.field, col_field) {
+            (true, Some(_)) => (field_row, 0),
+            (true, None) if self.job.sps.mbaff && pair_field(2 * field_row) => (2 * field_row + parity, 0),
+            (true, None) => (2 * field_row + y8, -1),
+            (false, Some(_)) => (self.mby / 2, 1),
+            (false, None) if self.job.sps.mbaff && pair_field(self.mby & !1) => ((self.mby & !1) + nearer(), 1),
+            (false, None) => (self.mby, 0),
+        };
+        let mby = self.mby;
         let y_m = |y_col: usize| match scale {
             -1 => (2 * y_col) % 16,
-            1 => 8 * ((addr / w) % 2) + 4 * (y_col / 8),
+            1 => 8 * (mby % 2) + 4 * (y_col / 8),
             _ => y_col,
         };
         let col_mb = if col_needed {
-            let row = col_addr / w;
-            col.wait(col_field, row * 16 + 15);
-            Some(*col.mb(self.colour, col_field.unwrap_or(0), col_addr))
+            col.wait(col_field, col_row * 16 + 15);
+            Some(*col.mb(self.colour, col_field.unwrap_or(0), col_row * w + x))
         } else {
             None
         };
@@ -1076,21 +1266,30 @@ impl<'a, T: Sample> Decoder<'a, T> {
                         0
                     } else {
                         let m = col_mb.unwrap();
-                        let key = col.slice_refs(col_field.unwrap_or(0), m.slice).and_then(|t| t[l].get(r as usize)).copied();
-                        // refPicCol as the current picture's lists hold it.
-                        let key = key.map(|k| match (scale, self.parity) {
-                            (-1, Some(f)) => k & !3 | (1 + f as u32),
-                            (1, _) => k & !3,
-                            _ => k,
-                        });
-                        key.and_then(|key| s.col_map.iter().find(|e| e.0 == key)).map_or(0, |e| e.1)
+                        // A field macroblock of a frame indexes fields of
+                        // the frames its slice lists.
+                        let col_fields = m.flags & FIELD != 0 && !col.fields;
+                        let at = if col_fields { r as usize >> 1 } else { r as usize };
+                        let key = col.slice_refs(col_field.unwrap_or(0), m.slice).and_then(|t| t[l].get(at)).copied();
+                        let key = key.map(|k| if col_fields { k & !3 | (1 + ((col_row & 1) ^ (r as usize & 1)) as u32) } else { k });
+                        let find = |key: u32| s.col_map.iter().find(|e| e.0 == key).map_or(0, |e| e.1);
+                        // refPicCol as the current macroblock's list holds it.
+                        match (key, scale, self.parity) {
+                            (None, ..) => 0,
+                            (Some(k), 0, _) if mbaff_field => 2 * find(k & !3) + ((k & 3) as usize != 1 + parity) as i8,
+                            (Some(k), _, _) if mbaff_field => 2 * find(k),
+                            (Some(k), -1, Some(f)) => find(k & !3 | (1 + f as u32)),
+                            (Some(k), 1, _) => find(k & !3),
+                            (Some(k), ..) => find(k),
+                        }
                     };
                     match scale {
                         -1 => mv[1] /= 2,
                         1 => mv[1] = mv[1].wrapping_mul(2),
                         _ => {}
                     }
-                    let (m0, m1) = match s.dist_scale.get(r0 as usize).copied().flatten() {
+                    let dist_scale = if mbaff_field { &s.fields[parity].dist_scale } else { &s.dist_scale };
+                    let (m0, m1) = match dist_scale.get(r0 as usize).copied().flatten() {
                         Some(dsf) => {
                             let scale = |v: i16| ((dsf * v as i32 + 128) >> 8) as i16;
                             let m0 = [scale(mv[0]), scale(mv[1])];
@@ -1143,7 +1342,8 @@ impl<'a, T: Sample> Decoder<'a, T> {
         let src = data.get(at..at + need).ok_or(Error::Bad)?;
         let mut bit = 0usize;
         for p in 0..planes {
-            let (mw, mh, st) = self.geometry(p);
+            let (mw, mh, _) = self.geometry(p);
+            let st = self.mb_stride(p);
             let bits = if p == 0 { depth[0] } else { depth[1] };
             // SAFETY: The current row is not published and nothing else borrows it.
             let (rows, x) = unsafe { self.row_mut(p) };
@@ -1184,12 +1384,16 @@ impl<'a, T: Sample> Decoder<'a, T> {
         s: &SliceState<T>,
         p: usize,
         rows: &[T],
+        origin: usize,
         bx: usize,
         by: usize,
         right_ok: bool,
     ) -> Edges<T, N, N2> {
+        if self.mbaff {
+            return self.mbaff_edges(s, p, rows, origin, bx, by, right_ok);
+        }
         let stride = self.stride;
-        let x0 = self.mbx * 16 + bx;
+        let x0 = origin + bx;
         let has_left = bx > 0 || self.intra_ok(s, A);
         let has_top = by > 0 || self.intra_ok(s, B);
         let has_corner = match (bx > 0, by > 0) {
@@ -1229,7 +1433,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
         let (rows, x) = unsafe { self.row_mut(p) };
         match self.mb.kind {
             Kind::I16 => {
-                let e = self.luma_edges::<16, 16>(s, p, rows, 0, 0, false);
+                let e = self.luma_edges::<16, 16>(s, p, rows, x, 0, 0, false);
                 let mode = self.mb.i16_mode;
                 if mode == 3 && !(e.has_top && e.has_left && e.has_corner) || mode == 0 && !e.has_top || mode == 1 && !e.has_left {
                     return bad();
@@ -1253,7 +1457,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
                     // The 8x8 above right is decoded unless it is in this
                     // macroblock's right column or below.
                     let right_ok = by == 0 || q == 2;
-                    let e = self.luma_edges::<8, 16>(s, p, rows, bx, by, right_ok && q != 3);
+                    let e = self.luma_edges::<8, 16>(s, p, rows, x, bx, by, right_ok && q != 3);
                     let mode = self.cur.intra_modes[(by / 4) * 4 + bx / 4];
                     if !mode_ok(mode, &e) {
                         return bad();
@@ -1269,7 +1473,7 @@ impl<'a, T: Sample> Decoder<'a, T> {
                     let (bx, by) = ((blk % 4) * 4, (blk / 4) * 4);
                     // Blocks whose above right neighbour comes later.
                     let right_ok = !matches!(blk, 5 | 7 | 11 | 13 | 15);
-                    let e = self.luma_edges::<4, 8>(s, p, rows, bx, by, right_ok);
+                    let e = self.luma_edges::<4, 8>(s, p, rows, x, bx, by, right_ok);
                     let mode = self.cur.intra_modes[blk];
                     if !mode_ok(mode, &e) {
                         return bad();
@@ -1346,6 +1550,10 @@ impl<'a, T: Sample> Decoder<'a, T> {
     }
 
     fn intra_chroma_sized<const H: usize>(&mut self, s: &SliceState<T>) {
+        if self.mbaff {
+            self.intra_chroma_mbaff::<H>(s);
+            return;
+        }
         let cs = self.cstride;
         let has_left = self.intra_ok(s, A);
         let has_top = self.intra_ok(s, B);
@@ -1370,6 +1578,38 @@ impl<'a, T: Sample> Decoder<'a, T> {
             intra::chroma::<T, H, 8>(self.mb.chroma_mode, &e, &mut rows[x..], cs, max);
         }
         let mode = self.mb.chroma_mode;
+        self.residual_chroma((mode == 1 || mode == 2).then(|| 2 - mode));
+    }
+
+    /// [`intra_chroma`](Self::intra_chroma) in MBAFF frames, where half
+    /// of the left samples may be of an inter macroblock that constrained
+    /// intra prediction leaves out.
+    fn intra_chroma_mbaff<const H: usize>(&mut self, s: &SliceState<T>) {
+        let (cs, max, mode) = (self.cstride, self.max[1], self.mb.chroma_mode);
+        for p in 1..3 {
+            // SAFETY: As in `intra_luma`.
+            let (rows, x) = unsafe { self.row_mut(p) };
+            let (top, corner) = self.mbaff_chroma_top(s, p, rows);
+            let (left, halves) = self.mbaff_chroma_left::<H>(s, p, rows);
+            let mut e = Edges {
+                top: top.unwrap_or_default(),
+                left,
+                corner: corner.unwrap_or_default(),
+                has_top: top.is_some(),
+                has_left: halves[0] && (halves[1] || mode == 0),
+                has_corner: corner.is_some(),
+            };
+            intra::chroma::<T, H, 8>(mode, &e, &mut rows[x..], cs, max);
+            if mode == 0 && halves[0] != halves[1] {
+                // DC of the lower blocks goes by their own left samples.
+                e.has_left = halves[1];
+                let mut lower = [T::default(); 128];
+                intra::chroma::<T, H, 8>(mode, &e, &mut lower, 8, max);
+                for y in H / 2..H {
+                    rows[x + y * cs..x + y * cs + 8].copy_from_slice(&lower[y * 8..y * 8 + 8]);
+                }
+            }
+        }
         self.residual_chroma((mode == 1 || mode == 2).then(|| 2 - mode));
     }
 
@@ -1423,16 +1663,18 @@ impl<'a, T: Sample> Decoder<'a, T> {
 
     /// The weighting of a block predicted with references `refs`.
     fn weighting(&self, s: &SliceState<T>, refs: [i8; 2], plane: usize) -> Weighting {
+        let fields = self.mbaff && self.field;
         let (log_wd, w, o) = if let Some((e, luma_log, chroma_log)) = &s.explicit {
             let log = if plane == 0 { *luma_log } else { *chroma_log };
-            let get = |l: usize| if refs[l] >= 0 { e[l][refs[l] as usize][plane] } else { (1 << log, 0) };
+            // Field macroblocks of a frame weigh both fields of a frame alike.
+            let get = |l: usize| if refs[l] >= 0 { e[l][(refs[l] >> fields as u32) as usize][plane] } else { (1 << log, 0) };
             let (w0, w1) = (get(0), get(1));
             (log, [w0.0, w1.0], [w0.1, w1.1])
-        } else if let Some(t) = &s.implicit
+        } else if let Some(t) = if fields { s.fields[self.mby & 1].implicit.as_ref() } else { s.implicit.as_ref() }
             && refs[0] >= 0
             && refs[1] >= 0
         {
-            (5, t[refs[0] as usize * s.lists[1].len() + refs[1] as usize], [0, 0])
+            (5, t[refs[0] as usize * self.lists(s)[1].len() + refs[1] as usize], [0, 0])
         } else {
             return Weighting::Default;
         };
@@ -1482,23 +1724,27 @@ impl<'a, T: Sample> Decoder<'a, T> {
         let blk = bx + 4 * by;
         let refs = [self.cur.ref_idx[0][b8(blk)], self.cur.ref_idx[1][b8(blk)]];
         let mvs = [self.cur.mv[0][blk], self.cur.mv[1][blk]];
-        let (x, y) = (self.mbx * 16 + bx * 4, self.mby * 16 + by * 4);
+        // Field macroblocks of a frame predict in field lines.
+        let fields = self.mbaff && self.field;
+        let (x, y) = (self.mbx * 16 + bx * 4, (self.mby >> fields as u32) * 16 + by * 4);
         let (w, h) = (w4 * 4, h4 * 4);
         let (sx, sy) = (self.sx, self.sy);
         let mut pred = [[T::default(); 256]; 2];
         let mut cpred = [[[T::default(); 256]; 2]; 2];
-        let ph = self.height * 16;
+        let ph = (self.height * 16) >> fields as u32;
+        let parity = if fields { Some(self.mby & 1) } else { self.parity };
+        let lists = self.lists(s);
         let cat = self.cat;
         for l in 0..2 {
             if refs[l] < 0 {
                 continue;
             }
-            let r = &s.lists[l][refs[l] as usize];
+            let r = &lists[l][refs[l] as usize];
             let mv = mvs[l];
             let my = mv[1] as i32;
             // 4:2:0 chroma of a field from the other field sits a quarter
             // line off (Table 8-10).
-            let cmy = match (cat, self.parity, r.field) {
+            let cmy = match (cat, parity, r.field) {
                 (1, Some(1), Some(0)) => my + 2,
                 (1, Some(0), Some(1)) => my - 2,
                 _ => my,
@@ -1539,16 +1785,17 @@ impl<'a, T: Sample> Decoder<'a, T> {
         }
         let stride = self.stride;
         // SAFETY: As in `intra_luma`.
-        let (rows, _) = unsafe { self.row_mut(0) };
+        let (rows, origin) = unsafe { self.row_mut(0) };
         let wt = self.weighting(s, refs, 0);
-        inter::combine(pick(&pred, refs, 0), pick(&pred, refs, 1), wt, w, h, &mut rows[by * 4 * stride + x..], stride, self.max[0]);
+        let at = origin + by * 4 * stride + bx * 4;
+        inter::combine(pick(&pred, refs, 0), pick(&pred, refs, 1), wt, w, h, &mut rows[at..], stride, self.max[0]);
         if cat != 0 {
             let cs = self.cstride;
             let (cw, ch) = (w >> sx, h >> sy);
-            let at = ((by * 4) >> sy) * cs + (x >> sx);
             for (p, cpred) in cpred.iter().enumerate() {
                 // SAFETY: As in `intra_luma`.
-                let (rows, _) = unsafe { self.row_mut(1 + p) };
+                let (rows, origin) = unsafe { self.row_mut(1 + p) };
+                let at = origin + ((by * 4) >> sy) * cs + ((bx * 4) >> sx);
                 let wt = self.weighting(s, refs, 1 + p);
                 inter::combine(pick(cpred, refs, 0), pick(cpred, refs, 1), wt, cw, ch, &mut rows[at..], cs, self.max[1]);
             }
@@ -1686,8 +1933,8 @@ impl<'a, T: Sample> Decoder<'a, T> {
         for i in 0..count {
             let blk = if t8 { [0, 2, 8, 10][i] } else { BLK[i] };
             let (bx, by) = ((blk % 4) as i32, (blk / 4) as i32);
-            let mode_of = |d: &Self, x: i32, y: i32| -> Option<u8> {
-                let (mb, b) = d.locate(x, y)?;
+            let mode_of = |d: &Self, left: bool| -> Option<u8> {
+                let (mb, b) = if left { d.locate(bx - 1, by)? } else { d.locate(bx, by - 1)? };
                 match mb {
                     None => Some(d.cur.intra_modes[b]),
                     Some(a) => {
@@ -1695,11 +1942,22 @@ impl<'a, T: Sample> Decoder<'a, T> {
                         if s.constrained_intra && !m.intra() {
                             return None;
                         }
+                        // An 8x8 block takes the 4x4 block at the right
+                        // (left neighbour) or bottom (above) of the
+                        // neighbouring 8x8, wherever its edge meets it; the
+                        // bottom right for the lower left 8x8 of a frame
+                        // macroblock next to a field pair (8-72).
+                        let b = match (t8, left) {
+                            (true, true) if i == 2 && d.mbaff && !d.field && m.flags & FIELD != 0 => b | 5,
+                            (true, true) => b & !4 | 1,
+                            (true, false) => b & !1 | 4,
+                            _ => b,
+                        };
                         Some(if m.flags & INTRA_NXN != 0 { m.intra_modes[b] } else { 2 })
                     }
                 }
             };
-            let pred = match (mode_of(self, bx - 1, by), mode_of(self, bx, by - 1)) {
+            let pred = match (mode_of(self, true), mode_of(self, false)) {
                 (Some(a), Some(b)) => a.min(b),
                 _ => 2,
             };
@@ -1844,6 +2102,8 @@ impl<T: Sample> Decoder<'_, T> {
         let used = |d: &Self, p: usize, l: usize| d.mb.preds[p] & (1 << l) != 0 && !(split && d.mb.subs[p] == SDIRECT);
         for l in 0..2 {
             let max = s.header.num_ref_idx_minus1[l];
+            // Field macroblocks of a frame index fields, two a frame.
+            let max = if self.mbaff && self.field { 2 * max + 1 } else { max };
             for (p, &(x, y, w, h)) in parts.iter().enumerate() {
                 if !used(self, p, l) {
                     continue;
@@ -1853,7 +2113,8 @@ impl<T: Sample> Decoder<'_, T> {
                 if r > 0 {
                     for by in (y..y + h).step_by(2) {
                         for bx in (x..x + w).step_by(2) {
-                            self.cur.ref_ctx[l] |= 1 << b8(bx + 4 * by);
+                            let b = b8(bx + 4 * by);
+                            self.cur.ref_ctx[l] |= 1 << b | ((r > 1) as u8) << (b + 4);
                         }
                     }
                 }
@@ -1870,7 +2131,7 @@ impl<T: Sample> Decoder<'_, T> {
                     let (bx, by) = (x + sx, y + sy);
                     let mvd = e.mvd(self, l, bx, by)?;
                     self.mb.mvd[l][if split { p * 4 + k } else { p }] = mvd;
-                    let abs = [mvd[0].unsigned_abs().min(64) as u8, mvd[1].unsigned_abs().min(64) as u8];
+                    let abs = [mvd[0].unsigned_abs().min(255) as u8, mvd[1].unsigned_abs().min(255) as u8];
                     for yy in by..by + sh {
                         for xx in bx..bx + sw {
                             self.mvd_cur[l][xx + 4 * yy] = abs;

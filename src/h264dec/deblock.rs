@@ -1,7 +1,7 @@
 //! The deblocking filter (8.7) for frame and field pictures, one
 //! macroblock row at a time.
 
-use super::picture::{MbInfo, Sample, CONCEALED, INTRA, TRANSFORM_8X8};
+use super::picture::{MbInfo, Sample, CONCEALED, FIELD, INTRA, TRANSFORM_8X8};
 use super::tables::{qp_chroma, ALPHA, BETA, TC0};
 
 /// What deblocking needs of a slice.
@@ -37,16 +37,26 @@ const NO_REF: u32 = u32::MAX;
 
 /// Picture ids of the references of each 8x8 block of `mb`, per list.
 fn ref_ids(mb: &MbInfo, slices: &[SliceFilter]) -> [[u32; 2]; 4] {
+    ref_ids_of(mb, None, slices)
+}
+
+/// [`ref_ids`] of a macroblock of an MBAFF frame: field macroblocks, of
+/// parity `parity`, reference a field of each frame their slice lists.
+fn ref_ids_of(mb: &MbInfo, parity: Option<usize>, slices: &[SliceFilter]) -> [[u32; 2]; 4] {
     let s = &slices[mb.slice as usize];
     let mut ids = [[NO_REF; 2]; 4];
     if mb.flags & INTRA != 0 {
         return ids;
     }
+    let field = parity.filter(|_| mb.flags & FIELD != 0);
     for (b8, id) in ids.iter_mut().enumerate() {
         for (l, v) in id.iter_mut().enumerate() {
             let r = mb.ref_idx[l][b8];
             if r >= 0 {
-                *v = s.refs[l].get(r as usize).copied().unwrap_or(NO_REF - 1);
+                *v = match field {
+                    None => s.refs[l].get(r as usize).copied().unwrap_or(NO_REF - 1),
+                    Some(f) => s.refs[l].get(r as usize >> 1).map_or(NO_REF - 1, |k| k & !3 | (1 + (f ^ (r as usize & 1)) as u32)),
+                };
             }
         }
     }
@@ -312,6 +322,241 @@ pub(super) fn filter_row<T: Sample>(rows: &mut Rows<T>, width: usize, row: &[MbI
                     }
                 }
             }
+        }
+    }
+}
+
+/// Deblocks pair row of an MBAFF frame, macroblock by macroblock in
+/// decoding order (8.7): `mbs` holds the top macroblocks of its pairs then
+/// the bottom ones, `above` those of the pair row above. `rows.top` is the
+/// pair row's first line, at least 8 lines into the slices.
+pub(super) fn filter_pairs<T: Sample>(rows: &mut Rows<T>, width: usize, mbs: &[MbInfo], above: Option<&[MbInfo]>, slices: &[SliceFilter]) {
+    for x in 0..width {
+        for b in 0..2 {
+            filter_mbaff_mb(rows, width, mbs, above, slices, x, b);
+        }
+    }
+}
+
+/// One horizontal macroblock edge: the macroblock above, where the first
+/// q0 sample is, and the strengths of the four 4-column segments.
+struct Top<'a> {
+    p: &'a MbInfo,
+    /// Line of q0 below the macroblock's first line.
+    line: usize,
+    /// Lines from one sample to the next across the edge: 1 or 2.
+    across: usize,
+    bs: [u8; 4],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_mbaff_mb<T: Sample>(
+    rows: &mut Rows<T>,
+    w: usize,
+    mbs: &[MbInfo],
+    above: Option<&[MbInfo]>,
+    slices: &[SliceFilter],
+    x: usize,
+    b: usize,
+) {
+    let q = &mbs[b * w + x];
+    if q.flags & CONCEALED != 0 || q.slice as usize >= slices.len() {
+        return;
+    }
+    let s = &slices[q.slice as usize];
+    if s.disable == 1 {
+        return;
+    }
+    let [stride, cstride] = rows.stride;
+    let cat = rows.chroma;
+    let (sx, sy) = rows.shift;
+    let (cw, ch) = (16 >> sx, 16 >> sy);
+    let maxes = rows.depth.map(|d| (1 << d) - 1);
+    let usable = |p: &MbInfo| p.flags & CONCEALED == 0 && (s.disable != 2 || p.slice == q.slice);
+    let field = |m: &MbInfo| m.flags & FIELD != 0;
+    let qf = field(q);
+    let ylim = if qf { 2 } else { 4 };
+    let t8 = q.flags & TRANSFORM_8X8 != 0;
+    let intra = |m: &MbInfo| m.flags & INTRA != 0;
+    let qids = ref_ids_of(q, Some(b), slices);
+    // Lines of the macroblock are `k` picture lines apart.
+    let k = 1 + qf as usize;
+    let line = rows.top[0] + if qf { b } else { 16 * b };
+    let cline = rows.top[1] + if qf { b } else { ch * b };
+    let origin = line * stride + x * 16;
+    let corigin = cline * cstride + x * cw;
+
+    // Vertical edges, luma line by line: the left edge's macroblock on the
+    // other side of each line, and strengths.
+    let left = (x > 0).then(|| [&mbs[x - 1], &mbs[w + x - 1]]).filter(|l| usable(l[0]));
+    let mut vbs = [[0u8; 16]; 4];
+    let mut left_p = [0usize; 16];
+    if let Some(l) = left {
+        let lf = field(l[0]);
+        let lids = [0, 1].map(|i| ref_ids_of(l[i], Some(i), slices));
+        for (kk, bs) in vbs[0].iter_mut().enumerate() {
+            // The line in the pair, and where the left pair has it.
+            let pl = if qf { 2 * kk + b } else { 16 * b + kk };
+            let (pm, py) = if lf { (pl % 2, pl / 2) } else { (pl / 16, pl % 16) };
+            left_p[kk] = pm;
+            let p = l[pm];
+            let (bp, bq) = (3 + 4 * (py / 4), 4 * (kk / 4));
+            *bs = if lf == qf {
+                strength(p, &lids[pm], bp, q, &qids, bq, true, ylim)
+            } else if intra(p) || intra(q) {
+                4
+            } else if (p.nonzero >> bp) & 1 != 0 || (q.nonzero >> bq) & 1 != 0 {
+                2
+            } else {
+                1
+            };
+        }
+    }
+    for (e, line) in vbs.iter_mut().enumerate().skip(1) {
+        if e & 1 == 1 && t8 {
+            continue;
+        }
+        for kk in (0..16).step_by(4) {
+            let bs = if intra(q) { 3 } else { strength(q, &qids, kk + e - 1, q, &qids, kk + e, false, ylim) };
+            line[kk..kk + 4].fill(bs);
+        }
+    }
+    // Horizontal macroblock edges: a frame macroblock under a field pair
+    // filters its top edge twice, a field each (8.7, c).
+    let mut tops: [Option<Top>; 2] = [None, None];
+    let pair_above = above.map(|a| [&a[x], &a[w + x]]).filter(|a| usable(a[0]));
+    let mixed_bs = |p: &MbInfo, k4: usize| {
+        if intra(p) || intra(q) {
+            3
+        } else if (p.nonzero >> (12 + k4)) & 1 != 0 || (q.nonzero >> k4) & 1 != 0 {
+            2
+        } else {
+            1
+        }
+    };
+    let plain = |p: &MbInfo, pids: &[[u32; 2]; 4], strong: bool| {
+        std::array::from_fn(|k4| strength(p, pids, 12 + k4, q, &qids, k4, strong, ylim))
+    };
+    if !qf && b == 1 {
+        let p = &mbs[x];
+        let pids = ref_ids_of(p, Some(0), slices);
+        tops[0] = Some(Top { p, line: 0, across: 1, bs: plain(p, &pids, true) });
+    } else if let Some(a) = pair_above {
+        let af = field(a[0]);
+        match (qf, af) {
+            (false, false) => {
+                let pids = ref_ids_of(a[1], Some(1), slices);
+                tops[0] = Some(Top { p: a[1], line: 0, across: 1, bs: plain(a[1], &pids, true) });
+            }
+            (false, true) => {
+                for (ye, t) in tops.iter_mut().enumerate() {
+                    *t = Some(Top { p: a[ye], line: ye, across: 2, bs: std::array::from_fn(|k4| mixed_bs(a[ye], k4)) });
+                }
+            }
+            (true, true) => {
+                let pids = ref_ids_of(a[b], Some(b), slices);
+                tops[0] = Some(Top { p: a[b], line: 0, across: 2, bs: plain(a[b], &pids, false) });
+            }
+            (true, false) => {
+                tops[0] = Some(Top { p: a[1], line: 0, across: 2, bs: std::array::from_fn(|k4| mixed_bs(a[1], k4)) });
+            }
+        }
+    }
+    let mut hbs = [[0u8; 4]; 4];
+    for (e, bs) in hbs.iter_mut().enumerate().skip(1) {
+        if e & 1 == 1 && t8 && cat != 2 {
+            continue;
+        }
+        *bs = if intra(q) { [3; 4] } else { std::array::from_fn(|k4| strength(q, &qids, (e - 1) * 4 + k4, q, &qids, e * 4 + k4, false, ylim)) };
+    }
+
+    // Luma.
+    let qy = q.qp as i32;
+    let lim = |p: &MbInfo| thresholds((p.qp as i32 + qy + 1) >> 1, s, rows.depth[0]);
+    let luma = &mut *rows.planes[0];
+    if let Some(l) = left {
+        for (kk, &bs) in vbs[0].iter().enumerate() {
+            if bs != 0 {
+                edge(luma, origin + kk * k * stride, 1, 0, 1, &[bs; 4], 0, lim(l[left_p[kk]]), false, maxes[0]);
+            }
+        }
+    }
+    for (e, bs) in vbs.iter().enumerate().skip(1) {
+        if (e & 1 == 1 && t8) || bs.iter().all(|&v| v == 0) {
+            continue;
+        }
+        let bs4 = [bs[0], bs[4], bs[8], bs[12]];
+        edge(luma, origin + e * 4, 1, k * stride, 16, &bs4, 2, lim(q), false, maxes[0]);
+    }
+    for t in tops.iter().flatten() {
+        if t.bs != [0; 4] {
+            edge(luma, origin + t.line * stride, t.across * stride, 1, 16, &t.bs, 2, lim(t.p), false, maxes[0]);
+        }
+    }
+    for (e, bs) in hbs.iter().enumerate().skip(1) {
+        if (e & 1 == 1 && t8) || *bs == [0; 4] {
+            continue;
+        }
+        edge(luma, origin + e * 4 * k * stride, k * stride, 1, 16, bs, 2, lim(q), false, maxes[0]);
+    }
+    if cat == 0 {
+        return;
+    }
+
+    // Chroma, with the strengths of the luma lines and columns they sit on.
+    let filtered = |c: usize| match c {
+        0 => true,
+        4 => cat != 3 || !t8,
+        8 => cat == 3,
+        _ => cat == 3 && !t8,
+    };
+    let filtered_h = |c: usize| match c {
+        0 => true,
+        4 => cat != 3 || !t8,
+        8 => cat != 1,
+        _ => cat == 2 || (cat == 3 && !t8),
+    };
+    // The luma line of chroma line `yc`, in the same field.
+    let luma_line = |yc: usize| if ch == 16 { yc } else if qf { 2 * yc } else { 4 * (yc / 2) + yc % 2 };
+    let style = cat != 3;
+    for (plane, buf) in rows.planes[1..].iter_mut().enumerate() {
+        let buf = &mut **buf;
+        let qc = |m: &MbInfo| qp_chroma((m.qp as i32 + s.chroma_offset[plane]).clamp(-6 * (rows.depth[1] as i32 - 8), 51));
+        let clim = |p: &MbInfo| thresholds((qc(p) + qc(q) + 1) >> 1, s, rows.depth[1]);
+        for c in (0..cw).step_by(4) {
+            if !filtered(c) {
+                continue;
+            }
+            let e = (c << sx) / 4;
+            for yc in 0..ch {
+                let l = luma_line(yc);
+                let bs = vbs[e][l];
+                if bs == 0 {
+                    continue;
+                }
+                let p = match (c, left) {
+                    (0, Some(lp)) => lp[left_p[l]],
+                    (0, None) => continue,
+                    _ => q,
+                };
+                edge(buf, corigin + yc * k * cstride + c, 1, 0, 1, &[bs; 4], 0, clim(p), style, maxes[1]);
+            }
+        }
+        let per = 2 - sx;
+        for t in tops.iter().flatten() {
+            if t.bs != [0; 4] {
+                edge(buf, corigin + t.line * cstride, t.across * cstride, 1, cw, &t.bs, per, clim(t.p), style, maxes[1]);
+            }
+        }
+        for c in (4..ch).step_by(4) {
+            if !filtered_h(c) {
+                continue;
+            }
+            let e = (c << sy) / 4;
+            if hbs[e] == [0; 4] {
+                continue;
+            }
+            edge(buf, corigin + c * k * cstride, k * cstride, 1, cw, &hbs[e], per, clim(q), style, maxes[1]);
         }
     }
 }

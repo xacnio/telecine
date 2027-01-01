@@ -95,7 +95,7 @@ pub(crate) trait Backend: Send {
     fn reset(&mut self);
     fn receive(&mut self) -> Option<DecodedFrame>;
     /// Whether interlaced pictures come out deinterlaced; only the CPU's
-    /// MPEG-2 decoder does it.
+    /// H.264 and MPEG-2 decoders do it.
     fn set_deinterlace(&mut self, _on: bool) {}
 }
 
@@ -218,6 +218,9 @@ impl Backend for crate::h264dec::H264Decoder {
     fn receive(&mut self) -> Option<DecodedFrame> {
         crate::h264dec::H264Decoder::receive(self).map(packed)
     }
+    fn set_deinterlace(&mut self, on: bool) {
+        crate::h264dec::H264Decoder::set_deinterlace(self, on)
+    }
 }
 
 impl Backend for crate::vp8dec::Vp8Decoder {
@@ -295,7 +298,7 @@ struct Trial {
 /// Video decoding with the system's GPU decoder, NVDEC or VA-API on Linux
 /// and VideoToolbox on macOS, or on the CPU: H.264, HEVC (Main and Main 10),
 /// VP9 and AV1, 4:2:0, and VP8 and MPEG-1/MPEG-2 on the CPU. Interlaced
-/// MPEG-2 comes out deinterlaced unless
+/// H.264 and MPEG-2 the CPU decodes come out deinterlaced unless
 /// [`set_deinterlace`](Self::set_deinterlace) says otherwise.
 ///
 /// Feed it access units, or VP8, VP9 and AV1 frames as their containers hold
@@ -448,8 +451,8 @@ impl VideoDecoder {
         self.active
     }
 
-    /// Whether interlaced MPEG-2 pictures come out deinterlaced, one
-    /// picture a frame (the default), or as their two fields woven
+    /// Whether interlaced H.264 and MPEG-2 pictures come out deinterlaced,
+    /// one picture a frame (the default), or as their two fields woven
     /// together, marked [`interlaced`](DecodedFrame::interlaced).
     pub fn set_deinterlace(&mut self, on: bool) {
         self.deinterlace = on;

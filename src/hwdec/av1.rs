@@ -46,6 +46,7 @@ fn shown(sequence: &Sequence, width: u32, height: u32) -> Shown {
         area: (0, 0, width.next_multiple_of(2), height.next_multiple_of(2)),
         signal: sequence.signal,
         bit_depth: sequence.bit_depth,
+        ..Shown::default()
     }
 }
 

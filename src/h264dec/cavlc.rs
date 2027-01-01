@@ -132,42 +132,55 @@ impl<T: Sample> Decoder<'_, T> {
     /// The predicted coefficient count of 4:2:0 or 4:2:2 chroma AC block
     /// `blk` of plane `p` (0 Cb, 1 Cr); blocks sit two to a row.
     fn nc_chroma(&self, p: usize, blk: usize) -> i32 {
-        let (bx, by) = (blk % 2, blk / 2);
-        let last_row = 2 * (self.ch / 4 - 1);
-        let total = |mb: Option<usize>, b: usize| -> i32 {
+        let total = |left: bool| {
+            let (mb, b) = self.chroma_nb(blk, left)?;
             let at = 16 * (1 + p) + b;
-            match mb {
+            Some(match mb {
                 None => self.cur.totals[at] as i32,
                 Some(a) => self.mbinfo(a).totals[at] as i32,
-            }
+            })
         };
-        let a = if bx > 0 { Some(total(None, blk - 1)) } else { self.nbs[A].map(|m| total(Some(m), blk + 1)) };
-        let b = if by > 0 { Some(total(None, blk - 2)) } else { self.nbs[B].map(|m| total(Some(m), blk + last_row)) };
-        average(a, b)
+        average(total(true), total(false))
     }
 
     /// One macroblock, or one skipped by a run. Returns whether the slice
     /// goes on.
     pub(super) fn cavlc_mb(&mut self, s: &SliceState<T>, r: &mut Reader, skip_run: &mut Option<u32>) -> Result<bool> {
-        if s.kind != h264::I {
-            let run = match *skip_run {
-                Some(n) => n,
-                None => {
-                    let n = r.ue();
-                    if n as usize > self.width * self.height {
-                        return bad();
-                    }
-                    n
-                }
-            };
-            if run > 0 {
-                *skip_run = Some(run - 1);
-                self.mb.kind = if s.kind == h264::B { Kind::BSkip } else { Kind::PSkip };
-                self.last_dqp = false;
-                return Ok(run > 1 || r.more_rbsp_data());
-            }
-            *skip_run = None;
+        if self.cavlc_skipped(s, r, skip_run)? {
+            self.mb.kind = if s.kind == h264::B { Kind::BSkip } else { Kind::PSkip };
+            self.last_dqp = false;
+            return Ok(skip_run.is_some_and(|n| n > 0) || r.more_rbsp_data());
         }
+        self.cavlc_layer(s, r)
+    }
+
+    /// Whether a run of skipped macroblocks covers this one, reading
+    /// mb_skip_run when one is due.
+    pub(super) fn cavlc_skipped(&self, s: &SliceState<T>, r: &mut Reader, skip_run: &mut Option<u32>) -> Result<bool> {
+        if s.kind == h264::I {
+            return Ok(false);
+        }
+        let run = match *skip_run {
+            Some(n) => n,
+            None => {
+                let n = r.ue();
+                if n as usize > self.width * self.height {
+                    return bad();
+                }
+                n
+            }
+        };
+        if run > 0 {
+            *skip_run = Some(run - 1);
+            return Ok(true);
+        }
+        *skip_run = None;
+        Ok(false)
+    }
+
+    /// A macroblock not skipped, from mb_type on. Returns whether the
+    /// slice goes on.
+    pub(super) fn cavlc_layer(&mut self, s: &SliceState<T>, r: &mut Reader) -> Result<bool> {
         let t = r.ue();
         self.set_type(s, t)?;
         let kind = self.mb.kind;

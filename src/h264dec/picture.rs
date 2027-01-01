@@ -70,6 +70,8 @@ pub(super) trait Sample: Copy + Default + PartialEq + Send + Sync + std::fmt::De
     fn clip(v: i32, max: i32) -> Self;
     /// A value known to fit.
     fn of(v: i32) -> Self;
+    /// The samples as bytes, when they are bytes.
+    fn bytes(s: &[Self]) -> Option<&[u8]>;
     fn wrap(pic: Arc<Picture<Self>>) -> AnyPic;
     fn get(pic: &AnyPic) -> Option<&Arc<Picture<Self>>>;
 }
@@ -116,6 +118,10 @@ impl Sample for u8 {
     fn of(v: i32) -> Self {
         v as u8
     }
+    #[inline(always)]
+    fn bytes(s: &[Self]) -> Option<&[u8]> {
+        Some(s)
+    }
     fn wrap(pic: Arc<Picture<Self>>) -> AnyPic {
         AnyPic::Narrow(pic)
     }
@@ -140,6 +146,10 @@ impl Sample for u16 {
     #[inline(always)]
     fn of(v: i32) -> Self {
         v as u16
+    }
+    #[inline(always)]
+    fn bytes(_: &[Self]) -> Option<&[u8]> {
+        None
     }
     fn wrap(pic: Arc<Picture<Self>>) -> AnyPic {
         AnyPic::Wide(pic)
@@ -222,7 +232,7 @@ pub(super) struct MbInfo {
     pub qp: i8,
     pub chroma_mode: u8,
     /// For CABAC: a bit for each 8x8 whose coded ref_idx in the list is
-    /// above 0.
+    /// above 0, and from bit 4 above 1.
     pub ref_ctx: [u8; 2],
     /// Intra 4x4 or 8x8 prediction modes, 4x4 blocks in raster order.
     pub intra_modes: [u8; 16],
@@ -299,7 +309,8 @@ impl MbInfo {
 /// this picture maps its reference indices through.
 pub(super) type SliceRefs = [Vec<u32>; 2];
 
-/// Field macroblock: [`MbInfo::flags`] of a macroblock of a field picture.
+/// Field macroblock: [`MbInfo::flags`] of a macroblock of a field picture
+/// or of a field pair of an MBAFF frame.
 pub(super) const FIELD: u16 = 512;
 
 pub(super) struct Picture<T> {
@@ -455,17 +466,6 @@ impl<T: Sample> Picture<T> {
             (true, Some(f)) => Plane { data: self.final_lines(p, f), bottom: None, stride, width, height: height / 2 },
             (true, None) => Plane { data: self.final_lines(p, 0), bottom: Some(self.final_lines(p, 1)), stride, width, height },
         }
-    }
-
-    /// Line `y` of plane `p` of the frame, once final.
-    pub fn line(&self, p: usize, y: usize) -> &[T] {
-        let v = self.view(p, None);
-        let (data, y) = match v.bottom {
-            Some(b) if y & 1 == 1 => (b, y >> 1),
-            Some(_) => (v.data, y >> 1),
-            None => (v.data, y),
-        };
-        &data[y * v.stride..y * v.stride + v.width]
     }
 
     /// Data of the macroblock at `addr` of colour plane `colour` (of field
