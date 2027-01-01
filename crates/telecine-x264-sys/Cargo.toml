@@ -1,6 +1,6 @@
 [package]
 name = "telecine-x264-sys"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Vendored x264 (H.264 encoder) behind a small C surface, for telecine"
