@@ -263,6 +263,9 @@ impl Mkv {
                 "S_TEXT/UTF8" => Some(SubtitleCodec::Text),
                 "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA" => Some(SubtitleCodec::Ass),
                 "S_TEXT/WEBVTT" | "D_WEBVTT/SUBTITLES" | "D_WEBVTT/CAPTIONS" => Some(SubtitleCodec::WebVtt),
+                "S_HDMV/PGS" => Some(SubtitleCodec::Pgs),
+                "S_VOBSUB" => Some(SubtitleCodec::VobSub),
+                "S_DVBSUB" => Some(SubtitleCodec::Dvb),
                 _ => None,
             };
             let kind = if let Some(codec) = video {

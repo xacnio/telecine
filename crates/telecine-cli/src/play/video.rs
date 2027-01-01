@@ -4,9 +4,9 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use telecine::{Cue, Track, TrackKind};
+use telecine::{Cue, SubtitleDecoder, SubtitlePiece, Track, TrackKind};
 
-use super::{Packets, Painter, Shared};
+use super::{Packets, Painter, Shared, Subtitle};
 use crate::{Result, HNS};
 
 /// A picture this late is skipped, unless nothing was drawn for a while.
@@ -30,9 +30,12 @@ pub fn run<P: Painter>(mut demuxer: Packets, track: Track, shared: &Shared, targ
     // The first picture after the start or a seek is drawn even when late.
     let mut first = true;
     let mut last_time: Option<i64> = None;
-    // Cues read from the chosen subtitle track, and which track that was.
+    // Cues read from the chosen subtitle track, and which track that was;
+    // or its pictures and their decoder.
     let mut cues: Vec<Cue> = Vec::new();
     let mut cue_track = None;
+    let mut pictures: Vec<Shown> = Vec::new();
+    let mut picture_decoder: Option<SubtitleDecoder> = None;
     let paused = || shared.paused.load(Ordering::SeqCst);
     let moved = |generation: u64| shared.generation.load(Ordering::SeqCst) != generation;
 
@@ -48,6 +51,8 @@ pub fn run<P: Painter>(mut demuxer: Packets, track: Track, shared: &Shared, targ
             skip_before = Some(target);
             (flushed, ended, first, last_time) = (false, false, true, None);
             cues.clear();
+            pictures.clear();
+            picture_decoder = None;
         }
         let frame = loop {
             if let Some(frame) = decoder.receive() {
@@ -77,11 +82,28 @@ pub fn run<P: Painter>(mut demuxer: Packets, track: Track, shared: &Shared, targ
                     if chosen.map(|c| c.0) != cue_track {
                         cue_track = chosen.map(|c| c.0);
                         cues.clear();
+                        pictures.clear();
+                        picture_decoder = None;
                     }
                     if let Some((id, codec)) = chosen
                         && packet.track == id
                     {
-                        keep_cue(&mut cues, &packet, codec);
+                        if codec.is_picture() {
+                            if picture_decoder.is_none() {
+                                let config = demuxer.track(id).map(|t| t.config).unwrap_or_default();
+                                picture_decoder = SubtitleDecoder::new(codec, &config).ok();
+                            }
+                            // A broken packet shows nothing.
+                            if let Some(Ok(Some(image))) = picture_decoder.as_mut().map(|d| d.decode(&packet.data, packet.pts)) {
+                                if pictures.len() > 64 {
+                                    pictures.drain(..32);
+                                }
+                                let size = (image.width, image.height);
+                                pictures.push(Shown { start: image.start, end: image.end, size, piece: image.flatten() });
+                            }
+                        } else {
+                            keep_cue(&mut cues, &packet, codec);
+                        }
                     }
                 }
                 None if !flushed => {
@@ -107,8 +129,12 @@ pub fn run<P: Painter>(mut demuxer: Packets, track: Track, shared: &Shared, targ
         {
             shared.frame_length.store(frame.time - last, Ordering::SeqCst);
         }
-        let subtitle = shared.subtitle_at(frame.time, &cues);
-        let subtitle = subtitle.as_deref();
+        let text = shared.subtitle_at(frame.time, &cues);
+        let subtitle = match (&text, picture_at(&pictures, frame.time)) {
+            (Some(text), _) => Some(Subtitle::Text(text)),
+            (None, Some(shown)) => shown.piece.as_ref().map(|piece| Subtitle::Picture { piece, size: shown.size }),
+            _ => None,
+        };
         let mut shown = false;
         let late = loop {
             if shared.quit.load(Ordering::SeqCst) || moved(generation) {
@@ -179,6 +205,48 @@ pub fn run<P: Painter>(mut demuxer: Packets, track: Track, shared: &Shared, targ
     }
 }
 
+/// A picture subtitle and when it shows.
+struct Shown {
+    start: i64,
+    end: Option<i64>,
+    size: (u32, u32),
+    piece: Option<SubtitlePiece>,
+}
+
+/// The picture subtitle showing at `time`: the last started, until it ends.
+fn picture_at(pictures: &[Shown], time: i64) -> Option<&Shown> {
+    pictures.iter().rev().find(|s| s.start <= time).filter(|s| s.end.is_none_or(|end| time < end))
+}
+
+/// Draws `piece`, made for a video of `size`, over `canvas`, a picture of
+/// `width` x `height` BGRA, scaled with it.
+#[cfg(target_os = "linux")]
+pub fn blend(canvas: &mut [u8], width: usize, height: usize, piece: &SubtitlePiece, size: (u32, u32)) {
+    let (x, y, w, h) = Subtitle::place(piece, size, (0.0, 0.0, width as f64, height as f64));
+    let (pw, ph) = (piece.picture.width as usize, piece.picture.height as usize);
+    if w < 1.0 || h < 1.0 || pw == 0 || ph == 0 {
+        return;
+    }
+    let (left, top) = (x.round().max(0.0) as usize, y.round().max(0.0) as usize);
+    let (right, bottom) = (((x + w).round() as usize).min(width), ((y + h).round() as usize).min(height));
+    for row in top..bottom {
+        let sy = (((row as f64 + 0.5 - y) / h * ph as f64) as usize).min(ph - 1);
+        let line = &mut canvas[row * width * 4..][..width * 4];
+        for col in left..right {
+            let sx = (((col as f64 + 0.5 - x) / w * pw as f64) as usize).min(pw - 1);
+            let src = &piece.picture.pixels[(sy * pw + sx) * 4..][..4];
+            let a = src[3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let dst = &mut line[col * 4..col * 4 + 3];
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = ((s as u32 * a + *d as u32 * (255 - a) + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
 /// Keeps a subtitle packet's text as a cue.
 fn keep_cue(cues: &mut Vec<Cue>, packet: &telecine::Packet, codec: telecine::SubtitleCodec) {
     let text = telecine::subtitle_text(codec, &packet.data);
@@ -221,5 +289,40 @@ mod tests {
         assert_eq!(fit(1920, 1080, 1280, 720), (0, 0, 1280, 720));
         assert_eq!(fit(1000, 1000, 1600, 800), (400, 0, 800, 800));
         assert_eq!(shown_width(720, (16, 11)), 1047);
+    }
+
+    fn piece(x: u32, y: u32, colour: [u8; 4]) -> SubtitlePiece {
+        SubtitlePiece { x, y, picture: telecine::Picture { width: 2, height: 2, pixels: colour.repeat(4) } }
+    }
+
+    #[test]
+    fn picks_the_picture_subtitle_showing() {
+        let shown = |start, end, piece| Shown { start, end, size: (100, 100), piece };
+        let pictures = [shown(10, None, Some(piece(0, 0, [0; 4]))), shown(20, Some(30), Some(piece(1, 1, [0; 4]))), shown(40, None, None)];
+        assert!(picture_at(&pictures, 5).is_none());
+        assert_eq!(picture_at(&pictures, 15).unwrap().start, 10);
+        assert_eq!(picture_at(&pictures, 25).unwrap().start, 20);
+        assert!(picture_at(&pictures, 35).is_none());
+        assert!(picture_at(&pictures, 45).unwrap().piece.is_none());
+    }
+
+    #[test]
+    fn places_picture_subtitles() {
+        // A 2x2 piece at (10, 20) of a 100x50 video on a picture 200x100 at (5, 7).
+        let p = piece(10, 20, [0; 4]);
+        assert_eq!(Subtitle::place(&p, (100, 50), (5.0, 7.0, 200.0, 100.0)), (25.0, 47.0, 4.0, 4.0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn blends_picture_subtitles() {
+        let mut canvas = vec![100u8; 8 * 4 * 4];
+        // Half see-through red at (2, 1) of a 4x2 video, drawn twice as big.
+        blend(&mut canvas, 8, 4, &piece(2, 1, [0, 0, 255, 128]), (4, 2));
+        let px = |x: usize, y: usize| &canvas[(y * 8 + x) * 4..][..3];
+        assert_eq!(px(0, 0), [100, 100, 100]);
+        assert_eq!(px(4, 2), [50, 50, 178]);
+        assert_eq!(px(7, 3), [50, 50, 178]);
+        assert_eq!(px(3, 2), [100, 100, 100]);
     }
 }

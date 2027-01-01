@@ -25,6 +25,7 @@ pub type OSStatus = i32;
 /// BGRA in memory: 32-bit little-endian words with the unused byte first.
 pub const kCGBitmapByteOrder32Little: u32 = 2 << 12;
 pub const kCGImageAlphaNoneSkipFirst: u32 = 6;
+pub const kCGImageAlphaPremultipliedFirst: u32 = 2;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {

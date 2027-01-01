@@ -11,7 +11,8 @@ use x11rb::protocol::xproto::{ConnectionExt as _, CreateGCAux, ImageFormat, Imag
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::super::video::{fit, shown_width};
+use super::super::video::{blend, fit, shown_width};
+use super::super::Subtitle;
 use super::text::Text;
 use crate::Result;
 
@@ -71,7 +72,7 @@ impl super::super::Painter for Painter {
         Ok(())
     }
 
-    fn draw(&mut self, frame: &DecodedFrame, subtitle: Option<&str>) -> Result<()> {
+    fn draw(&mut self, frame: &DecodedFrame, subtitle: Option<Subtitle<'_>>) -> Result<()> {
         let (x, y, w, h) = fit(shown_width(frame.width, frame.sample_aspect), frame.height, self.size.0, self.size.1);
         if w == 0 || h == 0 {
             return Ok(());
@@ -80,8 +81,10 @@ impl super::super::Painter for Painter {
         let len = (w * h * 4) as usize;
         let canvas = self.canvas.at_least(&self.conn, len);
         canvas.copy_from_slice(&pixels[..len]);
-        if let Some(text) = subtitle {
-            self.text.draw(canvas, w as usize, h as usize, text);
+        match subtitle {
+            Some(Subtitle::Text(text)) => self.text.draw(canvas, w as usize, h as usize, text),
+            Some(Subtitle::Picture { piece, size }) => blend(canvas, w as usize, h as usize, piece, size),
+            None => {}
         }
         if self.last != Some((x, y, w, h)) {
             // The borders around a picture of another size or place.

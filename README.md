@@ -90,7 +90,6 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 - Audio codecs other than AAC, MP3, MP2, Opus, FLAC and PCM (AC-3, E-AC-3,
   DTS, Vorbis, ALAC and others) are not decoded. The AAC encoder makes AAC-LC
   only, not HE-AAC.
-- Bitmap subtitles (PGS, VobSub, DVB) are not read; only text ones are.
 
 ## Features in detail
 
@@ -193,6 +192,7 @@ into scaled BGRA, HDR tone mapped to SDR.
 | `AudioDecoder` | Turns AAC (LC, HE-AAC and HE-AAC v2 with parametric stereo), MP3 and MP2, Opus, FLAC and PCM into f32 PCM at the rate and channel count you ask for, with decoders of its own on every system. HE-AAC and parametric stereo match the ISO conformance references to the limit of their 24-bit samples |
 | `save_audio` | Saves a track as WAV, FLAC, AAC or MP3; a track already in the target codec is copied |
 | `subtitle_text`, `parse_subtitles` | Text subtitle tracks come out as packets that `subtitle_text` reads; `parse_subtitles` reads .srt and .vtt files |
+| `SubtitleDecoder` | Turns PGS, VobSub and DVB subtitle packets into BGRA pictures placed on the video, with when they show and go |
 | `PacketRecorder` | Writes the packets you read to MP4, MOV, MKV, WebM or MPEG-TS, a replay buffer and RTMP without decoding them |
 | `Picture` | Opens, crops, turns, scales and saves pictures; formats under [Pictures](#pictures) |
 | `Animation` | Opens, crops, turns, scales and saves animated GIF, WebP, APNG and JPEG XL, keeping each frame's time and the loop count |
@@ -212,7 +212,8 @@ into scaled BGRA, HDR tone mapped to SDR.
 | FLAC | Yes | Audio tracks (`save_audio`) |
 
 Text subtitle tracks are read from Matroska (SubRip, ASS, WebVTT) and from MP4
-(timed text, WebVTT).
+(timed text, WebVTT). Picture subtitles are read from Matroska (PGS, VobSub,
+DVB) and MPEG-TS (PGS, DVB); the player shows both kinds.
 
 ### Pictures
 
@@ -431,7 +432,7 @@ It builds in third-party code under these licenses:
 software is based in part on the work of the Independent JPEG Group.
 
 The codecs written here (AAC and MP3 decoders and encoders, FLAC, H.264, VP8 and VP8L WebP, JPEG XL, JPEG,
-PNG and deflate, GIF, TIFF, BMP, HEIF) name the specifications and code they
+PNG and deflate, GIF, TIFF, BMP, HEIF, PGS, VobSub and DVB subtitles) name the specifications and code they
 follow in their source files.
 
 Noise suppression uses the `nnnoiseless` crate, a Rust port of RNNoise with

@@ -1,6 +1,7 @@
 //! Pictures in the window: turned to BGRA at the size they show, made a
 //! CGImage, and set as the contents of the view's layer on the main thread;
-//! subtitles go in a text layer over the picture's bottom.
+//! subtitles go in a text layer over the picture's bottom, or in a layer of
+//! their own where a picture subtitle is placed.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -14,15 +15,17 @@ use objc2_foundation::NSString;
 use telecine::{DecodedFrame, FrameReader, VideoCodec, VideoDecoder};
 
 use super::super::video::{fit, shown_width};
+use super::super::{premultiplied, Subtitle};
 use super::ffi::*;
 use super::View;
 use crate::Result;
 
-/// The picture's layer and the subtitles' layer over it.
+/// The picture's layer and the subtitles' layers over it.
 #[derive(Clone)]
 pub struct Layers {
     video: *mut AnyObject,
     text: *mut AnyObject,
+    picture: *mut AnyObject,
 }
 
 // SAFETY: The layers are only touched on the main thread; other threads
@@ -57,6 +60,9 @@ impl Layers {
             let _: () = msg_send![&*text, setShadowRadius: 2.0 as CGFloat];
             let _: () = msg_send![&*text, setShadowOffset: CGSize::new(0.0, 0.0)];
             let _: () = msg_send![&*text, setHidden: true];
+            let picture: Retained<AnyObject> = msg_send![class!(CALayer), layer];
+            let _: () = msg_send![&*picture, setHidden: true];
+            let _: () = msg_send![&*video, addSublayer: &*picture];
             let _: () = msg_send![&*video, addSublayer: &*text];
             let _: () = msg_send![view, setLayer: &*video];
             let _: () = msg_send![view, setWantsLayer: true];
@@ -64,7 +70,7 @@ impl Layers {
             CGColorRelease(white);
             // The view holds them as long as the window lives, which is
             // as long as the player runs.
-            Self { video: Retained::into_raw(video), text: Retained::into_raw(text) }
+            Self { video: Retained::into_raw(video), text: Retained::into_raw(text), picture: Retained::into_raw(picture) }
         }
     }
 }
@@ -74,7 +80,26 @@ struct Picture {
     image: CGImageRef,
     size: (u32, u32),
     text: Option<String>,
+    /// A picture subtitle and its place as parts of the picture's width
+    /// and height, from the top left.
+    overlay: Option<(CGImageRef, (f64, f64, f64, f64))>,
     layers: Layers,
+}
+
+impl Picture {
+    /// Lets go of the images.
+    ///
+    /// # Safety
+    /// Once, for images made by the painter.
+    unsafe fn release(&self) {
+        // SAFETY: As the caller promises.
+        unsafe {
+            CGImageRelease(self.image);
+            if let Some((overlay, _)) = self.overlay {
+                CGImageRelease(overlay);
+            }
+        }
+    }
 }
 
 // SAFETY: The image is handed over whole, released by whoever takes it.
@@ -115,7 +140,7 @@ impl super::super::Painter for Painter {
         Ok(())
     }
 
-    fn draw(&mut self, frame: &DecodedFrame, subtitle: Option<&str>) -> Result<()> {
+    fn draw(&mut self, frame: &DecodedFrame, subtitle: Option<Subtitle<'_>>) -> Result<()> {
         let (_, _, w, h) = fit(shown_width(frame.width, frame.sample_aspect), frame.height, self.size.0, self.size.1);
         if w == 0 || h == 0 {
             return Ok(());
@@ -135,11 +160,33 @@ impl super::super::Painter for Painter {
         if image.is_null() {
             return Err("CoreGraphics made no image".into());
         }
-        let picture = Picture { image, size: (w, h), text: subtitle.map(str::to_owned), layers: self.layers.clone() };
+        let text = match subtitle {
+            Some(Subtitle::Text(text)) => Some(text.to_owned()),
+            _ => None,
+        };
+        let overlay = match subtitle {
+            Some(Subtitle::Picture { piece, size }) => {
+                let pixels = premultiplied(&piece.picture.pixels);
+                let (pw, ph) = (piece.picture.width as usize, piece.picture.height as usize);
+                // SAFETY: As for the picture.
+                let overlay = unsafe {
+                    let data = CFDataCreate(std::ptr::null(), pixels.as_ptr(), pixels.len() as isize);
+                    let provider = CGDataProviderCreateWithCFData(data);
+                    CFRelease(data);
+                    let info = kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst;
+                    let image = CGImageCreate(pw, ph, 8, 32, pw * 4, self.space, info, provider, std::ptr::null(), true, 0);
+                    CGDataProviderRelease(provider);
+                    image
+                };
+                (!overlay.is_null()).then(|| (overlay, Subtitle::place(piece, size, (0.0, 0.0, 1.0, 1.0))))
+            }
+            _ => None,
+        };
+        let picture = Picture { image, size: (w, h), text, overlay, layers: self.layers.clone() };
         match LATEST.lock().unwrap().replace(picture) {
             // Not shown yet: the main thread takes the newer one instead.
             // SAFETY: Made here, released once.
-            Some(older) => unsafe { CGImageRelease(older.image) },
+            Some(older) => unsafe { older.release() },
             None => DispatchQueue::main().exec_async(show),
         }
         Ok(())
@@ -160,7 +207,7 @@ fn show() {
         // SAFETY: Core Animation and AppKit calls on the main thread, where
         // the layers live, with the types their headers give.
         unsafe {
-            let (video, text) = (&*picture.layers.video, &*picture.layers.text);
+            let (video, text, layer) = (&*picture.layers.video, &*picture.layers.text, &*picture.layers.picture);
             let _: () = msg_send![class!(CATransaction), begin];
             let _: () = msg_send![class!(CATransaction), setDisableActions: true];
             let _: () = msg_send![video, setContents: picture.image.cast::<AnyObject>().cast_const()];
@@ -193,8 +240,25 @@ fn show() {
                     let _: () = msg_send![text, setHidden: false];
                 }
             }
+            match picture.overlay {
+                None => {
+                    let _: () = msg_send![layer, setHidden: true];
+                }
+                Some((image, (x, y, w, h))) => {
+                    let bounds: CGRect = msg_send![video, bounds];
+                    let area = shown(picture.size, bounds.size);
+                    let (aw, ah) = (area.size.width, area.size.height);
+                    let place = CGRect::new(
+                        CGPoint::new(area.origin.x + x * aw, area.origin.y + (1.0 - y - h) * ah),
+                        CGSize::new(w * aw, h * ah),
+                    );
+                    let _: () = msg_send![layer, setContents: image.cast::<AnyObject>().cast_const()];
+                    let _: () = msg_send![layer, setFrame: place];
+                    let _: () = msg_send![layer, setHidden: false];
+                }
+            }
             let _: () = msg_send![class!(CATransaction), commit];
-            CGImageRelease(picture.image);
+            picture.release();
         }
     });
 }

@@ -223,6 +223,10 @@ fn subtitle_name(codec: SubtitleCodec) -> &'static str {
         SubtitleCodec::Ass => "ASS",
         SubtitleCodec::WebVtt => "WebVTT",
         SubtitleCodec::MovText => "timed text",
+        SubtitleCodec::Pgs => "PGS",
+        SubtitleCodec::VobSub => "VobSub",
+        SubtitleCodec::Dvb => "DVB",
+        _ => "other",
     }
 }
 

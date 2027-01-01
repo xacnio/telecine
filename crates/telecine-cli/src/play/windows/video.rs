@@ -3,14 +3,16 @@
 
 use std::mem::ManuallyDrop;
 
-use telecine::{DecodedFrame, VideoCodec, VideoDecoder};
+use telecine::{DecodedFrame, SubtitlePiece, VideoCodec, VideoDecoder};
 use windows::core::{w, Interface};
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
@@ -32,7 +34,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use super::super::video::{fit, shown_width};
-use super::super::Painter;
+use super::super::{premultiplied, Painter, Subtitle};
 use crate::Result;
 
 /// A device on the default GPU that decodes video, safe to share.
@@ -163,6 +165,40 @@ impl Overlay {
     }
 }
 
+impl Overlay {
+    /// Draws a picture subtitle made for a video of `size` over `picture`.
+    fn draw_picture(&self, target: &ID2D1Bitmap1, piece: &SubtitlePiece, size: (u32, u32), picture: RECT) -> Result<()> {
+        let area = (picture.left as f64, picture.top as f64, (picture.right - picture.left) as f64, (picture.bottom - picture.top) as f64);
+        let (x, y, w, h) = Subtitle::place(piece, size, area);
+        let pixels = premultiplied(&piece.picture.pixels);
+        let properties = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.,
+            dpiY: 96.,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: ManuallyDrop::new(None),
+        };
+        let place = D2D_RECT_F { left: x as f32, top: y as f32, right: (x + w) as f32, bottom: (y + h) as f32 };
+        // SAFETY: A bitmap from pixels that outlive the call, drawn on a live
+        // target that is let go after.
+        unsafe {
+            let bitmap = self.context.CreateBitmap(
+                D2D_SIZE_U { width: piece.picture.width, height: piece.picture.height },
+                Some(pixels.as_ptr().cast()),
+                piece.picture.width * 4,
+                &properties,
+            )?;
+            self.context.SetTarget(target);
+            self.context.BeginDraw();
+            self.context.DrawBitmap(&bitmap, Some(&place), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            let drawn = self.context.EndDraw(None, None);
+            self.context.SetTarget(None);
+            drawn?;
+        }
+        Ok(())
+    }
+}
+
 impl Painter for Presenter {
     /// The window's handle.
     type Target = isize;
@@ -179,7 +215,7 @@ impl Painter for Presenter {
         Presenter::resize(self, size)
     }
 
-    fn draw(&mut self, frame: &DecodedFrame, subtitle: Option<&str>) -> Result<()> {
+    fn draw(&mut self, frame: &DecodedFrame, subtitle: Option<Subtitle<'_>>) -> Result<()> {
         Presenter::draw(self, frame, subtitle)
     }
 }
@@ -223,7 +259,7 @@ impl Presenter {
         Ok(())
     }
 
-    fn draw(&mut self, frame: &DecodedFrame, subtitle: Option<&str>) -> Result<()> {
+    fn draw(&mut self, frame: &DecodedFrame, subtitle: Option<Subtitle<'_>>) -> Result<()> {
         let input = (frame.x + frame.width, frame.y + frame.height);
         if self.state.as_ref().is_none_or(|s| s.input != input || s.output != self.size) {
             self.state = None;
@@ -237,13 +273,16 @@ impl Presenter {
         blt(&self.video_device, &self.video_context, state, frame, dest)?;
         // SAFETY: Calls on the live swap chain and overlay.
         unsafe {
-            if let (Some(text), Some(overlay)) = (subtitle, &self.overlay) {
+            if let (Some(subtitle), Some(overlay)) = (subtitle, &self.overlay) {
                 if state.bitmap.is_none() {
                     state.bitmap = overlay.target(&self.swap.GetBuffer(0)?).ok();
                 }
                 // A picture without its subtitle beats none.
                 if let Some(target) = &state.bitmap {
-                    let _ = overlay.draw(target, &mut state.font, text, dest);
+                    let _ = match subtitle {
+                        Subtitle::Text(text) => overlay.draw(target, &mut state.font, text, dest),
+                        Subtitle::Picture { piece, size } => overlay.draw_picture(target, piece, size, dest),
+                    };
                 }
             }
             self.swap.Present(1, DXGI_PRESENT(0)).ok()?;

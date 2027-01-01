@@ -4,6 +4,7 @@ use crate::clock::HNS_PER_SEC;
 
 /// A subtitle format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SubtitleCodec {
     /// UTF-8 text as SubRip keeps it, with its few HTML-like tags
     /// (Matroska `S_TEXT/UTF8`).
@@ -16,6 +17,21 @@ pub enum SubtitleCodec {
     WebVtt,
     /// 3GPP timed text (MP4 `tx3g`).
     MovText,
+    /// Blu-ray presentation graphics (Matroska `S_HDMV/PGS`, MPEG-TS
+    /// stream type 0x90), pictures.
+    Pgs,
+    /// DVD subpictures (Matroska `S_VOBSUB`), pictures.
+    VobSub,
+    /// DVB subtitles (Matroska `S_DVBSUB`, MPEG-TS), pictures.
+    Dvb,
+}
+
+impl SubtitleCodec {
+    /// Whether the format carries pictures, which
+    /// [`SubtitleDecoder`](crate::SubtitleDecoder) reads, not text.
+    pub fn is_picture(self) -> bool {
+        matches!(self, Self::Pgs | Self::VobSub | Self::Dvb)
+    }
 }
 
 /// One subtitle and when it shows, in 100 ns units.
@@ -30,9 +46,11 @@ pub struct Cue {
 }
 
 /// The plain text of one subtitle packet: tags and styling left out, lines
-/// split by `\n`. Empty for a packet that clears the screen.
+/// split by `\n`. Empty for a packet that clears the screen, and for
+/// picture formats.
 pub fn subtitle_text(codec: SubtitleCodec, data: &[u8]) -> String {
     match codec {
+        SubtitleCodec::Pgs | SubtitleCodec::VobSub | SubtitleCodec::Dvb => String::new(),
         SubtitleCodec::Text => plain(&String::from_utf8_lossy(data)),
         // Matroska keeps the cue's text as it is.
         SubtitleCodec::WebVtt if !is_boxes(data) => plain(&String::from_utf8_lossy(data)),

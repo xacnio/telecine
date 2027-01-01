@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use telecine::{Cue, DecodedFrame, Demuxer, Packet, SubtitleCodec, Track, TrackKind, VideoCodec, VideoDecoder};
+use telecine::{Cue, DecodedFrame, Demuxer, Packet, SubtitleCodec, SubtitlePiece, Track, TrackKind, VideoCodec, VideoDecoder};
 
 use crate::{Result, HNS};
 
@@ -106,6 +106,36 @@ pub(crate) trait Screen: Sized {
     fn close(&mut self);
 }
 
+/// What shows over a picture.
+#[derive(Clone, Copy)]
+pub(crate) enum Subtitle<'a> {
+    Text(&'a str),
+    /// A picture made for a video of `size`, placed on it.
+    Picture { piece: &'a SubtitlePiece, size: (u32, u32) },
+}
+
+impl Subtitle<'_> {
+    /// Where a picture subtitle lands on a picture drawn at `area` (x, y,
+    /// width, height): the same, in the same units.
+    pub fn place(piece: &SubtitlePiece, size: (u32, u32), area: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+        let (sx, sy) = (area.2 / size.0.max(1) as f64, area.3 / size.1.max(1) as f64);
+        (area.0 + piece.x as f64 * sx, area.1 + piece.y as f64 * sy, piece.picture.width as f64 * sx, piece.picture.height as f64 * sy)
+    }
+}
+
+/// BGRA with its colours multiplied by alpha, as GPUs blend.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn premultiplied(pixels: &[u8]) -> Vec<u8> {
+    let mut out = pixels.to_vec();
+    for px in out.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        for c in &mut px[..3] {
+            *c = ((*c as u32 * a + 127) / 255) as u8;
+        }
+    }
+    out
+}
+
 /// Draws pictures in a window, on the picture's thread.
 pub(crate) trait Painter: Sized {
     type Target: Send + 'static;
@@ -114,8 +144,8 @@ pub(crate) trait Painter: Sized {
     /// A decoder whose pictures this painter draws.
     fn decoder(&self, codec: VideoCodec) -> Result<VideoDecoder>;
     fn resize(&mut self, size: (u32, u32)) -> Result<()>;
-    /// Draws `frame` fitted in the window, `subtitle` over its bottom.
-    fn draw(&mut self, frame: &DecodedFrame, subtitle: Option<&str>) -> Result<()>;
+    /// Draws `frame` fitted in the window, `subtitle` over it.
+    fn draw(&mut self, frame: &DecodedFrame, subtitle: Option<Subtitle<'_>>) -> Result<()>;
 }
 
 /// The default sound output, 48 kHz interleaved stereo f32.

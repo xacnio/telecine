@@ -91,6 +91,7 @@ mod segments;
 #[cfg_attr(windows, allow(dead_code))]
 mod sound_encode;
 mod stream;
+mod subpicture;
 mod subtitle;
 #[cfg(test)]
 mod test_signals;
@@ -181,6 +182,7 @@ pub use packet_recorder::{PacketRecorder, PacketRecorderBuilder};
 pub use repair::{repair, Repair};
 pub use segments::{clear_replay_segments, save_replay_segments};
 pub use stream::StreamStats;
+pub use subpicture::{SubtitleDecoder, SubtitleImage, SubtitlePiece};
 pub use subtitle::{parse_subtitles, subtitle_text, Cue, SubtitleCodec};
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]

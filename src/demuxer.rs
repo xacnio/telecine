@@ -45,8 +45,9 @@ pub enum TrackKind {
         /// 0 while the stream hasn't said.
         channels: u16,
     },
-    /// A text subtitle track; [`subtitle_text`](crate::subtitle_text)
-    /// reads its packets.
+    /// A subtitle track; [`subtitle_text`](crate::subtitle_text) reads the
+    /// packets of text formats, [`SubtitleDecoder`](crate::SubtitleDecoder)
+    /// those of picture formats.
     Subtitle {
         /// The format.
         codec: SubtitleCodec,
@@ -673,6 +674,8 @@ enum Content {
     Adts,
     /// MPEG-1/2 audio, layer 3 or below.
     Mpeg,
+    /// Picture subtitles, a packet a PES.
+    Subtitles(SubtitleCodec),
 }
 
 /// An elementary stream of the program.
@@ -1036,6 +1039,11 @@ impl Ts {
                 keys.note(pid as u32, hns(pts), stream.pes_at);
                 queue.push_back(Packet { track: pid as u32, data, pts: hns(pts), dts: hns(pts), duration: 0, keyframe: true, discontinuity });
             }
+            Content::Subtitles(_) => {
+                let pts = pts.unwrap_or(stream.last_pts);
+                stream.last_pts = pts;
+                queue.push_back(Packet { track: pid as u32, data, pts: hns(pts), dts: hns(pts), duration: 0, keyframe: true, discontinuity });
+            }
             Content::Adts => {
                 let mut bytes = std::mem::take(&mut stream.carry);
                 // Frames that start in this PES play from its time on.
@@ -1177,6 +1185,8 @@ impl Ts {
             at += 5 + info_len;
             let mut language = None;
             let mut registration = [0u8; 4];
+            // DVB subtitles: their pages.
+            let mut subtitling = None;
             let mut d = 0;
             while d + 2 <= info.len() {
                 let (tag, len) = (info[d], info[d + 1] as usize);
@@ -1185,6 +1195,10 @@ impl Ts {
                     0x05 if body.len() >= 4 => registration.copy_from_slice(&body[..4]),
                     0x0a if body.len() >= 3 => {
                         language = Some(String::from_utf8_lossy(&body[..3]).into_owned()).filter(|l| l != "und")
+                    }
+                    0x59 if body.len() >= 8 => {
+                        language = Some(String::from_utf8_lossy(&body[..3]).into_owned()).filter(|l| l != "und");
+                        subtitling = Some(body[4..8].to_vec());
                     }
                     _ => {}
                 }
@@ -1196,25 +1210,28 @@ impl Ts {
                 0x06 if &registration == b"HEVC" => Content::Hevc,
                 0x0f => Content::Adts,
                 0x03 | 0x04 => Content::Mpeg,
+                0x90 => Content::Subtitles(SubtitleCodec::Pgs),
+                0x06 if subtitling.is_some() => Content::Subtitles(SubtitleCodec::Dvb),
                 _ => continue,
             };
-            found.push((pid, content, language));
+            found.push((pid, content, language, subtitling.unwrap_or_default()));
         }
         let mut old = std::mem::take(&mut self.streams);
         let old_tracks = std::mem::take(tracks);
-        for (pid, content, language) in found {
+        for (pid, content, language, config) in found {
             let kind = match content {
                 Content::H264 => TrackKind::Video { codec: VideoCodec::H264, width: 0, height: 0 },
                 Content::Hevc => TrackKind::Video { codec: VideoCodec::Hevc, width: 0, height: 0 },
                 Content::Adts => TrackKind::Audio { codec: AudioCodec::Aac, sample_rate: 0, channels: 0 },
                 Content::Mpeg => TrackKind::Audio { codec: AudioCodec::Mp3, sample_rate: 0, channels: 0 },
+                Content::Subtitles(codec) => TrackKind::Subtitle { codec },
             };
             // A stream that stays keeps what was learned of it.
             let stream = old.remove(&pid).filter(|s| s.content == content);
             let kept = old_tracks.iter().find(|t| t.id == pid as u32).filter(|_| stream.is_some());
             tracks.push(match kept {
                 Some(t) => Track { language, ..t.clone() },
-                None => Track { id: pid as u32, kind, config: Vec::new(), language, audio_start: None, audio_end: None },
+                None => Track { id: pid as u32, kind, config, language, audio_start: None, audio_end: None },
             });
             self.streams.insert(
                 pid,
