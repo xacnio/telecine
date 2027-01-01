@@ -1,6 +1,6 @@
 //! The Linux recording thread: X11 grabs or portal frames, paced, converted
 //! to NV12 and encoded on a thread of their own, on the GPU through VA-API or
-//! on the CPU by x264, x265 or SVT-AV1.
+//! on the CPU by x264, x265, SVT-AV1 or the crate's VP9 encoder.
 
 use crate::error::{Error, Result};
 use crate::session::{Info, RecorderBuilder, Running};
@@ -35,6 +35,8 @@ mod encoding {
             gpu: cfg.gpu_encoding,
             #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             preset: cfg.preset,
+            #[cfg(not(any(feature = "x264", feature = "x265", feature = "svt-av1")))]
+            preset: Default::default(),
         })
     }
 

@@ -1,9 +1,7 @@
 #[cfg(feature = "opus")]
 pub(crate) mod opus;
 pub(crate) mod sound;
-#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
 pub(crate) mod soft;
-#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
 pub(crate) mod software;
 pub(crate) mod nvenc;
 pub(crate) mod video;
@@ -56,19 +54,20 @@ pub(crate) enum Ticket {
 pub(crate) enum ActiveEncoder {
     Nvenc(nvenc::NvencEncoder),
     Hardware(VideoEncoder),
-    #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
     Software(software::SoftwareEncoder),
 }
 
 impl ActiveEncoder {
     pub fn new(gpu: &Gpu, kind: Encoder, cfg: &VideoConfig, mux: SyncSender<MuxMsg>) -> Result<Self> {
-        if cfg.codec == crate::VideoCodec::Vp9 {
-            return Err(crate::Error::Unsupported("nothing here encodes VP9".into()));
-        }
         if cfg.codec == crate::VideoCodec::Vp8 {
             return Err(crate::Error::Unsupported("nothing here encodes VP8".into()));
         }
         match kind {
+            // No GPU here encodes VP9: the CPU does.
+            Encoder::Hardware if cfg.codec == crate::VideoCodec::Vp9 => {
+                let preset = soft::Preset::vp9(cfg.tuning.preset);
+                Self::software(gpu, cfg, soft::Library::Vp9, crate::VideoCodec::Vp9, preset, mux)
+            }
             Encoder::Hardware => match nvenc::NvencEncoder::new(gpu, cfg, mux.clone()) {
                 Ok(encoder) => Ok(Self::Nvenc(encoder)),
                 Err(_) => Ok(Self::Hardware(VideoEncoder::new(gpu, cfg, mux)?)),
@@ -82,7 +81,6 @@ impl ActiveEncoder {
         }
     }
 
-    #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
     fn software(
         gpu: &Gpu,
         cfg: &VideoConfig,
@@ -101,7 +99,6 @@ impl ActiveEncoder {
         match self {
             Self::Nvenc(e) => &e.textures,
             Self::Hardware(e) => &e.textures,
-            #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             Self::Software(e) => &e.textures,
         }
     }
@@ -110,7 +107,6 @@ impl ActiveEncoder {
         match self {
             Self::Nvenc(e) => &e.name,
             Self::Hardware(e) => &e.name,
-            #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             Self::Software(e) => &e.name,
         }
     }
@@ -121,7 +117,6 @@ impl ActiveEncoder {
                 e.wait_ready(timeout);
             }
             Self::Nvenc(_) => {}
-            #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             Self::Software(_) => {}
         }
     }
@@ -131,7 +126,6 @@ impl ActiveEncoder {
         match self {
             Self::Nvenc(e) => e.acquire().map(|slot| (Ticket::Slot(slot), slot)),
             Self::Hardware(e) => e.acquire().map(|(sample, slot)| (Ticket::Sample(sample), slot)),
-            #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             Self::Software(e) => e.acquire().map(|slot| (Ticket::Slot(slot), slot)),
         }
     }
@@ -141,7 +135,6 @@ impl ActiveEncoder {
         match self {
             Self::Nvenc(e) => e.wait_acquire(timeout).map(|slot| (Ticket::Slot(slot), slot)),
             Self::Hardware(e) => e.wait_acquire(timeout).map(|(sample, slot)| (Ticket::Sample(sample), slot)),
-            #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             Self::Software(e) => {
                 let until = std::time::Instant::now() + timeout;
                 loop {
@@ -161,7 +154,6 @@ impl ActiveEncoder {
         match (self, ticket) {
             (Self::Nvenc(e), Ticket::Slot(slot)) => e.release(slot),
             (Self::Hardware(e), Ticket::Sample(sample)) => e.release(sample),
-            #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             (Self::Software(e), Ticket::Slot(slot)) => e.release(slot),
             #[allow(unreachable_patterns)]
             _ => {}
@@ -173,7 +165,6 @@ impl ActiveEncoder {
         match (self, ticket) {
             (Self::Nvenc(e), Ticket::Slot(slot)) => e.submit(slot, pts),
             (Self::Hardware(e), Ticket::Sample(sample)) => e.submit(sample, pts),
-            #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             (Self::Software(e), Ticket::Slot(slot)) => e.submit(slot, pts),
             #[allow(unreachable_patterns)]
             _ => Ok(()),
@@ -185,7 +176,6 @@ impl ActiveEncoder {
         match self {
             Self::Nvenc(e) => e.finish(),
             Self::Hardware(e) => e.finish(),
-            #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             Self::Software(e) => e.finish(),
         }
     }

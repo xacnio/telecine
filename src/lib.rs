@@ -63,6 +63,8 @@ mod hwdec;
 mod h264dec;
 // VP8 on the CPU.
 mod vp8dec;
+// VP9 encoding on the CPU.
+mod vp9enc;
 #[cfg(feature = "hls")]
 mod hls;
 #[cfg(feature = "hls")]
@@ -160,7 +162,7 @@ mod linux;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "opus"))]
 #[path = "encode/opus.rs"]
 mod opus;
-#[cfg(all(any(target_os = "macos", target_os = "linux"), any(feature = "x264", feature = "x265", feature = "svt-av1")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "encode/soft.rs"]
 mod soft;
 // The recorder macOS and Linux share.

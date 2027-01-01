@@ -8,6 +8,7 @@ pub enum Encoder {
     /// Media Foundation (AMF, Quick Sync); on macOS VideoToolbox (H.264 and
     /// HEVC); on Linux VA-API for H.264. Where it has none for the codec,
     /// macOS and Linux encode on the CPU with the encoder features built in.
+    /// VP9 is always encoded on the CPU, by the crate's own encoder.
     #[default]
     Hardware,
     /// x264 on the CPU, H.264 only. Better quality per bit at a CPU cost.
@@ -24,7 +25,8 @@ pub enum Encoder {
 }
 
 /// Encoder settings beyond the rate. NVENC uses them all; the other encoders
-/// only the CBR buffer. The default is preset 4 with nothing else turned on.
+/// only the CBR buffer, and VP9 the preset too: 5 and up encode it slower
+/// and better. The default is preset 4 with nothing else turned on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tuning {
     /// Speed against quality, 1 (fastest) to 7 (best), NVENC's P1 to P7.

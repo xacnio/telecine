@@ -87,6 +87,10 @@ pub(crate) fn to_sample(codec: VideoCodec, data: &[u8], sets: &mut ParameterSets
     if codec == VideoCodec::Av1 {
         return av1_sample(data, sets, out);
     }
+    // A VP8 or VP9 frame is its own sample; `vpcC` needs nothing from it.
+    if matches!(codec, VideoCodec::Vp9 | VideoCodec::Vp8) {
+        return out.extend_from_slice(data);
+    }
     for nal in nal_units(data) {
         match kind(codec, nal) {
             Kind::Vps => replace(&mut sets.vps, nal),
@@ -608,6 +612,34 @@ fn uvlc(b: &mut Bits) -> Option<u64> {
         }
     }
     Some(b.bits(zeros)? + (1 << zeros) - 1)
+}
+
+/// `vpcC` box payload, version and flags included, for 8-bit 4:2:0 VP9
+/// profile 0 in BT.709 limited range.
+pub(crate) fn vpcc(width: u32, height: u32, fps: u32) -> Vec<u8> {
+    // Levels by their largest picture and luma samples per second.
+    const LEVELS: [(u8, u64, u64); 14] = [
+        (10, 36_864, 829_440),
+        (11, 73_728, 2_764_800),
+        (20, 122_880, 4_608_000),
+        (21, 245_760, 9_216_000),
+        (30, 552_960, 20_736_000),
+        (31, 983_040, 36_864_000),
+        (40, 2_228_224, 83_558_400),
+        (41, 2_228_224, 160_432_128),
+        (50, 8_912_896, 311_951_360),
+        (51, 8_912_896, 588_251_136),
+        (52, 8_912_896, 1_176_502_272),
+        (60, 35_651_584, 1_176_502_272),
+        (61, 35_651_584, 2_353_004_544),
+        (62, 35_651_584, 4_706_009_088),
+    ];
+    let size = width as u64 * height as u64;
+    let rate = size * fps.max(1) as u64;
+    let level = LEVELS.iter().find(|l| size <= l.1 && rate <= l.2).map_or(62, |l| l.0);
+    // Bit depth 8, 4:2:0 with chroma between the luma rows, limited range;
+    // BT.709 primaries, transfer and matrix; no initialization data.
+    vec![1, 0, 0, 0, 0, level, 8 << 4, 1, 1, 1, 0, 0]
 }
 
 /// `av1C` box payload.

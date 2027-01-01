@@ -1584,6 +1584,7 @@ impl Mp4 {
                         b"avc1" | b"avc3" => VideoCodec::H264,
                         b"hvc1" | b"hev1" => VideoCodec::Hevc,
                         b"av01" => VideoCodec::Av1,
+                        b"vp09" => VideoCodec::Vp9,
                         _ => continue,
                     };
                     let (mut width, mut height) = (width as u32, height as u32);

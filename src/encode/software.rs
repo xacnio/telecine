@@ -1,4 +1,4 @@
-//! Software encoding (x264, x265, SVT-AV1): frames are converted on the GPU as usual, copied to
+//! Software encoding (x264, x265, SVT-AV1, VP9): frames are converted on the GPU as usual, copied to
 //! staging textures and read back on the encoder thread.
 //!
 //! The pacer only queues the copy. The encoder thread maps without waiting, so a
@@ -79,7 +79,11 @@ impl SoftwareEncoder {
             free,
             queue: Some(queue),
             thread: Some(thread),
-            name: format!("{} ({preset:?})", library.name()).to_lowercase(),
+            name: if library == Library::Vp9 {
+                format!("VP9 ({})", if preset == Preset::Veryfast { "realtime" } else { "good" })
+            } else {
+                format!("{} ({preset:?})", library.name()).to_lowercase()
+            },
         })
     }
 

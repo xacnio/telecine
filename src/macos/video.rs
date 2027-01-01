@@ -1,4 +1,5 @@
-//! H.264 and HEVC on the Mac's media engine, through VideoToolbox.
+//! H.264 and HEVC on the Mac's media engine, through VideoToolbox, and VP9
+//! on the CPU.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +19,8 @@ struct Sink {
     failed: Mutex<Option<OSStatus>>,
 }
 
-pub(crate) struct VideoEncoder {
+/// A VideoToolbox session.
+pub(crate) struct Vt {
     session: Cf,
     sink: *mut Sink,
     name: &'static str,
@@ -26,7 +28,184 @@ pub(crate) struct VideoEncoder {
 
 // SAFETY: A compression session takes frames from any thread; the sink is
 // shared only with its callback.
-unsafe impl Send for VideoEncoder {}
+unsafe impl Send for Vt {}
+
+/// The video encoder of a recording or an export.
+pub(crate) enum VideoEncoder {
+    Vt(Vt),
+    Cpu(Cpu),
+}
+
+impl VideoEncoder {
+    /// VideoToolbox for H.264 and HEVC, the CPU for VP9.
+    pub fn new(settings: &VideoSettings, mux: SyncSender<MuxMsg>) -> Result<Self> {
+        match settings.codec {
+            VideoCodec::Vp9 => Ok(Self::Cpu(Cpu::new(settings, mux)?)),
+            _ => Ok(Self::Vt(Vt::new(settings, mux)?)),
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Vt(e) => e.name(),
+            Self::Cpu(_) => "VP9",
+        }
+    }
+
+    /// Frames the encoder dropped.
+    pub fn dropped(&self) -> u64 {
+        match self {
+            Self::Vt(e) => e.dropped(),
+            Self::Cpu(e) => e.dropped.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Encodes a captured `CVPixelBuffer` at `pts` (100 ns).
+    pub fn encode(&self, image: &Cf, pts: i64, keyframe: bool) -> Result<()> {
+        match self {
+            Self::Vt(e) => e.encode(image, pts, keyframe),
+            Self::Cpu(e) => e.encode(image, pts, keyframe),
+        }
+    }
+
+    /// Encodes an NV12 frame at `pts` (100 ns): luma rows then chroma rows,
+    /// `stride` bytes apart, of the encoder's size.
+    pub fn encode_nv12(&self, nv12: &[u8], stride: usize, size: (u32, u32), pts: i64) -> Result<()> {
+        match self {
+            Self::Vt(e) => e.encode_nv12(nv12, stride, size, pts),
+            Self::Cpu(e) => {
+                let rows = size.1 as usize + (size.1 as usize).div_ceil(2);
+                if stride < size.0 as usize || nv12.len() < stride * rows {
+                    return Err(Error::Unsupported("an NV12 frame smaller than its size".into()));
+                }
+                e.send(Frame { nv12: nv12.to_vec(), stride, pts, key: false }, false)
+            }
+        }
+    }
+
+    /// Waits for every frame to come out and ends the video track.
+    pub fn finish(self) -> Result<()> {
+        match self {
+            Self::Vt(e) => e.finish(),
+            Self::Cpu(e) => e.finish(),
+        }
+    }
+}
+
+/// A frame for the CPU encoder.
+struct Frame {
+    nv12: Vec<u8>,
+    stride: usize,
+    pts: i64,
+    key: bool,
+}
+
+/// VP9 on the CPU: frames are copied out of their buffers and encoded on a
+/// thread of their own, which sends the packets on.
+pub(crate) struct Cpu {
+    queue: Option<std::sync::mpsc::SyncSender<Frame>>,
+    thread: Option<std::thread::JoinHandle<Result<()>>>,
+    dropped: AtomicU64,
+    size: (usize, usize),
+}
+
+impl Cpu {
+    fn new(s: &VideoSettings, mux: SyncSender<MuxMsg>) -> Result<Self> {
+        use crate::soft::{Library, Preset, SoftCodec};
+        let preset = if s.nv12 { Preset::Medium } else { Preset::Veryfast };
+        let keyint = s.fps.max(1) * s.keyframe_secs.max(1);
+        let mut codec = SoftCodec::new(Library::Vp9, s.width, s.height, s.fps, keyint, preset, (s.rate, 0))?;
+        let (width, height) = (s.width as usize, s.height as usize);
+        let (queue, frames) = std::sync::mpsc::sync_channel::<Frame>(3);
+        let thread = std::thread::Builder::new()
+            .name("telecine VP9".into())
+            .spawn(move || {
+                let mut packets = Vec::new();
+                let result = (|| {
+                    for f in frames {
+                        let (y, uv) = f.nv12.split_at(f.stride * height);
+                        if f.key {
+                            codec.request_key();
+                        }
+                        // SAFETY: Both planes are borrowed for the call.
+                        unsafe { codec.encode(y.as_ptr(), f.stride, uv.as_ptr(), f.stride, f.pts, &mut packets) }?;
+                        for packet in packets.drain(..) {
+                            mux.send(MuxMsg::Video(packet)).map_err(|_| Error::Stopped("the file writer"))?;
+                        }
+                    }
+                    Ok(())
+                })();
+                let _ = mux.send(MuxMsg::VideoEnd);
+                result
+            })
+            .map_err(Error::Io)?;
+        Ok(Self { queue: Some(queue), thread: Some(thread), dropped: AtomicU64::new(0), size: (width, height) })
+    }
+
+    /// Copies a captured NV12 buffer out and queues it, or drops it while
+    /// the encoder is behind.
+    fn encode(&self, image: &Cf, pts: i64, key: bool) -> Result<()> {
+        // SAFETY: The buffer is locked for reading while its planes are read,
+        // each within the rows and bytes per row it reports.
+        let frame = unsafe {
+            let buffer = image.0;
+            if ffi::CVPixelBufferGetPlaneCount(buffer) != 2 || ffi::CVPixelBufferLockBaseAddress(buffer, 1) != 0 {
+                return Err(Error::Unsupported("a captured frame that isn't NV12".into()));
+            }
+            let (width, height) = self.size;
+            let stride = width.next_multiple_of(2);
+            let rows = height.next_multiple_of(2);
+            let mut nv12 = vec![0u8; stride * rows * 3 / 2];
+            let (luma, chroma) = nv12.split_at_mut(stride * height);
+            for (plane, out, count) in [(0, luma, height), (1, chroma, rows / 2)] {
+                let base = ffi::CVPixelBufferGetBaseAddressOfPlane(buffer, plane).cast::<u8>();
+                let pitch = ffi::CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+                if base.is_null() {
+                    continue;
+                }
+                for row in 0..count.min(ffi::CVPixelBufferGetHeightOfPlane(buffer, plane)) {
+                    let to = out[row * stride..].as_mut_ptr();
+                    std::ptr::copy_nonoverlapping(base.add(row * pitch), to, stride.min(pitch));
+                }
+            }
+            ffi::CVPixelBufferUnlockBaseAddress(buffer, 1);
+            Frame { nv12, stride, pts, key }
+        };
+        self.send(frame, true)
+    }
+
+    fn send(&self, frame: Frame, may_drop: bool) -> Result<()> {
+        let queue = self.queue.as_ref().ok_or(Error::Stopped("the encoder"))?;
+        if !may_drop {
+            return queue.send(frame).map_err(|_| Error::Stopped("the encoder"));
+        }
+        match queue.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(Error::Stopped("the encoder")),
+        }
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.queue = None;
+        match self.thread.take() {
+            Some(thread) => thread.join().map_err(|_| Error::Stopped("the encoder"))?,
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Cpu {
+    fn drop(&mut self) {
+        self.queue = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 pub(crate) struct VideoSettings {
     pub codec: VideoCodec,
@@ -41,8 +220,8 @@ pub(crate) struct VideoSettings {
     pub nv12: bool,
 }
 
-impl VideoEncoder {
-    pub fn new(settings: &VideoSettings, mux: SyncSender<MuxMsg>) -> Result<Self> {
+impl Vt {
+    fn new(settings: &VideoSettings, mux: SyncSender<MuxMsg>) -> Result<Self> {
         let (codec_type, name) = match settings.codec {
             VideoCodec::H264 => (ffi::kCMVideoCodecType_H264, "VideoToolbox H.264"),
             VideoCodec::Hevc => (ffi::kCMVideoCodecType_HEVC, "VideoToolbox HEVC"),
@@ -182,18 +361,18 @@ impl VideoEncoder {
         Ok(())
     }
 
-    pub fn name(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         self.name
     }
 
     /// Frames the encoder dropped.
-    pub fn dropped(&self) -> u64 {
+    fn dropped(&self) -> u64 {
         // SAFETY: The sink lives as long as the encoder.
         unsafe { &*self.sink }.dropped.load(Ordering::Relaxed)
     }
 
     /// Encodes a captured `CVPixelBuffer` at `pts` (100 ns).
-    pub fn encode(&self, image: &Cf, pts: i64, keyframe: bool) -> Result<()> {
+    fn encode(&self, image: &Cf, pts: i64, keyframe: bool) -> Result<()> {
         // SAFETY: The sink lives as long as the encoder.
         if let Some(status) = *unsafe { &*self.sink }.failed.lock().unwrap() {
             check(status, "Encoding video")?;
@@ -220,7 +399,7 @@ impl VideoEncoder {
     /// Encodes an NV12 frame at `pts` (100 ns): luma rows then chroma rows,
     /// `stride` bytes apart, of the encoder's size. The frame is copied into a
     /// buffer from the encoder's pool, which the encoder holds until it is done.
-    pub fn encode_nv12(&self, nv12: &[u8], stride: usize, (width, height): (u32, u32), pts: i64) -> Result<()> {
+    fn encode_nv12(&self, nv12: &[u8], stride: usize, (width, height): (u32, u32), pts: i64) -> Result<()> {
         let (width, height) = (width as usize, height as usize);
         if nv12.len() < stride * height * 3 / 2 {
             return Err(Error::Unsupported("an NV12 frame smaller than its size".into()));
@@ -282,7 +461,7 @@ impl VideoEncoder {
     }
 
     /// Waits for every frame to come out and ends the video track.
-    pub fn finish(self) -> Result<()> {
+    fn finish(self) -> Result<()> {
         // SAFETY: A live session; the sink lives as long as the encoder.
         let status = unsafe { ffi::VTCompressionSessionCompleteFrames(self.session.0, CmTime::INVALID) };
         let sink = unsafe { &*self.sink };
@@ -295,7 +474,7 @@ impl VideoEncoder {
     }
 }
 
-impl Drop for VideoEncoder {
+impl Drop for Vt {
     fn drop(&mut self) {
         // SAFETY: Invalidating stops the callbacks, so the sink can go after it.
         unsafe {

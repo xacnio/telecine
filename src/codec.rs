@@ -10,7 +10,8 @@ pub enum VideoCodec {
     Hevc,
     /// Needs an AV1 encoder: NVIDIA RTX 40 or newer, AMD RX 7000 or newer, Intel Arc.
     Av1,
-    /// For decoding WebM only: nothing here encodes it.
+    /// Royalty-free, for WebM. Encoded on the CPU on every system, 8-bit
+    /// 4:2:0, about as small as H.264 at realtime speed.
     Vp9,
     /// For decoding WebM and Matroska only, on the CPU: nothing here encodes it.
     Vp8,
@@ -67,7 +68,7 @@ pub enum RateControl {
     /// Constant quality, 1 (smallest) to 100 (best). Size follows the content.
     Quality(u8),
     /// Variable bitrate holding a quality level: lower is better,
-    /// on the codec's quantizer scale (0-51, AV1 0-255). Averages at most `kbps`
+    /// on the codec's quantizer scale (0-51, AV1 and VP9 0-255). Averages at most `kbps`
     /// and never goes above `max_kbps`.
     TargetQuality {
         /// The quality level.
@@ -78,10 +79,10 @@ pub enum RateControl {
         max_kbps: u32,
     },
     /// The same quantizer for every frame: 0 (best) to 51,
-    /// for AV1 to 255.
+    /// for AV1 and VP9 to 255.
     ConstantQp(u8),
     /// Every pixel kept. Exact on NVIDIA for H.264 and HEVC and with x264;
-    /// elsewhere, and for AV1, the finest quantizer. Very large files.
+    /// elsewhere, and for AV1 and VP9, the finest quantizer. Very large files.
     Lossless,
 }
 

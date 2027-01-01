@@ -1,11 +1,10 @@
 //! The video encoders recording and exports share on Linux: H.264 on the GPU
-//! through VA-API, or x264, x265 or SVT-AV1 on the CPU.
+//! through VA-API, or x264, x265, SVT-AV1 or the crate's VP9 on the CPU.
 
 use super::va::encode::VaH264;
 use crate::codec::{RateControl, VideoCodec};
 use crate::error::{Error, Result};
 use crate::mux::Packet;
-#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
 use crate::soft::{Library, SoftCodec};
 
 /// What to encode and how.
@@ -21,14 +20,12 @@ pub(crate) struct EncoderSettings {
     /// Tries VA-API first, for H.264.
     pub gpu: bool,
     /// The CPU encoders' speed.
-    #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
-    pub preset: crate::Preset,
+    pub preset: crate::soft::Preset,
 }
 
 /// The video encoder: VA-API, or one on the CPU.
 pub(crate) enum VideoEncoder {
     Va(Box<VaH264>),
-    #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
     Soft(SoftCodec),
 }
 
@@ -46,22 +43,20 @@ impl VideoEncoder {
                 Err(err) => why = Some(err),
             }
         }
-        #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
-        {
-            let library = match s.codec {
-                #[cfg(feature = "x264")]
-                VideoCodec::H264 => Some(Library::X264),
-                #[cfg(feature = "x265")]
-                VideoCodec::Hevc => Some(Library::X265),
-                #[cfg(feature = "svt-av1")]
-                VideoCodec::Av1 => Some(Library::Svt),
-                #[allow(unreachable_patterns)]
-                _ => None,
-            };
-            if let Some(library) = library {
-                let codec = SoftCodec::new(library, s.width, s.height, s.fps, s.keyint, s.preset, s.rate)?;
-                return Ok((Self::Soft(codec), library.name().to_string()));
-            }
+        let library = match s.codec {
+            #[cfg(feature = "x264")]
+            VideoCodec::H264 => Some(Library::X264),
+            #[cfg(feature = "x265")]
+            VideoCodec::Hevc => Some(Library::X265),
+            #[cfg(feature = "svt-av1")]
+            VideoCodec::Av1 => Some(Library::Svt),
+            VideoCodec::Vp9 => Some(Library::Vp9),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        };
+        if let Some(library) = library {
+            let codec = SoftCodec::new(library, s.width, s.height, s.fps, s.keyint, s.preset, s.rate)?;
+            return Ok((Self::Soft(codec), library.name().to_string()));
         }
         Err(why.unwrap_or_else(|| {
             let codec = s.codec;
@@ -80,7 +75,6 @@ impl VideoEncoder {
         unsafe {
             match self {
                 Self::Va(va) => va.encode(y, y_stride, uv, uv_stride, pts, out),
-                #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
                 Self::Soft(codec) => codec.encode(y, y_stride, uv, uv_stride, pts, out),
             }
         }
@@ -90,7 +84,6 @@ impl VideoEncoder {
     pub fn drain(&mut self) -> Result<Option<Packet>> {
         match self {
             Self::Va(_) => Ok(None),
-            #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
             Self::Soft(codec) => codec.drain(),
         }
     }

@@ -486,7 +486,7 @@ enum Kind {
     Linux(crate::linux::encoder::VideoEncoder),
     #[cfg(target_os = "macos")]
     VideoToolbox(crate::macos::video::VideoEncoder),
-    #[cfg(all(target_os = "macos", any(feature = "x264", feature = "x265", feature = "svt-av1")))]
+    #[cfg(target_os = "macos")]
     Cpu(crate::soft::SoftCodec),
 }
 
@@ -506,6 +506,15 @@ fn cpu_encoder(encoder: Encoder) -> Option<(crate::soft::Library, crate::VideoCo
     }
 }
 
+/// The CPU encoders' speed: the one asked for, else VP9's from the tuning.
+fn cpu_preset(export: &Export, asked: Option<crate::soft::Preset>) -> crate::soft::Preset {
+    match asked {
+        Some(preset) => preset,
+        None if export.codec == crate::VideoCodec::Vp9 => crate::soft::Preset::vp9(export.tuning.preset),
+        None => crate::soft::Preset::default(),
+    }
+}
+
 impl VideoOut {
     fn open(export: &Export, (width, height): (u32, u32), fps: u32, mux: SyncSender<MuxMsg>) -> Result<Self> {
         let keyint = fps * 2;
@@ -513,7 +522,7 @@ impl VideoOut {
         #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
         let cpu = cpu_encoder(export.encoder);
         #[cfg(not(any(feature = "x264", feature = "x265", feature = "svt-av1")))]
-        let cpu: Option<()> = {
+        let cpu: Option<(crate::soft::Library, crate::VideoCodec, crate::soft::Preset)> = {
             let Encoder::Hardware = export.encoder;
             None
         };
@@ -534,8 +543,7 @@ impl VideoOut {
                 keyint,
                 rate,
                 gpu: cpu.is_none(),
-                #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
-                preset: cpu.map_or(crate::Preset::default(), |c| c.2),
+                preset: cpu_preset(export, cpu.map(|c| c.2)),
             })?;
             Kind::Linux(encoder)
         };
@@ -561,9 +569,15 @@ impl VideoOut {
         Ok(Self { kind, size: (width, height), mux, packets: Vec::new() })
     }
 
-    /// A CPU encoder on macOS, for AV1 or when one is asked for.
+    /// A CPU encoder on macOS, for AV1 and VP9 or when one is asked for.
     #[cfg(target_os = "macos")]
     fn cpu(export: &Export, size: (u32, u32, u32, u32), rate: (crate::RateControl, u32)) -> Result<Kind> {
+        if export.codec == crate::VideoCodec::Vp9 && export.encoder == Encoder::Hardware {
+            let (width, height, fps, keyint) = size;
+            let preset = cpu_preset(export, None);
+            let codec = crate::soft::SoftCodec::new(crate::soft::Library::Vp9, width, height, fps, keyint, preset, rate)?;
+            return Ok(Kind::Cpu(codec));
+        }
         #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
         {
             let chosen = cpu_encoder(export.encoder).or(match export.codec {
@@ -578,7 +592,7 @@ impl VideoOut {
         }
         let _ = (size, rate);
         Err(Error::Unsupported(format!(
-            "no encoder for {:?}: VideoToolbox encodes H.264 and HEVC, and the svt-av1 feature AV1 on x86_64",
+            "no encoder for {:?}: VideoToolbox encodes H.264 and HEVC, the svt-av1 feature AV1, the CPU VP9",
             export.codec
         )))
     }
@@ -601,7 +615,7 @@ impl VideoOut {
             #[cfg(target_os = "linux")]
             Kind::Linux(encoder) => unsafe { encoder.encode(y.as_ptr(), width, uv.as_ptr(), width, pts, &mut self.packets) }?,
             // SAFETY: As above.
-            #[cfg(all(target_os = "macos", any(feature = "x264", feature = "x265", feature = "svt-av1")))]
+            #[cfg(target_os = "macos")]
             Kind::Cpu(encoder) => unsafe { encoder.encode(y.as_ptr(), width, uv.as_ptr(), width, pts, &mut self.packets) }?,
         }
         self.send()
@@ -622,7 +636,7 @@ impl VideoOut {
                 Kind::Linux(encoder) => encoder.drain()?,
                 #[cfg(target_os = "macos")]
                 Kind::VideoToolbox(_) => None,
-                #[cfg(all(target_os = "macos", any(feature = "x264", feature = "x265", feature = "svt-av1")))]
+                #[cfg(target_os = "macos")]
                 Kind::Cpu(encoder) => encoder.drain()?,
             };
             let Some(packet) = packet else { break };

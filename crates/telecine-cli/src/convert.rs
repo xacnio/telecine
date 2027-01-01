@@ -122,6 +122,8 @@ pub(crate) enum CodecArg {
     H264,
     Hevc,
     Av1,
+    /// On the CPU everywhere.
+    Vp9,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -195,6 +197,7 @@ impl From<CodecArg> for VideoCodec {
             CodecArg::H264 => VideoCodec::H264,
             CodecArg::Hevc => VideoCodec::Hevc,
             CodecArg::Av1 => VideoCodec::Av1,
+            CodecArg::Vp9 => VideoCodec::Vp9,
         }
     }
 }

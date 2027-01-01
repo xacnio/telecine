@@ -1,6 +1,8 @@
 //! CPU encoders: x264 (H.264) and x265 (HEVC) from their own GPL crates, and
-//! the vendored SVT-AV1, reached through small C shims that share one surface.
+//! the vendored SVT-AV1, reached through small C shims that share one surface;
+//! and the crate's own VP9 encoder.
 
+#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
 use std::ffi::c_int;
 #[cfg(any(feature = "x264", feature = "x265"))]
 use std::ffi::CString;
@@ -17,6 +19,7 @@ use crate::RateControl;
 /// Speed presets, fastest first. Slower ones compress better for the same
 /// quality and cost more CPU. For SVT-AV1 they map to presets 12 down to 4.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(any(feature = "x264", feature = "x265", feature = "svt-av1")), allow(dead_code))]
 pub enum Preset {
     /// x264's `ultrafast`.
     Ultrafast,
@@ -36,6 +39,12 @@ pub enum Preset {
 }
 
 impl Preset {
+    /// The VP9 encoder's speed for a tuning preset: 5 and up trade speed
+    /// for quality.
+    pub(crate) fn vp9(tuning: u8) -> Self {
+        if tuning >= 5 { Self::Medium } else { Self::Veryfast }
+    }
+
     #[cfg(any(feature = "x264", feature = "x265"))]
     fn name(self) -> &'static str {
         match self {
@@ -80,6 +89,7 @@ struct SvtConfig {
     buffer_ms: c_int,
 }
 
+#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
 #[repr(C)]
 struct RawPacket {
     data: *const u8,
@@ -89,6 +99,7 @@ struct RawPacket {
     key: c_int,
 }
 
+#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
 #[repr(C)]
 struct Handle {
     _private: [u8; 0],
@@ -119,6 +130,8 @@ pub(crate) enum Library {
     X265,
     #[cfg(feature = "svt-av1")]
     Svt,
+    /// The crate's own VP9 encoder.
+    Vp9,
 }
 
 impl Library {
@@ -130,6 +143,7 @@ impl Library {
             Self::X265 => "x265",
             #[cfg(feature = "svt-av1")]
             Self::Svt => "SVT-AV1",
+            Self::Vp9 => "VP9",
         }
     }
 
@@ -137,6 +151,7 @@ impl Library {
     ///
     /// # Safety
     /// `handle` comes from this library's open call; the planes are readable.
+    #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
     #[allow(clippy::too_many_arguments)]
     unsafe fn encode(
         self,
@@ -167,11 +182,23 @@ impl Library {
             // SAFETY: Upheld by the caller.
             #[cfg(feature = "svt-av1")]
             Self::Svt => unsafe { tc_svt_encode(handle, y, y_stride, uv, uv_stride, pts, packet) },
+            Self::Vp9 => -1,
         }
     }
 }
 
 pub(crate) struct SoftCodec {
+    inner: Inner,
+}
+
+enum Inner {
+    #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
+    Native(NativeCodec),
+    Vp9 { encoder: Box<crate::vp9enc::Vp9Encoder>, height: usize, key: bool },
+}
+
+#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
+struct NativeCodec {
     library: Library,
     handle: *mut Handle,
     /// x265 has no delayed-frame count: draining ends at the first empty call.
@@ -179,9 +206,11 @@ pub(crate) struct SoftCodec {
 }
 
 // SAFETY: An encoder may move between threads; it is used from one at a time.
-unsafe impl Send for SoftCodec {}
+#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
+unsafe impl Send for NativeCodec {}
 
 /// Rate control as the shims take it: mode, bitrates, CRF, QP and the CBR buffer.
+#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
 struct Rate {
     rc: c_int,
     kbps: c_int,
@@ -192,6 +221,7 @@ struct Rate {
 }
 
 /// A quantizer on the crate's scale (0-51, 0-255 for AV1) moved onto the codec's own.
+#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
 fn scale(q: u8, max_q: f32) -> c_int {
     if max_q > 51.0 {
         (q as f32 * max_q / 255.0).round() as c_int
@@ -200,6 +230,7 @@ fn scale(q: u8, max_q: f32) -> c_int {
     }
 }
 
+#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
 impl Rate {
     /// `max_q`: the codec's coarsest quantizer, 51 for H.264/HEVC, 63 for AV1.
     fn new((rate, buffer_ms): (RateControl, u32), max_q: f32) -> Self {
@@ -229,12 +260,104 @@ impl SoftCodec {
         preset: Preset,
         rate: (RateControl, u32),
     ) -> Result<Self> {
+        if library == Library::Vp9 {
+            let speed = match preset {
+                Preset::Ultrafast | Preset::Superfast | Preset::Veryfast | Preset::Faster => crate::vp9enc::Speed::Fast,
+                Preset::Fast | Preset::Medium | Preset::Slow => crate::vp9enc::Speed::Good,
+            };
+            let settings = crate::vp9enc::Settings { width, height, fps: fps as f64, keyint, rate, speed, threads: 0 };
+            let encoder = Box::new(crate::vp9enc::Vp9Encoder::new(settings)?);
+            return Ok(Self { inner: Inner::Vp9 { encoder, height: height as usize, key: false } });
+        }
+        Self::native(library, (width, height, fps, keyint), preset, rate)
+    }
+
+    #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
+    fn native(
+        library: Library,
+        (w, h, fps, keyint): (u32, u32, u32, u32),
+        preset: Preset,
+        rate: (RateControl, u32),
+    ) -> Result<Self> {
+        Ok(Self { inner: Inner::Native(NativeCodec::new(library, w, h, fps, keyint, preset, rate)?) })
+    }
+
+    #[cfg(not(any(feature = "x264", feature = "x265", feature = "svt-av1")))]
+    fn native(library: Library, _: (u32, u32, u32, u32), _: Preset, _: (RateControl, u32)) -> Result<Self> {
+        Err(Error::Unsupported(format!("{} isn't built in", library.name())))
+    }
+
+    /// Encodes one NV12 frame and adds what came out to `out`.
+    ///
+    /// # Safety
+    /// `y` and `uv` must point to the frame's planes, readable for the call.
+    pub unsafe fn encode(
+        &mut self,
+        y: *const u8,
+        y_stride: usize,
+        uv: *const u8,
+        uv_stride: usize,
+        pts: i64,
+        out: &mut Vec<Packet>,
+    ) -> Result<()> {
+        match &mut self.inner {
+            // SAFETY: The caller's promise.
+            #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
+            Inner::Native(codec) => unsafe { codec.encode(y, y_stride, uv, uv_stride, pts, out) },
+            Inner::Vp9 { encoder, height, key } => {
+                // SAFETY: The caller's promise: every row of both planes is readable.
+                let (y, uv) = unsafe {
+                    (
+                        std::slice::from_raw_parts(y, y_stride * *height),
+                        std::slice::from_raw_parts(uv, uv_stride * height.div_ceil(2)),
+                    )
+                };
+                let frame = encoder.encode(y, y_stride, uv, uv_stride, std::mem::take(key));
+                out.push(Packet { pts, dts: pts, key: frame.key, data: frame.data });
+                Ok(())
+            }
+        }
+    }
+
+    /// Makes the next frame a keyframe, where the encoder can.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[allow(irrefutable_let_patterns)]
+    pub fn request_key(&mut self) {
+        if let Inner::Vp9 { key, .. } = &mut self.inner {
+            *key = true;
+        }
+    }
+
+    /// The next frame the encoder still holds, after the input ended.
+    pub fn drain(&mut self) -> Result<Option<Packet>> {
+        match &mut self.inner {
+            #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
+            Inner::Native(codec) => codec.drain(),
+            Inner::Vp9 { .. } => Ok(None),
+        }
+    }
+}
+
+#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
+impl NativeCodec {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        library: Library,
+        width: u32,
+        height: u32,
+        fps: u32,
+        keyint: u32,
+        preset: Preset,
+        rate: (RateControl, u32),
+    ) -> Result<Self> {
         let size = (width as c_int, height as c_int, fps as c_int, keyint as c_int);
         let handle = match library {
             #[cfg(feature = "svt-av1")]
             Library::Svt => open_svt(size, preset, Rate::new(rate, 63.0)),
             #[cfg(any(feature = "x264", feature = "x265"))]
             other => open_x26x(other, size, preset, Rate::new(rate, 51.0)),
+            #[allow(unreachable_patterns)]
+            _ => std::ptr::null_mut(),
         };
         if handle.is_null() {
             return Err(Error::Unsupported(format!("{} refused the settings", library.name())));
@@ -364,7 +487,8 @@ fn open_x26x(
     }
 }
 
-impl Drop for SoftCodec {
+#[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
+impl Drop for NativeCodec {
     fn drop(&mut self) {
         // SAFETY: Opened by the matching open call and closed once.
         unsafe {
@@ -375,6 +499,7 @@ impl Drop for SoftCodec {
                 Library::X265 => x265::tc_x265_close(self.handle.cast()),
                 #[cfg(feature = "svt-av1")]
                 Library::Svt => tc_svt_close(self.handle),
+                Library::Vp9 => {}
             }
         }
     }
