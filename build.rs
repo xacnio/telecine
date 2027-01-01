@@ -35,16 +35,28 @@ fn main() {
     if std::env::var("CARGO_FEATURE_SVT_AV1").is_err() {
         return;
     }
-    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    if arch != "x86_64" {
-        panic!("the svt-av1 feature builds for x86_64 only; disable it for {arch}");
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    match std::env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+        "x86_64" => {
+            let nasm = std::env::var("NASM").unwrap_or_else(|_| "nasm".into());
+            let nasm = Command::new(&nasm).arg("-v").output().is_ok_and(|o| o.status.success()).then_some(nasm);
+            if nasm.is_none() {
+                println!("cargo:warning=nasm not found: SVT-AV1 builds without assembly and runs several times slower");
+            }
+            build_svt(Asm::X86(nasm.as_deref()));
+        }
+        // The Arm code is C intrinsics and .S files for the C compiler: no nasm.
+        "aarch64" if !windows => build_svt(Asm::Arm),
+        arch => panic!("the svt-av1 feature builds for x86_64, and aarch64 on macOS and Linux; disable it for {arch}"),
     }
-    let nasm = std::env::var("NASM").unwrap_or_else(|_| "nasm".into());
-    let nasm = Command::new(&nasm).arg("-v").output().is_ok_and(|o| o.status.success()).then_some(nasm);
-    if nasm.is_none() {
-        println!("cargo:warning=nasm not found: SVT-AV1 builds without assembly and runs several times slower");
-    }
-    build_svt(nasm.as_deref());
+}
+
+/// Which SIMD code SVT-AV1 builds with.
+enum Asm<'a> {
+    /// x86 assembly when nasm is there, else plain C.
+    X86(Option<&'a str>),
+    /// Neon, with SVE where the compiler has it; CPU features are picked at run time.
+    Arm,
 }
 
 /// libopus with its CMake build, optimized and with its SIMD paths.
@@ -68,7 +80,7 @@ fn build_opus() {
 }
 
 /// SVT-AV1 is C with a CMake build; always built optimized.
-fn build_svt(nasm: Option<&str>) {
+fn build_svt(asm: Asm) {
     let src = Path::new("vendor/svt-av1");
     if !src.join("CMakeLists.txt").exists() {
         panic!("vendor/svt-av1 is empty: run `git submodule update --init`");
@@ -80,8 +92,10 @@ fn build_svt(nasm: Option<&str>) {
         .define("BUILD_TESTING", "OFF")
         // GCC's link-time objects are no code to Rust's linker.
         .define("SVT_AV1_LTO", "OFF")
-        .define("COMPILE_C_ONLY", if nasm.is_some() { "OFF" } else { "ON" });
-    if let Some(nasm) = nasm.and_then(full_path) {
+        .define("COMPILE_C_ONLY", if matches!(asm, Asm::X86(None)) { "ON" } else { "OFF" });
+    if let Asm::X86(Some(nasm)) = asm
+        && let Some(nasm) = full_path(nasm)
+    {
         config.define("CMAKE_ASM_NASM_COMPILER", nasm);
     }
     let dst = config.build();

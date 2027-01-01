@@ -40,7 +40,7 @@ lists every gap.
 | Files, replay buffer, streaming | Yes | Yes | Yes |
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
 | Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, PCM) | Yes: D3D11, Media Foundation and NVDEC in export | Yes: VideoToolbox, H.264 also on the CPU | Yes: NVDEC, VA-API, the CPU |
-| Export | Yes | Yes: VideoToolbox, SVT-AV1 on Intel Macs | Yes: VA-API H.264, x264, x265, SVT-AV1 |
+| Export | Yes | Yes: VideoToolbox, SVT-AV1 | Yes: VA-API H.264, x264, x265, SVT-AV1 |
 | Pictures, animations | Yes | Yes: ImageIO, and codecs of its own for PNG, WebP, GIF, JPEG XL; no JPEG XR | Yes, codecs of its own; no HEIC, opening AVIF, camera raw or JPEG XR |
 | Thumbnails, sheets, GIFs and WebPs from videos, waveforms | Yes | Yes | Yes |
 | Player (`telecine play`) | Yes: D3D11, WASAPI | Yes: AppKit, AudioUnit (not run on a Mac yet) | Yes: X11 (XWayland under Wayland), PulseAudio |
@@ -57,8 +57,8 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 - Capturing a window's client area alone, secondary windows and the GPU
   priority setting are Windows only.
 - macOS encodes only H.264 and HEVC on the GPU; AV1 needs the `svt-av1`
-  feature, which builds only for Intel Macs. Linux encodes only H.264 on the
-  GPU (VA-API); HEVC and AV1 need the `x265` or `svt-av1` feature.
+  feature. Linux encodes only H.264 on the GPU (VA-API); HEVC and AV1 need the
+  `x265` or `svt-av1` feature.
 - With no GPU decoder for a stream, macOS can decode only H.264 and VP8 on the CPU, so
   AV1 does not play on Macs without AV1 hardware. Linux needs libde265,
   libvpx or libdav1d installed for HEVC, VP9 or AV1 on the CPU.
@@ -399,7 +399,7 @@ under the GPL (see [License](#license)).
 | `hls` | yes | HLS input with `Hls`, Amazon IVS low-latency HLS included | |
 | `x264` | no | Software H.264 (GPL, see below) | nasm on `PATH` for speed |
 | `x265` | no | Software HEVC (GPL, see below) | CMake, a C++ compiler, nasm for speed |
-| `svt-av1` | no | Software AV1 | CMake, nasm for speed |
+| `svt-av1` | no | Software AV1; x86_64, and aarch64 on macOS and Linux | CMake, nasm for speed on x86_64 |
 
 The encoder sources come as git submodules; clone with
 `git clone --recursive`, or run `git submodule update --init` after cloning.

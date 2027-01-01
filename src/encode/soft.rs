@@ -380,14 +380,15 @@ impl Drop for SoftCodec {
     }
 }
 
-#[cfg(all(test, feature = "x264"))]
+#[cfg(all(test, any(feature = "x264", feature = "svt-av1")))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn x264_encodes_a_gradient() {
+    /// 40 frames of a moving 128x72 gradient, drained.
+    fn encode_gradient(library: Library) -> Vec<Packet> {
         let (width, height) = (128usize, 72usize);
-        let mut codec = SoftCodec::new(Library::X264, width as u32, height as u32, 30, 30, Preset::Ultrafast, (RateControl::Cbr { kbps: 500 }, 0)).unwrap();
+        let rate = (RateControl::Cbr { kbps: 500 }, 0);
+        let mut codec = SoftCodec::new(library, width as u32, height as u32, 30, 30, Preset::Ultrafast, rate).unwrap();
         let mut out = Vec::new();
         for frame in 0..40 {
             let y: Vec<u8> = (0..width * height).map(|i| ((i % width + frame * 3) % 220 + 16) as u8).collect();
@@ -398,9 +399,27 @@ mod tests {
         while let Some(packet) = codec.drain().unwrap() {
             out.push(packet);
         }
+        out
+    }
+
+    #[cfg(feature = "x264")]
+    #[test]
+    fn x264_encodes_a_gradient() {
+        let out = encode_gradient(Library::X264);
         assert_eq!(out.len(), 40);
         assert!(out[0].key);
         assert!(out[0].data.starts_with(&[0, 0, 0, 1]));
+        assert!(out.windows(2).all(|w| w[0].dts < w[1].dts));
+    }
+
+    #[cfg(feature = "svt-av1")]
+    #[test]
+    fn svt_encodes_a_gradient() {
+        let out = encode_gradient(Library::Svt);
+        assert_eq!(out.len(), 40);
+        // A temporal delimiter OBU opens each packet.
+        assert!(out.iter().all(|p| p.data.starts_with(&[0x12, 0])));
+        assert!(out[0].key && out[30].key);
         assert!(out.windows(2).all(|w| w[0].dts < w[1].dts));
     }
 }

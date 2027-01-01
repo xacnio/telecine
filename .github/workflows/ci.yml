@@ -101,24 +101,24 @@ jobs:
           path: fuzz/artifacts
 
   macos:
-    # What builds on macOS: containers, packets, streaming, repair, recording.
+    # What builds on macOS: containers, packets, streaming, repair, recording, SVT-AV1 on Arm.
     if: ${{ !github.event.repository.private }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Opus sources
-        run: git submodule update --init --depth 1 vendor/opus
+      - name: Sources
+        run: git submodule update --init --depth 1 vendor/opus vendor/svt-av1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: |
-          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features svt-av1 -- -D warnings
           cargo clippy -p telecine-cli --all-targets -- -D warnings
       - name: Tests
         run: |
-          cargo test --lib
+          cargo test --lib --features svt-av1
           cargo test -p telecine-cli
       - name: Docs
         run: cargo doc --no-deps

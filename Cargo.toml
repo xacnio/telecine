@@ -20,8 +20,6 @@ exclude = [
     "vendor/svt-av1/test",
     "vendor/svt-av1/third_party/googletest",
     "vendor/svt-av1/Source/App",
-    "vendor/svt-av1/Source/Lib/ASM_NEON*",
-    "vendor/svt-av1/Source/Lib/ASM_ARM_CRC32",
     "vendor/svt-av1/ffmpeg_plugin",
     "vendor/svt-av1/snap",
 ]
@@ -117,7 +115,8 @@ x264 = ["dep:telecine-x264-sys"]
 ## program built with this feature comes under the GPL. Building it wants CMake and a
 ## C++ compiler, and nasm for speed.
 x265 = ["dep:telecine-x265-sys"]
-## Software AV1 with the vendored SVT-AV1. Building it wants CMake, and nasm for speed.
+## Software AV1 with the vendored SVT-AV1, for x86_64, and aarch64 on macOS and Linux.
+## Building it wants CMake, and on x86_64 nasm for speed (aarch64 needs no nasm).
 svt-av1 = []
 
 [build-dependencies]
