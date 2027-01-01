@@ -96,6 +96,20 @@ pub struct Args {
     /// Brings the audio to this loudness in LUFS, such as -14 or -23.
     #[arg(long, allow_negative_numbers = true)]
     loudness: Option<f64>,
+    /// Brings the audio's highest peak to this level in dBFS, such as -3,
+    /// or -1 when not given: one gain for each whole track. It goes by the
+    /// peak, not by how loud it sounds as --loudness does; with --loudness
+    /// it is the limiter's ceiling instead. Comes before --volume.
+    #[arg(long, value_name = "DB", num_args = 0..=1, default_missing_value = "-1",
+          value_parser = crate::detect::parse_db, allow_negative_numbers = true)]
+    normalize: Option<f64>,
+    /// Cuts the silence at the start and the end of the range, picture and
+    /// sound. With --copy the start goes back to a keyframe, except in a
+    /// regular MP4 or MOV.
+    #[arg(long)]
+    trim_silence: bool,
+    #[command(flatten)]
+    silence: crate::detect::SilenceArgs,
     /// Audio tracks to keep, from 1, such as 2 or 1,3; all by default. For a
     /// .wav, .flac, .aac or .mp3 output: the one to save, the first by default.
     #[arg(long, value_delimiter = ',', value_parser = parse_track)]
@@ -204,7 +218,7 @@ enum FlipArg {
 }
 
 /// A track number, from 1.
-fn parse_track(text: &str) -> std::result::Result<usize, String> {
+pub(crate) fn parse_track(text: &str) -> std::result::Result<usize, String> {
     match text.trim().parse::<usize>() {
         Ok(n) if n > 0 => Ok(n),
         _ => Err("give track numbers from 1".into()),
@@ -299,7 +313,7 @@ pub(crate) enum AudioArg {
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
-enum DecoderArg {
+pub(crate) enum DecoderArg {
     Auto,
     #[cfg(windows)]
     Mf,
@@ -394,6 +408,9 @@ pub fn run(args: Args) -> Result<()> {
     }
     let extension = std::path::Path::new(&args.output).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     if matches!(extension.as_deref(), Some("wav" | "flac" | "aac" | "mp3")) {
+        if args.trim_silence || args.normalize.is_some() {
+            return Err("--trim-silence and --normalize need a container: write .mka or .mp4 with --no-video".into());
+        }
         let track = args.audio_track.first().copied().unwrap_or(1);
         let stats = telecine::save_audio(&args.input, track - 1, &args.output)?;
         eprintln!(
@@ -409,9 +426,14 @@ pub fn run(args: Args) -> Result<()> {
         return picture(&args);
     }
     if args.copy || stream || crate::is_url(&args.input) {
-        let filters = args.crop.is_some() || args.rotate.is_some() || args.watermark.is_some() || args.loudness.is_some();
+        let filters = args.crop.is_some()
+            || args.rotate.is_some()
+            || args.watermark.is_some()
+            || args.loudness.is_some()
+            || args.normalize.is_some();
         if filters {
-            return Err("--crop, --rotate, --watermark and --loudness need encoding: leave out --copy".into());
+            let filters = "--crop, --rotate, --watermark, --loudness and --normalize";
+            return Err(format!("{filters} need encoding: leave out --copy").into());
         }
         let effects = args.fps.is_some()
             || args.speed.is_some()
@@ -431,6 +453,12 @@ pub fn run(args: Args) -> Result<()> {
         }
         if args.no_audio && args.no_video {
             return Err("--no-audio and --no-video leave nothing".into());
+        }
+        if args.trim_silence {
+            if crate::is_url(&args.input) {
+                return Err("--trim-silence needs a file, not a stream".into());
+            }
+            return copy(trimmed(args)?, stream);
         }
         copy(args, stream)
     } else {
@@ -527,6 +555,21 @@ fn picture(args: &Args) -> Result<()> {
     let bytes = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     eprintln!("wrote {}x{}, {:.1} KB", picture.width, picture.height, bytes as f64 / 1024.0);
     Ok(())
+}
+
+/// The arguments with --start and --end moved in to where the sound starts
+/// and ends.
+fn trimmed(mut args: Args) -> Result<Args> {
+    let mut detect = telecine::Detect::new(&args.input).silence(args.silence.silence_threshold, args.silence.min());
+    if args.start.is_some() || args.end.is_some() {
+        detect = detect.range(args.start.unwrap_or_default()..args.end.unwrap_or(Duration::from_secs(1 << 40)));
+    }
+    if !args.audio_track.is_empty() {
+        detect = detect.audio_tracks(args.audio_track.iter().map(|n| n - 1));
+    }
+    let range = detect.sound_range()?;
+    (args.start, args.end) = (Some(range.start), Some(range.end));
+    Ok(args)
 }
 
 /// Packets as they are into the new container or the stream.
@@ -723,6 +766,12 @@ fn encode(args: Args) -> Result<()> {
     }
     if let Some(lufs) = args.loudness {
         export = export.loudness(lufs);
+    }
+    if let Some(db) = args.normalize {
+        export = export.normalize(db);
+    }
+    if args.trim_silence {
+        export = export.trim_silence(args.silence.silence_threshold, args.silence.min());
     }
     if args.tags.strip_metadata {
         export = export.strip_metadata();
@@ -976,6 +1025,16 @@ pub struct SplitArgs {
     /// Keeps each part under this many megabytes, where keyframes allow.
     #[arg(long)]
     size: Option<f64>,
+    /// Starts parts at the scene changes (see telecine detect).
+    #[arg(long)]
+    at_scenes: bool,
+    /// Starts parts in the middle of each silence.
+    #[arg(long)]
+    at_silence: bool,
+    #[command(flatten)]
+    scene_level: crate::detect::SceneArgs,
+    #[command(flatten)]
+    silence: crate::detect::SilenceArgs,
     /// Writes fragmented MP4 or MOV.
     #[arg(long)]
     fragmented: bool,
@@ -984,13 +1043,20 @@ pub struct SplitArgs {
 }
 
 pub fn split(args: SplitArgs) -> Result<()> {
-    if args.every.is_none() && args.at.is_empty() && args.size.is_none() {
-        return Err("give --every, --at or --size".into());
+    if args.every.is_none() && args.at.is_empty() && args.size.is_none() && !args.at_scenes && !args.at_silence {
+        return Err("give --every, --at, --size, --at-scenes or --at-silence".into());
     }
     let output = args.output.clone().unwrap_or_else(|| args.input.clone());
     let container = container_for(&output, args.fragmented)
         .ok_or("the parts must end in .mp4, .mov, .mkv, .webm or .ts: give --output")?;
-    let mut split = telecine::Split::new(&args.input, &output).container(container).at(args.at.iter().copied());
+    let mut at = args.at.clone();
+    if args.at_scenes || args.at_silence {
+        let scenes = args.at_scenes.then_some(args.scene_level.scene_threshold);
+        let found = crate::detect::split_points(&args.input, scenes, args.at_silence.then_some(&args.silence))?;
+        eprintln!("cutting at {} points found", found.len());
+        at.extend(found);
+    }
+    let mut split = telecine::Split::new(&args.input, &output).container(container).at(at);
     if let Some(every) = args.every {
         split = split.every(every);
     }

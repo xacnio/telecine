@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use telecine::{AudioCodec, Container, Demuxer, SubtitleCodec, Track, TrackKind, VideoCodec};
 
 mod convert;
+mod detect;
 mod picture;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod play;
@@ -37,6 +38,9 @@ enum Command {
     Join(convert::JoinArgs),
     /// Cuts a file into parts at keyframes, without encoding.
     Split(convert::SplitArgs),
+    /// Finds where a file is silent, where its picture is black and where
+    /// its scenes change.
+    Detect(detect::Args),
     /// Finishes a recording that was cut off, such as by a crash.
     Repair(convert::RepairArgs),
     /// Records the screen and its sound.
@@ -58,6 +62,7 @@ fn main() -> ExitCode {
         Command::Convert(args) => convert::run(*args),
         Command::Join(args) => convert::join(args),
         Command::Split(args) => convert::split(args),
+        Command::Detect(args) => detect::run(args),
         Command::Repair(args) => convert::repair(args),
         Command::Record(args) => record::run(args),
         Command::AudioDevices => record::devices(),
