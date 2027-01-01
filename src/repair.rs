@@ -93,7 +93,7 @@ fn close_fragmented(path: &Path) -> Result<bool> {
     }
     file.set_len(end)?;
     file.seek(SeekFrom::Start(end))?;
-    file.write_all(&mfra(&index))?;
+    file.write_all(&mfra(VIDEO_TRACK, &index))?;
     // The length the recorder never got to write.
     if let Some((at, timescale)) = crate::output::mehd_field(&scanned.init) {
         // The init was read from the file's start; make sure the box is there.

@@ -132,7 +132,7 @@ impl NvencEncoder {
             width: cfg.width,
             height: cfg.height,
             fps: cfg.fps,
-            keyint: cfg.fps * cfg.keyframe_secs.max(1),
+            keyint: cfg.keyint.max(1),
             mode,
             kbps,
             max_kbps,

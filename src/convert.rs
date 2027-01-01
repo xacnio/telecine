@@ -22,7 +22,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_PROCESSOR_CAPS, D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION, D3D11_VIDEO_PROCESSOR_ROTATION,
+    D3D11_VIDEO_PROCESSOR_CAPS, D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_MIRROR, D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION,
+    D3D11_VIDEO_PROCESSOR_ROTATION,
     D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -51,6 +52,8 @@ pub(crate) struct Converter {
     crop: Option<(u32, u32, u32, u32)>,
     /// Quarter turns clockwise.
     turns: u32,
+    /// Mirrored left to right and top to bottom, before turning.
+    flip: (bool, bool),
     /// Width and height of an input pixel.
     pixel_aspect: (u32, u32),
 }
@@ -128,6 +131,7 @@ impl Converter {
             state: None,
             crop: None,
             turns: 0,
+            flip: (false, false),
             pixel_aspect: (1, 1),
         })
     }
@@ -137,6 +141,12 @@ impl Converter {
     pub fn set_view(&mut self, crop: Option<(u32, u32, u32, u32)>, turns: u32) {
         self.crop = crop;
         self.turns = turns % 4;
+        self.state = None;
+    }
+
+    /// Mirrors the input left to right and top to bottom, before turning it.
+    pub fn set_flip(&mut self, flip: (bool, bool)) {
+        self.flip = flip;
         self.state = None;
     }
 
@@ -355,6 +365,17 @@ impl Converter {
                 }
                 let rotation = D3D11_VIDEO_PROCESSOR_ROTATION(self.turns as i32);
                 ctx.VideoProcessorSetStreamRotation(&processor, 0, true, rotation);
+            }
+            if self.flip != (false, false) {
+                let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
+                enumerator.GetVideoProcessorCaps(&mut caps).context("Reading the converter's abilities")?;
+                let mirrors = caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_MIRROR.0 as u32 != 0;
+                let context = self.video_context.cast::<ID3D11VideoContext1>().ok();
+                let Some(context) = context.filter(|_| mirrors) else {
+                    return Err(Error::Unsupported("the GPU's video processor can't mirror pictures".into()));
+                };
+                // It mirrors before it turns.
+                context.VideoProcessorSetStreamMirror(&processor, 0, true, self.flip.0, self.flip.1);
             }
             // Bars around a resized window come out black.
             let black = D3D11_VIDEO_COLOR {

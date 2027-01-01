@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::audio::{self, Cut, CHANNELS, SAMPLE_RATE};
+use super::audio::{self, Input, CHANNELS, SAMPLE_RATE};
 use super::sound::SoundOut;
 use super::{container_for, output_size, Export};
 use crate::clock::HNS_PER_SEC;
@@ -128,6 +128,13 @@ impl Join {
     /// When encoding, the video rate control; see [`Export::rate`].
     pub fn rate(mut self, rate: RateControl) -> Self {
         self.export = self.export.rate(rate);
+        self
+    }
+
+    /// When encoding, seconds from one keyframe to the next; see
+    /// [`Export::keyframe_interval`].
+    pub fn keyframe_interval(mut self, secs: f64) -> Self {
+        self.export = self.export.keyframe_interval(secs);
         self
     }
 
@@ -291,7 +298,7 @@ impl Join {
                 crate::mf::com_thread()?;
                 let name = pieces.iter().find_map(|p| p.names.get(track).cloned().flatten());
                 let name = name.unwrap_or_else(|| format!("Track {}", track + 1));
-                let encoder = match SoundOut::new(codec, SAMPLE_RATE, CHANNELS, kbps) {
+                let encoder = match SoundOut::new(codec, SAMPLE_RATE, CHANNELS as u32, kbps) {
                     Ok(encoder) => {
                         let _ = ready_tx.send(Ok(encoder.track(&name)));
                         encoder
@@ -376,8 +383,9 @@ fn sound(pieces: &[Piece], track: usize, mut encoder: SoundOut, mux: &SyncSender
         let end = to_frames(piece.offset + piece.length);
         if let Some(source) = piece.tracks.get(track) {
             let origin = crate::demuxer::first_shown(&piece.path, video_id(&piece.path)?)?;
-            let cut = Cut { path: piece.path.clone(), track: source.clone(), origin, range: (0, piece.length) };
-            cut.read(|samples| {
+            let path = piece.path.clone();
+            let cut = Input { path, track: source.clone(), origin, range: (0, piece.length), retimed: false };
+            cut.read((SAMPLE_RATE, CHANNELS), |samples| {
                 let room = ((end - written).max(0) as usize).min(samples.len() / channels);
                 encoder.encode(&samples[..room * channels], &mut packets)?;
                 written += room as i64;

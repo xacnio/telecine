@@ -240,7 +240,7 @@ pub use encode::{hardware_encoders, Encoder, HardwareEncoder, Tuning};
 #[cfg(all(windows, any(feature = "x264", feature = "x265", feature = "svt-av1")))]
 pub use encode::soft::Preset;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-pub use export::{Corner, Export, ExportStats, Join, JoinMethod, JoinStats, Rotation, Watermark};
+pub use export::{Corner, Export, ExportStats, Flip, Join, JoinMethod, JoinStats, Rotation, Watermark};
 #[cfg(windows)]
 pub use gpu::GpuPriority;
 #[cfg(windows)]

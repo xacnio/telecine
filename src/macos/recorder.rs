@@ -51,8 +51,9 @@ pub(crate) fn run(cfg: RecorderBuilder, running: Running, ready: SyncSender<Resu
 
         // About two seconds of packets; the writer only stalls on a stalled disk.
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(cfg.fps as usize * 2 + 256);
+        let keyint = cfg.fps * cfg.keyframe_secs;
         let settings =
-            VideoSettings { codec: cfg.codec, width, height, fps: cfg.fps, rate: cfg.rate, keyframe_secs: cfg.keyframe_secs, nv12: false };
+            VideoSettings { codec: cfg.codec, width, height, fps: cfg.fps, rate: cfg.rate, keyint, nv12: false };
         let encoder = VideoEncoder::new(&settings, mux_tx.clone())?;
         let options = Options {
             size: (width, height),

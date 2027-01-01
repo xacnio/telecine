@@ -195,8 +195,10 @@ pub(crate) struct Mp4File {
     sequence: u32,
     /// Subtracted from every time, 100 ns.
     base: Option<i64>,
-    /// `(video decode time, moof offset)` per fragment.
+    /// `(decode time, moof offset)` per fragment of the track indexed: the
+    /// video, or the first audio track of a file without one.
     index: Vec<(u64, u64)>,
+    index_track: Option<u32>,
     /// Video end so far, 100 ns after `base`.
     end: i64,
     /// Where the `mehd` length goes in the file, and the movie timescale.
@@ -214,6 +216,7 @@ impl Mp4File {
             sequence: 0,
             base: None,
             index: Vec::new(),
+            index_track: None,
             end: 0,
             mehd: None,
         };
@@ -274,11 +277,14 @@ impl Mp4File {
         self.sequence += 1;
         let mut moof = fragment.data[..fragment.moof_len].to_vec();
         moof[fragment.sequence_at..fragment.sequence_at + 4].copy_from_slice(&self.sequence.to_be_bytes());
+        // The video track comes first in a fragment that has one.
+        let first = fragment.times.first().map(|t| t.2);
+        let indexed = *self.index_track.get_or_insert(first.unwrap_or(VIDEO_TRACK));
         for &(at, timescale, track) in &fragment.times {
             let time = u64::from_be_bytes(moof[at..at + 8].try_into().unwrap());
             let time = time.saturating_sub(rescale(base, timescale).max(0) as u64);
             moof[at..at + 8].copy_from_slice(&time.to_be_bytes());
-            if track == VIDEO_TRACK && fragment.key {
+            if track == indexed && fragment.key {
                 self.index.push((time, self.offset));
             }
         }
@@ -290,7 +296,7 @@ impl Mp4File {
     /// in front. If that fails the fragmented file stays.
     pub fn finish(mut self) -> Result<u64> {
         let index = std::mem::take(&mut self.index);
-        self.write(&mfra(&index))?;
+        self.write(&mfra(self.index_track.unwrap_or(VIDEO_TRACK), &index))?;
         self.out.flush()?;
         if let Some((at, timescale)) = self.mehd {
             let file = self.out.get_mut();

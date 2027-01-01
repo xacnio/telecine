@@ -114,7 +114,7 @@ impl Cpu {
     fn new(s: &VideoSettings, mux: SyncSender<MuxMsg>) -> Result<Self> {
         use crate::soft::{Library, Preset, SoftCodec};
         let preset = if s.nv12 { Preset::Medium } else { Preset::Veryfast };
-        let keyint = s.fps.max(1) * s.keyframe_secs.max(1);
+        let keyint = s.keyint.max(1);
         let library = if s.codec == VideoCodec::Vp8 { Library::Vp8 } else { Library::Vp9 };
         let mut codec = SoftCodec::new(library, s.width, s.height, s.fps, keyint, preset, (s.rate, 0))?;
         let (width, height) = (s.width as usize, s.height as usize);
@@ -220,7 +220,8 @@ pub(crate) struct VideoSettings {
     pub height: u32,
     pub fps: u32,
     pub rate: RateControl,
-    pub keyframe_secs: u32,
+    /// Frames from one keyframe to the next.
+    pub keyint: u32,
     /// Frames come as NV12 through [`VideoEncoder::encode_nv12`], tagged
     /// BT.709, and the encoder may take its time; else as captured
     /// `CVPixelBuffer`s in real time.
@@ -317,8 +318,8 @@ impl Vt {
             let _ = self.set(ffi::kVTCompressionPropertyKey_ExpectedFrameRate, fps.0);
             // Some encoders, such as the software one on Macs without a media engine,
             // take the interval only in frames.
-            let interval = Cf::f64(s.keyframe_secs.max(1) as f64);
-            let frames = Cf::i32((s.keyframe_secs.max(1) * s.fps.max(1)).min(i32::MAX as u32) as i32);
+            let interval = Cf::f64(s.keyint.max(1) as f64 / s.fps.max(1) as f64);
+            let frames = Cf::i32(s.keyint.clamp(1, i32::MAX as u32) as i32);
             let by_time = self.set(ffi::kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, interval.0);
             let by_count = self.set(ffi::kVTCompressionPropertyKey_MaxKeyFrameInterval, frames.0);
             if by_time != 0 {

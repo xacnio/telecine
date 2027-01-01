@@ -14,16 +14,22 @@ use crate::Decoder;
 pub use join::{Join, JoinMethod, JoinStats};
 pub(crate) use sound::silent_packet;
 
+mod alone;
 mod audio;
 mod join;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod portable;
+#[cfg(test)]
+mod round_trip;
 mod sound;
+mod stretch;
+mod timeline;
 #[cfg(windows)]
 mod windows;
 
 /// Cuts a part of a file and encodes it again. Every audio track is kept,
-/// with its title.
+/// with its title, unless [`audio_tracks`](Self::audio_tracks) picks some or
+/// [`mix_audio`](Self::mix_audio) mixes them.
 ///
 /// The crate's [`Demuxer`](crate::Demuxer) reads the source and
 /// [`VideoDecoder`](crate::VideoDecoder)'s decoders decode it. On Windows
@@ -60,6 +66,29 @@ pub struct Export {
     loudness: Option<f64>,
     metadata: Vec<(String, String)>,
     keep_metadata: bool,
+    flip: (bool, bool),
+    frame_rate: Option<(u32, u32)>,
+    keyframe_secs: Option<f64>,
+    speed: f64,
+    fades: (Duration, Duration),
+    no_audio: bool,
+    no_video: bool,
+    audio_tracks: Option<Vec<usize>>,
+    mix_audio: bool,
+    added_audio: Option<(PathBuf, bool)>,
+    audio_offset: f64,
+    volume: f32,
+    channels: Option<u16>,
+    sample_rate: Option<u32>,
+}
+
+/// A mirroring of the picture, for [`Export::flip`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flip {
+    /// Left and right swap.
+    Horizontal,
+    /// Top and bottom swap.
+    Vertical,
 }
 
 /// A turn of the picture, for [`Export::rotate`].
@@ -208,6 +237,20 @@ impl Export {
             loudness: None,
             metadata: Vec::new(),
             keep_metadata: true,
+            flip: (false, false),
+            frame_rate: None,
+            keyframe_secs: None,
+            speed: 1.0,
+            fades: (Duration::ZERO, Duration::ZERO),
+            no_audio: false,
+            no_video: false,
+            audio_tracks: None,
+            mix_audio: false,
+            added_audio: None,
+            audio_offset: 0.0,
+            volume: 1.0,
+            channels: None,
+            sample_rate: None,
         }
     }
 
@@ -260,8 +303,9 @@ impl Export {
     }
 
     /// The audio codec, AAC by default. A track already in it, AAC-LC, is
-    /// copied without encoding on macOS and Linux when nothing changes its
-    /// sound (no [`loudness`](Self::loudness)).
+    /// copied without encoding when nothing changes its sound (no
+    /// [`loudness`](Self::loudness), volume, speed or fade, not mixed, and no
+    /// rate or channel count).
     pub fn audio_codec(mut self, codec: AudioCodec) -> Self {
         self.audio_codec = codec;
         self
@@ -283,6 +327,132 @@ impl Export {
     /// Turns the picture. On Windows it needs a GPU whose video processor can.
     pub fn rotate(mut self, rotation: Rotation) -> Self {
         self.rotation = Some(rotation);
+        self
+    }
+
+    /// Mirrors the picture, before it is turned. Both ways together turn it
+    /// upside down. On Windows it needs a GPU whose video processor can.
+    pub fn flip(mut self, flip: Flip) -> Self {
+        match flip {
+            Flip::Horizontal => self.flip.0 = true,
+            Flip::Vertical => self.flip.1 = true,
+        }
+        self
+    }
+
+    /// Writes `numerator / denominator` frames a second, such as 30000/1001,
+    /// dropping or repeating frames by their time. By default the source's
+    /// frames are kept as they come; with a [`speed`](Self::speed) the
+    /// source's rate is kept.
+    pub fn frame_rate(mut self, numerator: u32, denominator: u32) -> Self {
+        self.frame_rate = (numerator > 0 && denominator > 0).then_some((numerator, denominator));
+        self
+    }
+
+    /// Seconds from one keyframe to the next, 2 by default; at least one
+    /// frame, at most a minute. Every encoder takes it.
+    pub fn keyframe_interval(mut self, secs: f64) -> Self {
+        self.keyframe_secs = Some(secs.clamp(0.0, 60.0));
+        self
+    }
+
+    /// Plays `factor` times as fast, 0.25 to 4: frames are retimed and the
+    /// sound is stretched or squeezed to match, keeping its pitch. The range
+    /// is the source's; the output is as long divided by the factor.
+    pub fn speed(mut self, factor: f64) -> Self {
+        self.speed = if factor.is_finite() { factor.clamp(0.25, 4.0) } else { 1.0 };
+        self
+    }
+
+    /// Fades the picture in from black and the sound in from silence over
+    /// this long at the start of the output.
+    pub fn fade_in(mut self, length: Duration) -> Self {
+        self.fades.0 = length;
+        self
+    }
+
+    /// Fades the picture out to black and the sound to silence over this
+    /// long at the end of the output.
+    pub fn fade_out(mut self, length: Duration) -> Self {
+        self.fades.1 = length;
+        self
+    }
+
+    /// Leaves the audio out.
+    pub fn no_audio(mut self) -> Self {
+        self.no_audio = true;
+        self
+    }
+
+    /// Leaves the video out: the audio alone in the container, MP4, MOV,
+    /// Matroska or WebM.
+    pub fn no_video(mut self) -> Self {
+        self.no_video = true;
+        self
+    }
+
+    /// Keeps only these audio tracks of the source, counted from 0, in this order.
+    pub fn audio_tracks(mut self, tracks: impl IntoIterator<Item = usize>) -> Self {
+        self.audio_tracks = Some(tracks.into_iter().collect());
+        self
+    }
+
+    /// Mixes every audio track, an [added](Self::add_audio) one too, into
+    /// one, each in its place in time, such as a game's sound and a
+    /// microphone recorded beside it. A limiter keeps the sum under full
+    /// scale.
+    pub fn mix_audio(mut self) -> Self {
+        self.mix_audio = true;
+        self
+    }
+
+    /// Adds the first audio track of another file as one more track, from
+    /// the output's start (see [`audio_offset`](Self::audio_offset)), cut
+    /// to the output's length. It plays at its own speed whatever the
+    /// [`speed`](Self::speed).
+    pub fn add_audio(mut self, path: impl AsRef<Path>) -> Self {
+        self.added_audio = Some((path.as_ref().to_path_buf(), false));
+        self
+    }
+
+    /// Like [`add_audio`](Self::add_audio), in place of the source's audio.
+    pub fn replace_audio(mut self, path: impl AsRef<Path>) -> Self {
+        self.added_audio = Some((path.as_ref().to_path_buf(), true));
+        self
+    }
+
+    /// Seconds into the output the added audio starts at; below zero, how
+    /// far into its file the output starts.
+    pub fn audio_offset(mut self, secs: f64) -> Self {
+        self.audio_offset = if secs.is_finite() { secs } else { 0.0 };
+        self
+    }
+
+    /// Multiplies the sound by `gain`, after the [`loudness`](Self::loudness)
+    /// if there is one. Above 1 a limiter keeps peaks under full scale.
+    pub fn volume(mut self, gain: f32) -> Self {
+        self.volume = if gain.is_finite() { gain.max(0.0) } else { 1.0 };
+        self
+    }
+
+    /// [`volume`](Self::volume) in decibels.
+    pub fn volume_db(self, db: f32) -> Self {
+        self.volume(10f32.powf(db / 20.0))
+    }
+
+    /// Mixes the sound down to 1 (mono) or 2 (stereo) channels; 2 by
+    /// default. Surround sound takes the usual weights: centre and
+    /// surrounds at -3 dB, LFE left out.
+    pub fn channels(mut self, channels: u16) -> Self {
+        self.channels = Some(channels.clamp(1, 2));
+        self
+    }
+
+    /// Resamples the sound to `hz`; 48 kHz by default. The codec has to take
+    /// the rate: Opus takes 8, 12, 16, 24 and 48 kHz, AAC and MP3 the usual
+    /// ones.
+    pub fn sample_rate(mut self, hz: u32) -> Self {
+        self.sample_rate = Some(hz.clamp(8_000, 192_000));
         self
     }
 
@@ -342,6 +512,7 @@ impl Export {
     pub fn run(self, progress: impl FnMut(f64) -> bool + Send) -> Result<ExportStats> {
         // On a thread of its own, so on Windows the work is in the MTA whatever
         // the caller's thread is.
+        self.check()?;
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
@@ -357,6 +528,75 @@ impl Export {
                 .join()
                 .unwrap_or(Err(Error::Stopped("the export")))
         })
+    }
+}
+
+impl Export {
+    /// What the audio tracks do.
+    fn audio_settings(&self) -> audio::Settings {
+        audio::Settings {
+            codec: self.audio_codec,
+            kbps: self.audio_kbps,
+            loudness: self.loudness,
+            volume: self.volume,
+            rate: self.sample_rate,
+            channels: self.channels,
+            speed: self.speed,
+            fades: (self.fades.0.as_secs_f64(), self.fades.1.as_secs_f64()),
+            mix: self.mix_audio,
+        }
+    }
+
+    /// The output's audio tracks and what each is made of: the source's
+    /// from `origin` (its packets' time of the first frame) over `range`,
+    /// an added file's, mixed or not, into an output `length` long.
+    fn planned_audio(
+        &self,
+        names: &[Option<String>],
+        origin: i64,
+        range: (i64, i64),
+        length: i64,
+    ) -> Result<Vec<audio::Planned>> {
+        if self.no_audio {
+            return Ok(Vec::new());
+        }
+        let replaced = self.added_audio.as_ref().is_some_and(|(_, replace)| *replace);
+        let mut planned = match replaced {
+            true => Vec::new(),
+            false => audio::source_inputs(&self.source, self.audio_tracks.as_deref(), names, origin, range)?,
+        };
+        if let Some((path, _)) = &self.added_audio {
+            let offset = (self.audio_offset * crate::clock::HNS_PER_SEC as f64).round() as i64;
+            planned.push(audio::added_input(path, offset, length)?);
+        }
+        Ok(audio::mixed(planned, &self.audio_settings()))
+    }
+
+    /// The output's frame rate as a fraction when frames go onto its ticks:
+    /// the one asked for, else the source's when the speed changes.
+    fn output_rate(&self, source_fps: f64) -> Option<(u32, u32)> {
+        self.frame_rate.or((self.speed != 1.0).then(|| timeline::fraction(source_fps)))
+    }
+
+    /// Frames from one keyframe to the next at `fps`.
+    fn keyint(&self, fps: f64) -> u32 {
+        (self.keyframe_secs.unwrap_or(2.0) * fps).round().max(1.0) as u32
+    }
+
+    /// The fades as 100 ns.
+    fn fades_hns(&self) -> (i64, i64) {
+        ((self.fades.0.as_nanos() / 100) as i64, (self.fades.1.as_nanos() / 100) as i64)
+    }
+
+    /// Fails early on what can't be done.
+    fn check(&self) -> Result<()> {
+        if self.no_audio && self.no_video {
+            return Err(Error::Unsupported("nothing to export: no audio and no video".into()));
+        }
+        if self.no_audio && (self.added_audio.is_some() || self.mix_audio) {
+            return Err(Error::Unsupported("adding or mixing audio needs the audio: leave out no_audio".into()));
+        }
+        Ok(())
     }
 }
 

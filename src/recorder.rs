@@ -833,7 +833,7 @@ fn video_thread(
             height,
             fps: cfg.fps,
             rate: cfg.rate,
-            keyframe_secs: cfg.keyframe_secs,
+            keyint: cfg.fps * cfg.keyframe_secs,
             tuning: cfg.tuning,
         };
         // Open every audio source first, so a missing device fails the start.

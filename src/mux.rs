@@ -155,7 +155,7 @@ struct AudioPart {
 }
 
 pub(crate) fn run(mut cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outputs>, stats: &MuxStats) -> Result<()> {
-    let mut writer = Writer { sequence: 0, video_scale: cfg.fps * 1000, outputs, stats };
+    let mut writer = Writer { sequence: 0, video_scale: cfg.fps * 1000, outputs, stats, audio_only: false };
     let size = (cfg.width > 0 && cfg.height > 0).then_some((cfg.width, cfg.height));
     let mut sets = ParameterSets { av1_size: size, ..Default::default() };
     let mut started = false;
@@ -274,11 +274,79 @@ pub(crate) fn run(mut cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outp
     writer.finish()
 }
 
+/// Like [`run`] for audio tracks alone, with no video: a fragment about
+/// every second of sound. Video messages are left out.
+pub(crate) fn run_audio(
+    mut cfg: MuxConfig,
+    rx: Receiver<MuxMsg>,
+    outputs: &Mutex<Outputs>,
+    stats: &MuxStats,
+) -> Result<()> {
+    let mut writer = Writer { sequence: 0, video_scale: 1000, outputs, stats, audio_only: true };
+    let queue = |rate| AudioQueue { rate, packets: VecDeque::new(), queued: 0, base: None, written: 0, done: false };
+    let mut audio: Vec<AudioQueue> = cfg.audio.iter().map(|t| queue(t.sample_rate)).collect();
+    let mut started = false;
+    let mut boundary = HNS_PER_SEC;
+    let take_all = |audio: &mut [AudioQueue], end: Option<i64>| -> Vec<AudioPart> {
+        audio.iter_mut().enumerate().filter_map(|(i, q)| q.take(audio_track_id(i), end)).collect()
+    };
+    for msg in rx {
+        match msg {
+            MuxMsg::Audio(track, packet) => {
+                let samples = cfg.audio.get(track).map_or(0, |t| t.frame);
+                if let Some(queue) = audio.get_mut(track) {
+                    queue.push(packet, samples);
+                }
+            }
+            MuxMsg::AudioSized(track, packet, samples) => {
+                if let Some(queue) = audio.get_mut(track) {
+                    queue.push(packet, samples);
+                }
+            }
+            MuxMsg::AudioDelay(track, samples) => {
+                if let Some(track) = cfg.audio.get_mut(track).filter(|_| !started) {
+                    track.delay += samples;
+                }
+            }
+            MuxMsg::AudioEnd(track) => {
+                if let Some(queue) = audio.get_mut(track) {
+                    queue.done = true;
+                }
+            }
+            MuxMsg::Video(_) | MuxMsg::VideoEnd => {}
+        }
+        if !started && audio.iter().any(|q| q.base.is_some()) {
+            writer.init(&cfg, &ParameterSets::default(), &[], 0)?;
+            started = true;
+        }
+        while started
+            && audio.iter().any(|q| !q.packets.is_empty())
+            && audio.iter().all(|q| q.done || q.end() >= boundary)
+        {
+            let parts = take_all(&mut audio, Some(boundary));
+            writer.fragment(&[], boundary, &parts)?;
+            boundary += HNS_PER_SEC;
+        }
+        if audio.iter().all(|q| q.done) {
+            break;
+        }
+    }
+    if !started {
+        return Err(Error::Unsupported("no audio to write".into()));
+    }
+    let end = audio.iter().map(AudioQueue::end).max().unwrap_or(boundary);
+    let parts = take_all(&mut audio, None);
+    writer.fragment(&[], end, &parts)?;
+    writer.finish()
+}
+
 struct Writer<'a> {
     sequence: u32,
     video_scale: u32,
     outputs: &'a Mutex<Outputs>,
     stats: &'a MuxStats,
+    /// No video track: every fragment starts a file.
+    audio_only: bool,
 }
 
 impl Writer<'_> {
@@ -307,7 +375,8 @@ impl Writer<'_> {
             // The field order, if the source gave it.
             VideoCodec::Mjpeg => Some(given.unwrap_or_default()),
         }
-        .ok_or(Error::Unsupported("the first keyframe had no parameter sets".into()))?;
+        .ok_or(Error::Unsupported("the first keyframe had no parameter sets".into()));
+        let config = if self.audio_only { Vec::new() } else { config? };
 
         let mut b = Boxes::default();
         let ftyp = b.open(b"ftyp");
@@ -422,6 +491,9 @@ impl Writer<'_> {
         b.close(minf);
         b.close(mdia);
         b.close(trak);
+        if self.audio_only {
+            b.data.truncate(trak);
+        }
 
         for (i, audio) in cfg.audio.iter().enumerate() {
             let trak = b.open(b"trak");
@@ -532,7 +604,8 @@ impl Writer<'_> {
         }
 
         let mvex = b.open(b"mvex");
-        for track in (0..=cfg.audio.len()).map(|i| VIDEO_TRACK + i as u32) {
+        let tracks = (0..=cfg.audio.len()).map(|i| VIDEO_TRACK + i as u32);
+        for track in tracks.filter(|&t| t != VIDEO_TRACK || !self.audio_only) {
             let trex = b.full(b"trex", 0, 0);
             b.u32(track);
             b.u32(1);
@@ -638,7 +711,8 @@ impl Writer<'_> {
             data.extend_from_slice(&sample.data);
         }
         let mut audio_samples = 0;
-        let mut start = video.first().map_or(i64::MAX, |s| s.dts);
+        // Audio alone keeps its timeline from 0, where the recording starts.
+        let mut start = if self.audio_only { 0 } else { video.first().map_or(i64::MAX, |s| s.dts) };
         for part in audio {
             for (packet, _) in &part.packets {
                 data.extend_from_slice(&packet.data);
@@ -646,7 +720,7 @@ impl Writer<'_> {
             audio_samples += part.packets.len() as u64;
             start = start.min((part.time as i128 * HNS_PER_SEC as i128 / part.rate as i128) as i64);
         }
-        let key = video.first().is_some_and(|s| s.key);
+        let key = self.audio_only || video.first().is_some_and(|s| s.key);
         let fragment = Fragment { data, moof_len, sequence_at, times, start, end, key };
         let mut outputs = self.outputs.lock().unwrap();
         outputs.fragment(fragment)?;
@@ -672,12 +746,13 @@ impl Writer<'_> {
     }
 }
 
-/// `mfra` with a `tfra` over the video track: `(decode time, moof offset)` per fragment.
-pub(crate) fn mfra(index: &[(u64, u64)]) -> Vec<u8> {
+/// `mfra` with a `tfra` over `track`, the video's or the first audio's:
+/// `(decode time, moof offset)` per fragment.
+pub(crate) fn mfra(track: u32, index: &[(u64, u64)]) -> Vec<u8> {
     let mut b = Boxes::default();
     let mfra = b.open(b"mfra");
     let tfra = b.full(b"tfra", 1, 0);
-    b.u32(VIDEO_TRACK);
+    b.u32(track);
     // 1-byte traf, trun and sample numbers.
     b.u32(0);
     b.u32(index.len() as u32);

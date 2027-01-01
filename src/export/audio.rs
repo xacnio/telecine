@@ -1,12 +1,13 @@
 //! The audio of an export on every system: each track read with the crate's
-//! demuxer and decoder, cut, brought to a loudness and encoded, or copied,
-//! on a thread of its own.
+//! demuxer and decoder, cut, retimed, mixed, faded, brought to a loudness
+//! and encoded, or copied, on a thread of its own.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread::JoinHandle;
 
 use super::sound::SoundOut;
+use super::stretch::Stretch;
 use crate::clock::HNS_PER_SEC;
 use crate::codec::AudioCodec;
 use crate::error::{Error, Result};
@@ -15,9 +16,12 @@ use crate::mux::{AudioTrack, MuxMsg, Packet};
 use crate::demuxer::open_demuxer;
 use crate::{AudioDecoder, Demuxer, Track, TrackKind};
 
-/// The sound of an export: 48 kHz stereo.
+/// The sound of an export unless asked otherwise: 48 kHz stereo.
 pub(super) const SAMPLE_RATE: u32 = 48_000;
-pub(super) const CHANNELS: u32 = 2;
+pub(super) const CHANNELS: u16 = 2;
+
+/// Why a reader stops when nothing more is wanted of it.
+const ENOUGH: &str = "the audio (enough read)";
 
 /// The audio tracks of an export, started.
 pub(super) struct Tracks {
@@ -28,40 +32,138 @@ pub(super) struct Tracks {
 }
 
 /// What an export does with its audio.
+#[derive(Clone, Debug)]
 pub(super) struct Settings {
     pub codec: AudioCodec,
     pub kbps: u32,
     pub loudness: Option<f64>,
+    /// Gain after the loudness, as a factor.
+    pub volume: f32,
+    pub rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub speed: f64,
+    /// Seconds of fade at the start and at the end.
+    pub fades: (f64, f64),
+    /// Every track into one.
+    pub mix: bool,
+}
+
+impl Settings {
+    /// The rate and channels of the encoded tracks.
+    pub fn format(&self) -> (u32, u16) {
+        (self.rate.unwrap_or(SAMPLE_RATE), self.channels.unwrap_or(CHANNELS))
+    }
+
+    /// Whether anything changes the sound, so no track can be copied.
+    fn changes_sound(&self) -> bool {
+        self.loudness.is_some() || self.volume != 1.0 || self.speed != 1.0 || self.fades != (0.0, 0.0)
+    }
+
+    /// Whether `track` is copied: AAC-LC to AAC, with nothing changing its sound.
+    pub fn copies(&self, track: &Track) -> bool {
+        let TrackKind::Audio { sample_rate, channels, .. } = track.kind else { return false };
+        !self.changes_sound()
+            && copies_as(track, self.codec)
+            && self.rate.is_none_or(|r| r == sample_rate)
+            && self.channels.is_none_or(|c| c == channels)
+    }
+}
+
+/// One stream of sound an output track is made of.
+#[derive(Clone)]
+pub(super) struct Input {
+    pub path: PathBuf,
+    pub track: Track,
+    /// The packets' time of the output's start before `range`: the video's
+    /// first frame for the source.
+    pub origin: i64,
+    /// The part read, 100 ns from `origin`.
+    pub range: (i64, i64),
+    /// Played at the export's speed: the source's tracks, not an added file.
+    pub retimed: bool,
+}
+
+/// An output track: its name and what it is made of, one input or several
+/// mixed.
+pub(super) struct Planned {
+    pub name: String,
+    pub inputs: Vec<Input>,
+}
+
+/// The source's audio tracks `tracks` asks for, all by default, as inputs.
+pub(super) fn source_inputs(
+    source: &Path,
+    tracks: Option<&[usize]>,
+    names: &[Option<String>],
+    origin: i64,
+    range: (i64, i64),
+) -> Result<Vec<Planned>> {
+    let all = audio_tracks(source)?;
+    let picked: Vec<usize> = match tracks {
+        Some(tracks) => tracks.to_vec(),
+        None => (0..all.len()).collect(),
+    };
+    picked
+        .into_iter()
+        .map(|index| {
+            let track = all.get(index).cloned().ok_or_else(|| {
+                Error::Unsupported(format!("no audio track {}: the source has {}", index + 1, all.len()))
+            })?;
+            let name = names.get(index).cloned().flatten().unwrap_or_else(|| format!("Track {}", index + 1));
+            let input = Input { path: source.to_path_buf(), track, origin, range, retimed: true };
+            Ok(Planned { name, inputs: vec![input] })
+        })
+        .collect()
+}
+
+/// The first audio track of `path` as an input that starts `offset` (100 ns)
+/// into an output `length` long, or that far into the file if negative.
+pub(super) fn added_input(path: &Path, offset: i64, length: i64) -> Result<Planned> {
+    let mut demuxer = open_demuxer(path)?;
+    let track = demuxer.tracks().iter().find(|t| matches!(t.kind, TrackKind::Audio { .. })).cloned();
+    let track = track.ok_or_else(|| Error::Unsupported(format!("{} has no audio", path.display())))?;
+    AudioDecoder::for_track(&track, Some((SAMPLE_RATE, CHANNELS)))?;
+    // Times count from its first packet.
+    let origin = loop {
+        match demuxer.read()? {
+            Some(packet) if packet.track == track.id => break packet.pts,
+            Some(_) => {}
+            None => break 0,
+        }
+    };
+    let name = path.file_stem().map_or_else(|| "Added".to_string(), |s| s.to_string_lossy().into_owned());
+    let input = Input { path: path.to_path_buf(), track, origin, range: (-offset, length - offset), retimed: false };
+    Ok(Planned { name, inputs: vec![input] })
+}
+
+/// `planned` as one track when the settings mix.
+pub(super) fn mixed(planned: Vec<Planned>, settings: &Settings) -> Vec<Planned> {
+    if !settings.mix || planned.len() < 2 {
+        return planned;
+    }
+    vec![Planned { name: "Mix".into(), inputs: planned.into_iter().flat_map(|p| p.inputs).collect() }]
 }
 
 impl Tracks {
-    /// Opens every track of `tracks` from `source`, encoders first, as the
-    /// file header describes them. `origin` is the time of the video's first
-    /// frame on the packets' clock, `range` 100 ns from it.
-    pub fn open(
-        source: &Path,
-        tracks: Vec<Track>,
-        names: &[Option<String>],
-        settings: &Settings,
-        origin: i64,
-        range: (i64, i64),
-    ) -> Result<Self> {
+    /// Opens every track of `planned`, encoders first, as the file header
+    /// describes them. `length` is the output's, 100 ns.
+    pub fn open(planned: Vec<Planned>, settings: &Settings, length: i64) -> Result<Self> {
         let mut out = Self { described: Vec::new(), threads: Vec::new(), go: Vec::new() };
-        for (index, track) in tracks.into_iter().enumerate() {
-            let name = names.get(index).cloned().flatten().unwrap_or_else(|| format!("Track {}", index + 1));
-            let copy = settings.loudness.is_none() && copies_as(&track, settings.codec);
+        for (index, Planned { name, inputs }) in planned.into_iter().enumerate() {
+            let copy = matches!(&inputs[..], [input] if input.retimed && settings.copies(&input.track));
             let (go, go_rx) = mpsc::channel::<SyncSender<MuxMsg>>();
             out.go.push(go);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<AudioTrack>>(1);
-            let (source, codec, kbps, loudness) = (source.to_path_buf(), settings.codec, settings.kbps, settings.loudness);
+            let settings = settings.clone();
             out.threads.push(std::thread::spawn(move || -> Result<()> {
                 #[cfg(windows)]
                 crate::mf::com_thread()?;
-                let cut = Cut { path: source, track, origin, range };
+                let (rate, channels) = settings.format();
                 let job = if copy {
-                    cut.copy_start().map(|(described, first, lead)| (described, Job::Copy(first, lead)))
+                    inputs[0].copy_start().map(|(described, first, lead)| (described, Job::Copy(first, lead)))
                 } else {
-                    SoundOut::new(codec, SAMPLE_RATE, CHANNELS, kbps).map(|encoder| (encoder.track(&name), Job::Encode(encoder)))
+                    SoundOut::new(settings.codec, rate, channels as u32, settings.kbps)
+                        .map(|encoder| (encoder.track(&name), Job::Encode(encoder)))
                 };
                 let job = match job {
                     Ok((mut described, job)) => {
@@ -76,8 +178,8 @@ impl Tracks {
                 };
                 let Ok(mux) = go_rx.recv() else { return Ok(()) };
                 let result = match job {
-                    Job::Copy(first, lead) => cut.copy(first, lead, index, &mux),
-                    Job::Encode(encoder) => cut.encode(encoder, loudness, index, &mux),
+                    Job::Copy(first, lead) => inputs[0].copy(first, lead, index, &mux),
+                    Job::Encode(encoder) => encode(&inputs, encoder, &settings, length, index, &mux),
                 };
                 let _ = mux.send(MuxMsg::AudioEnd(index));
                 result
@@ -106,13 +208,12 @@ pub(super) fn audio_tracks(path: &Path) -> Result<Vec<Track>> {
     let tracks: Vec<Track> =
         open_demuxer(path)?.tracks().iter().filter(|t| matches!(t.kind, TrackKind::Audio { .. })).cloned().collect();
     for track in &tracks {
-        AudioDecoder::for_track(track, Some((SAMPLE_RATE, CHANNELS as u16)))?;
+        AudioDecoder::for_track(track, Some((SAMPLE_RATE, CHANNELS)))?;
     }
     Ok(tracks)
 }
 
 /// The time of the first video frame shown of `path`, on its packets' clock.
-#[cfg(windows)]
 pub(super) fn video_origin(path: &Path) -> Result<i64> {
     let demuxer = open_demuxer(path)?;
     let video = demuxer.tracks().iter().find(|t| matches!(t.kind, TrackKind::Video { .. }));
@@ -136,17 +237,279 @@ enum Job {
     Encode(SoundOut),
 }
 
-/// One audio track's part of the export.
-pub(super) struct Cut {
-    pub path: PathBuf,
-    pub track: Track,
-    /// The packets' time of the video's first frame.
-    pub origin: i64,
-    /// 100 ns from the first frame.
-    pub range: (i64, i64),
+/// Frames of `length` (100 ns) at `rate`.
+pub(super) fn frames(length: i64, rate: u32) -> usize {
+    (length.max(0) as i128 * rate as i128 / HNS_PER_SEC as i128) as usize
 }
 
-impl Cut {
+/// Reads, retimes, mixes, fades and encodes a track made of `inputs`, first
+/// measuring it if it is to be brought to a loudness.
+fn encode(
+    inputs: &[Input],
+    mut encoder: SoundOut,
+    settings: &Settings,
+    length: i64,
+    index: usize,
+    mux: &SyncSender<MuxMsg>,
+) -> Result<()> {
+    let (rate, channels) = settings.format();
+    let total = frames(length, rate);
+    let mut loudness = None;
+    if let Some(target) = settings.loudness {
+        let mut meter = LoudnessMeter::new(rate, channels as u32);
+        sound(inputs, settings, total, |samples| {
+            meter.push(samples);
+            Ok(())
+        })?;
+        loudness = meter.integrated().map(|measured| (target, measured));
+    }
+    let mut post = Post::new(settings, total, loudness, inputs.len() > 1);
+    let mut packets = Vec::new();
+    let mut processed = Vec::new();
+    let send = |packets: &mut Vec<Packet>| -> Result<()> {
+        for packet in packets.drain(..) {
+            mux.send(MuxMsg::Audio(index, packet)).map_err(|_| Error::Stopped("the file writer"))?;
+        }
+        Ok(())
+    };
+    sound(inputs, settings, total, |samples| {
+        processed.clear();
+        post.push(samples, &mut processed);
+        encoder.encode(&processed, &mut packets)?;
+        send(&mut packets)
+    })?;
+    processed.clear();
+    post.finish(&mut processed);
+    encoder.encode(&processed, &mut packets)?;
+    encoder.finish(&mut packets)?;
+    send(&mut packets)
+}
+
+/// The sound of `inputs` on the output's clock, added up, at most `total`
+/// frames.
+fn sound(
+    inputs: &[Input],
+    settings: &Settings,
+    total: usize,
+    mut each: impl FnMut(&[f32]) -> Result<()>,
+) -> Result<()> {
+    let format = settings.format();
+    let channels = format.1 as usize;
+    let mut left = total;
+    // Whether more is wanted after these.
+    let mut give = |samples: &[f32]| -> Result<bool> {
+        let count = (samples.len() / channels).min(left);
+        if count > 0 {
+            each(&samples[..count * channels])?;
+        }
+        left -= count;
+        Ok(left > 0)
+    };
+    if let [input] = inputs {
+        let mut timed = Timed::new(input.retimed, settings);
+        let mut out = Vec::new();
+        let read = input.read(format, |samples| {
+            out.clear();
+            timed.push(samples, &mut out);
+            if give(&out)? { Ok(()) } else { Err(Error::Stopped(ENOUGH)) }
+        });
+        return match read {
+            Err(Error::Stopped(why)) if why == ENOUGH => Ok(()),
+            Err(err) => Err(err),
+            Ok(()) => {
+                out.clear();
+                timed.finish(&mut out);
+                give(&out).map(|_| ())
+            }
+        };
+    }
+    // Several: each read on a thread of its own, added up here.
+    std::thread::scope(|scope| {
+        let mut feeds = Vec::new();
+        let mut readers = Vec::new();
+        for input in inputs {
+            let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(4);
+            feeds.push(Feed { rx, held: Vec::new(), live: true });
+            readers.push(scope.spawn(move || -> Result<()> {
+                #[cfg(windows)]
+                crate::mf::com_thread()?;
+                let mut timed = Timed::new(input.retimed, settings);
+                let send = |out: &mut Vec<f32>| match out.is_empty() {
+                    true => Ok(()),
+                    false => tx.send(std::mem::take(out)).map_err(|_| Error::Stopped(ENOUGH)),
+                };
+                let mut out = Vec::new();
+                input.read(format, |samples| {
+                    timed.push(samples, &mut out);
+                    send(&mut out)
+                })?;
+                timed.finish(&mut out);
+                send(&mut out)
+            }));
+        }
+        let mixed = mix(&mut feeds, &mut give);
+        drop(feeds);
+        let mut result = mixed;
+        for reader in readers {
+            match reader.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(Error::Stopped(why))) if why == ENOUGH => {}
+                Ok(Err(err)) => result = result.and(Err(err)),
+                Err(_) => result = result.and(Err(Error::Stopped("an audio track"))),
+            }
+        }
+        result
+    })
+}
+
+/// One input of a mix: what it sent and hasn't been added yet.
+struct Feed {
+    rx: mpsc::Receiver<Vec<f32>>,
+    held: Vec<f32>,
+    live: bool,
+}
+
+/// Adds up the feeds as far as every live one has come, until all end or
+/// `give` wants no more. Ended ones add silence.
+fn mix(feeds: &mut [Feed], give: &mut impl FnMut(&[f32]) -> Result<bool>) -> Result<()> {
+    let mut mixed = Vec::new();
+    loop {
+        for feed in feeds.iter_mut() {
+            while feed.live && feed.held.is_empty() {
+                match feed.rx.recv() {
+                    Ok(chunk) => feed.held = chunk,
+                    Err(_) => feed.live = false,
+                }
+            }
+        }
+        let count = match feeds.iter().filter(|f| f.live).map(|f| f.held.len()).min() {
+            Some(count) => count,
+            None => feeds.iter().map(|f| f.held.len()).max().unwrap_or(0),
+        };
+        if count == 0 {
+            return Ok(());
+        }
+        mixed.clear();
+        mixed.resize(count, 0.0);
+        for feed in feeds.iter_mut() {
+            let take = feed.held.len().min(count);
+            for (m, s) in mixed.iter_mut().zip(feed.held.drain(..take)) {
+                *m += s;
+            }
+        }
+        if !give(&mixed)? {
+            return Ok(());
+        }
+    }
+}
+
+/// An input's sound on the output's clock: played at the export's speed if
+/// it is retimed.
+pub(super) struct Timed {
+    stretch: Option<Stretch>,
+}
+
+impl Timed {
+    pub fn new(retimed: bool, settings: &Settings) -> Self {
+        let (rate, channels) = settings.format();
+        let stretch = (retimed && settings.speed != 1.0).then(|| Stretch::new(rate, channels, settings.speed));
+        Self { stretch }
+    }
+
+    pub fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) {
+        match &mut self.stretch {
+            Some(stretch) => stretch.process(samples, out),
+            None => out.extend_from_slice(samples),
+        }
+    }
+
+    pub fn finish(&mut self, out: &mut Vec<f32>) {
+        if let Some(stretch) = &mut self.stretch {
+            stretch.finish(out);
+        }
+    }
+}
+
+/// What comes after the mix: the fades, the loudness's gain and the volume,
+/// with a limiter wherever the sound could go past full scale.
+pub(super) struct Post {
+    channels: usize,
+    /// Frames in all, and of each fade.
+    total: usize,
+    fade_in: usize,
+    fade_out: usize,
+    at: usize,
+    gain: f32,
+    limiter: Option<Limiter>,
+    faded: Vec<f32>,
+}
+
+impl Post {
+    /// For `total` frames. `loudness` is the target and the measured
+    /// loudness, when one is asked for and could be measured; `mixed` says
+    /// several inputs are added up, which can go past full scale.
+    pub fn new(settings: &Settings, total: usize, loudness: Option<(f64, f64)>, mixed: bool) -> Self {
+        let (rate, channels) = settings.format();
+        let seconds = |s: f64| (s.max(0.0) * rate as f64).round() as usize;
+        let volume = settings.volume.max(0.0);
+        // The loudness's limiter keeps peaks under -1 dBFS; the volume scales
+        // that ceiling too, up to full scale.
+        let (gain, ceiling) = match loudness {
+            Some((target, measured)) => {
+                let gain = 10f64.powf((target - measured).min(30.0) / 20.0) as f32;
+                (gain * volume, Some((10f32.powf(-1.0 / 20.0) * volume).min(1.0)))
+            }
+            None => (volume, (volume > 1.0 || mixed).then_some(1.0)),
+        };
+        Self {
+            channels: channels as usize,
+            total,
+            fade_in: seconds(settings.fades.0),
+            fade_out: seconds(settings.fades.1),
+            at: 0,
+            gain,
+            limiter: ceiling.map(|ceiling| Limiter::new(rate, channels as u32, gain, ceiling)),
+            faded: Vec::new(),
+        }
+    }
+
+    /// Takes interleaved samples and appends what is ready to `out`.
+    pub fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) {
+        self.faded.clear();
+        for frame in samples.chunks_exact(self.channels) {
+            let level = fade(self.at, self.total, self.fade_in, self.fade_out);
+            self.faded.extend(frame.iter().map(|s| s * level));
+            self.at += 1;
+        }
+        match &mut self.limiter {
+            Some(limiter) => limiter.push(&self.faded, out),
+            None => out.extend(self.faded.iter().map(|s| s * self.gain)),
+        }
+    }
+
+    /// Lets the last frames out.
+    pub fn finish(&mut self, out: &mut Vec<f32>) {
+        if let Some(limiter) = &mut self.limiter {
+            limiter.finish(out);
+        }
+    }
+}
+
+/// The level of frame `at` of `total` with linear fades of `fade_in` and
+/// `fade_out` frames: 0 on the first and the last frame.
+fn fade(at: usize, total: usize, fade_in: usize, fade_out: usize) -> f32 {
+    let mut level = 1.0f32;
+    if at < fade_in {
+        level = at as f32 / fade_in as f32;
+    }
+    let before_end = total.saturating_sub(at + 1);
+    if before_end < fade_out {
+        level = level.min(before_end as f32 / fade_out as f32);
+    }
+    level
+}
+
+impl Input {
     /// The file opened at a second before the cut, or at its start.
     fn open(&self) -> Result<Demuxer<std::io::BufReader<std::fs::File>>> {
         let mut demuxer = open_demuxer(&self.path)?;
@@ -163,13 +526,13 @@ impl Cut {
         Ok(demuxer)
     }
 
-    /// Decodes the part of the track inside the cut as 48 kHz stereo, with
-    /// silence for gaps, as one sample count from the cut's start.
-    pub fn read(&self, mut each: impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
-        let channels = CHANNELS as usize;
+    /// Decodes the part of the track inside the cut at `(rate, channels)`,
+    /// with silence for gaps, as one sample count from the cut's start.
+    pub fn read(&self, (rate, channels): (u32, u16), mut each: impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
         let mut demuxer = self.open()?;
-        let mut decoder = AudioDecoder::for_track(&self.track, Some((SAMPLE_RATE, CHANNELS as u16)))?;
-        let to_frames = |t: i64| (t as i128 * SAMPLE_RATE as i128 / HNS_PER_SEC as i128) as i64;
+        let mut decoder = AudioDecoder::for_track(&self.track, Some((rate, channels)))?;
+        let channels = channels as usize;
+        let to_frames = |t: i64| (t as i128 * rate as i128 / HNS_PER_SEC as i128) as i64;
         let (first, last) = (to_frames(self.range.0), to_frames(self.range.1));
         let mut written = 0i64;
         let silence = vec![0f32; 4096 * channels];
@@ -213,49 +576,6 @@ impl Cut {
                 return Ok(());
             }
         }
-    }
-
-    /// Decodes, cuts and encodes the track, first measuring it if it is to
-    /// be brought to a loudness.
-    fn encode(&self, mut encoder: SoundOut, loudness: Option<f64>, index: usize, mux: &SyncSender<MuxMsg>) -> Result<()> {
-        let mut limiter = None;
-        if let Some(target) = loudness {
-            let mut meter = LoudnessMeter::new(SAMPLE_RATE, CHANNELS);
-            self.read(|samples| {
-                meter.push(samples);
-                Ok(())
-            })?;
-            if let Some(measured) = meter.integrated() {
-                let gain = 10f64.powf(((target - measured).min(30.0)) / 20.0) as f32;
-                limiter = Some(Limiter::new(SAMPLE_RATE, CHANNELS, gain, 10f32.powf(-1.0 / 20.0)));
-            }
-        }
-        let mut packets = Vec::new();
-        let mut limited = Vec::new();
-        let send = |packets: &mut Vec<Packet>| -> Result<()> {
-            for packet in packets.drain(..) {
-                mux.send(MuxMsg::Audio(index, packet)).map_err(|_| Error::Stopped("the file writer"))?;
-            }
-            Ok(())
-        };
-        self.read(|samples| {
-            match &mut limiter {
-                Some(limiter) => {
-                    limited.clear();
-                    limiter.push(samples, &mut limited);
-                    encoder.encode(&limited, &mut packets)?;
-                }
-                None => encoder.encode(samples, &mut packets)?,
-            }
-            send(&mut packets)
-        })?;
-        if let Some(limiter) = &mut limiter {
-            limited.clear();
-            limiter.finish(&mut limited);
-            encoder.encode(&limited, &mut packets)?;
-        }
-        encoder.finish(&mut packets)?;
-        send(&mut packets)
     }
 
     /// How a copied track is described, the time of its first packet (the
@@ -314,5 +634,89 @@ impl Cut {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings {
+            codec: AudioCodec::Aac,
+            kbps: 192,
+            loudness: None,
+            volume: 1.0,
+            rate: None,
+            channels: Some(1),
+            speed: 1.0,
+            fades: (0.0, 0.0),
+            mix: false,
+        }
+    }
+
+    fn run(post: &mut Post, input: &[f32]) -> Vec<f32> {
+        let mut out = Vec::new();
+        for chunk in input.chunks(999) {
+            post.push(chunk, &mut out);
+        }
+        post.finish(&mut out);
+        out
+    }
+
+    #[test]
+    fn fades_from_and_to_silence() {
+        let settings = Settings { fades: (0.5, 1.0), ..settings() };
+        let mut post = Post::new(&settings, 96_000, None, false);
+        let out = run(&mut post, &vec![0.5; 96_000]);
+        assert_eq!(out.len(), 96_000);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(*out.last().unwrap(), 0.0);
+        assert!((out[12_000] - 0.25).abs() < 1e-4, "{}", out[12_000]);
+        assert_eq!(out[30_000], 0.5);
+        assert!((out[96_000 - 24_001] - 0.25).abs() < 1e-4, "{}", out[96_000 - 24_001]);
+    }
+
+    #[test]
+    fn volume_turns_down_and_keeps_peaks_under_full_scale_when_up() {
+        let tone: Vec<f32> = (0..48_000).map(|n| 0.8 * (n as f32 * 0.05).sin()).collect();
+        let half = Settings { volume: 0.5, ..settings() };
+        let out = run(&mut Post::new(&half, 48_000, None, false), &tone);
+        assert!(out.iter().zip(&tone).all(|(o, t)| (o - t * 0.5).abs() < 1e-6));
+        let loud = Settings { volume: 4.0, ..settings() };
+        let out = run(&mut Post::new(&loud, 48_000, None, false), &tone);
+        assert_eq!(out.len(), tone.len());
+        let peak = out.iter().fold(0f32, |m, s| m.max(s.abs()));
+        assert!(peak <= 1.0 + 1e-6 && peak > 0.95, "{peak}");
+    }
+
+    #[test]
+    fn volume_comes_after_the_loudness() {
+        // -20 LUFS measured, -14 asked: 6 dB up, then 6 dB down again.
+        let tone: Vec<f32> = (0..48_000).map(|n| 0.1 * (n as f32 * 0.05).sin()).collect();
+        let settings = Settings { volume: 10f32.powf(-6.0 / 20.0), loudness: Some(-14.0), ..settings() };
+        let out = run(&mut Post::new(&settings, 48_000, Some((-14.0, -20.0)), false), &tone);
+        assert!(out.iter().zip(&tone).skip(1000).all(|(o, t)| (o - t).abs() < 1e-4));
+    }
+
+    fn feed(chunks: Vec<Vec<f32>>) -> Feed {
+        let (tx, rx) = mpsc::sync_channel(chunks.len() + 1);
+        for chunk in chunks {
+            tx.send(chunk).unwrap();
+        }
+        Feed { rx, held: Vec::new(), live: true }
+    }
+
+    #[test]
+    fn mixes_feeds_of_any_chunking_and_length() {
+        let mut feeds =
+            vec![feed(vec![vec![1.0; 3], vec![1.0; 5]]), feed(vec![vec![0.5; 2], vec![0.5; 2], vec![0.5; 7]])];
+        let mut out = Vec::new();
+        mix(&mut feeds, &mut |s: &[f32]| {
+            out.extend_from_slice(s);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(out, [vec![1.5; 8], vec![0.5; 3]].concat());
     }
 }

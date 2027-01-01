@@ -61,31 +61,11 @@ impl Overlay {
     /// NV12 texture in `targets`, at `opacity`.
     pub fn new(gpu: &Gpu, picture: &Picture, opacity: f32, place: (u32, u32, u32, u32), targets: &[ID3D11Texture2D]) -> Result<Self> {
         let device = &gpu.device;
-        let compile = |entry: PCSTR, target: PCSTR| -> Result<Vec<u8>> {
-            let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
-            let compiled = unsafe {
-                D3DCompile(
-                    SHADERS.as_ptr().cast(),
-                    SHADERS.len(),
-                    s!("overlay"),
-                    None,
-                    None,
-                    entry,
-                    target,
-                    D3DCOMPILE_OPTIMIZATION_LEVEL3,
-                    0,
-                    &mut code,
-                    Some(&mut errors),
-                )
-            };
-            if let Err(err) = compiled {
-                let message = errors.map(|e| unsafe { blob(&e) }).map(|b| String::from_utf8_lossy(&b).into_owned());
-                return Err(Error::Unsupported(format!("compiling the overlay shader: {}", message.unwrap_or(err.message()))));
-            }
-            Ok(code.map(|c| unsafe { blob(&c) }).unwrap_or_default())
-        };
-        let (vs, ps_luma, ps_chroma) =
-            (compile(s!("quad"), s!("vs_4_0"))?, compile(s!("luma"), s!("ps_4_0"))?, compile(s!("chroma"), s!("ps_4_0"))?);
+        let (vs, ps_luma, ps_chroma) = (
+            compile(SHADERS, s!("quad"), s!("vs_4_0"))?,
+            compile(SHADERS, s!("luma"), s!("ps_4_0"))?,
+            compile(SHADERS, s!("chroma"), s!("ps_4_0"))?,
+        );
 
         // Premultiplied by alpha and opacity, so edges filter without fringes.
         let opacity = opacity.clamp(0.0, 1.0);
@@ -161,20 +141,7 @@ impl Overlay {
             let mut raster = None;
             device.CreateRasterizerState(&raster_desc, Some(&mut raster)).context("Creating the overlay rasterizer")?;
 
-            let mut views = Vec::with_capacity(targets.len());
-            for target in targets {
-                let plane = |format| -> Result<ID3D11RenderTargetView> {
-                    let desc = D3D11_RENDER_TARGET_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
-                        Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 } },
-                    };
-                    let mut view = None;
-                    device.CreateRenderTargetView(target, Some(&desc), Some(&mut view)).context("Drawing on the frames")?;
-                    view.ok_or(Error::Unsupported("no frame plane view".into()))
-                };
-                views.push((plane(DXGI_FORMAT_R8_UNORM)?, plane(DXGI_FORMAT_R8G8_UNORM)?));
-            }
+            let views = targets.iter().map(|target| plane_views(device, target)).collect::<Result<Vec<_>>>()?;
             let missing = || Error::Unsupported("the GPU made no overlay object".into());
             Ok(Self {
                 context: gpu.context.clone(),
@@ -222,6 +189,160 @@ impl Overlay {
         }
         Ok(())
     }
+}
+
+const FADE: &str = r"
+float4 quad(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2(id & 1, id >> 1);
+    return float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1);
+}
+
+float4 luma() : SV_Target { return float4(16.0 / 255, 0, 0, 1); }
+float4 chroma() : SV_Target { return float4(128.0 / 255, 128.0 / 255, 0, 1); }
+";
+
+/// Darkens NV12 frames toward black, BT.709 limited range like them: the
+/// blend factor weighs the frame against black.
+pub(crate) struct Fade {
+    context: ID3D11DeviceContext,
+    vertex: ID3D11VertexShader,
+    luma: ID3D11PixelShader,
+    chroma: ID3D11PixelShader,
+    blend: ID3D11BlendState,
+    raster: ID3D11RasterizerState,
+    size: (u32, u32),
+    /// Luma and chroma plane views of each target.
+    targets: Vec<(ID3D11RenderTargetView, ID3D11RenderTargetView)>,
+}
+
+impl Fade {
+    /// For each NV12 texture in `targets`, all of one size.
+    pub fn new(gpu: &Gpu, targets: &[ID3D11Texture2D]) -> Result<Self> {
+        let device = &gpu.device;
+        let (vs, ps_luma, ps_chroma) = (
+            compile(FADE, s!("quad"), s!("vs_4_0"))?,
+            compile(FADE, s!("luma"), s!("ps_4_0"))?,
+            compile(FADE, s!("chroma"), s!("ps_4_0"))?,
+        );
+        let mut size = (0, 0);
+        if let Some(first) = targets.first() {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { first.GetDesc(&mut desc) };
+            size = (desc.Width, desc.Height);
+        }
+        unsafe {
+            let (mut vertex, mut luma, mut chroma) = (None, None, None);
+            device.CreateVertexShader(&vs, None, Some(&mut vertex)).context("Creating the fade shader")?;
+            device.CreatePixelShader(&ps_luma, None, Some(&mut luma)).context("Creating the fade shader")?;
+            device.CreatePixelShader(&ps_chroma, None, Some(&mut chroma)).context("Creating the fade shader")?;
+            let mut blend_desc = D3D11_BLEND_DESC::default();
+            blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_INV_BLEND_FACTOR,
+                DestBlend: D3D11_BLEND_BLEND_FACTOR,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_INV_BLEND_FACTOR,
+                DestBlendAlpha: D3D11_BLEND_BLEND_FACTOR,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut blend = None;
+            device.CreateBlendState(&blend_desc, Some(&mut blend)).context("Creating the fade blend")?;
+            let raster_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            let mut raster = None;
+            device.CreateRasterizerState(&raster_desc, Some(&mut raster)).context("Creating the fade rasterizer")?;
+            let views = targets.iter().map(|target| plane_views(device, target)).collect::<Result<Vec<_>>>()?;
+            let missing = || Error::Unsupported("the GPU made no fade object".into());
+            Ok(Self {
+                context: gpu.context.clone(),
+                vertex: vertex.ok_or_else(missing)?,
+                luma: luma.ok_or_else(missing)?,
+                chroma: chroma.ok_or_else(missing)?,
+                blend: blend.ok_or_else(missing)?,
+                raster: raster.ok_or_else(missing)?,
+                size,
+                targets: views,
+            })
+        }
+    }
+
+    /// Darkens target `slot` to `level`: 0 is black, 1 leaves it.
+    pub fn draw(&self, slot: usize, level: f32) -> Result<()> {
+        let (luma_view, chroma_view) = self.targets.get(slot).ok_or(Error::Unsupported("no such frame".into()))?;
+        let level = level.clamp(0.0, 1.0);
+        let ctx = &self.context;
+        unsafe {
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&self.vertex, None);
+            ctx.OMSetBlendState(&self.blend, Some(&[level; 4]), u32::MAX);
+            ctx.RSSetState(&self.raster);
+            for (view, shader, scale) in [(luma_view, &self.luma, 1.0), (chroma_view, &self.chroma, 0.5)] {
+                ctx.OMSetRenderTargets(Some(&[Some(view.clone())]), None);
+                ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: self.size.0 as f32 * scale,
+                    Height: self.size.1 as f32 * scale,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]));
+                ctx.PSSetShader(shader, None);
+                ctx.Draw(4, 0);
+            }
+            ctx.OMSetRenderTargets(None, None);
+        }
+        Ok(())
+    }
+}
+
+/// Compiles `entry` of HLSL `source` for `target`.
+fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+    let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+    let compiled = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            s!("overlay"),
+            None,
+            None,
+            entry,
+            target,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(err) = compiled {
+        let message = errors.map(|e| unsafe { blob(&e) }).map(|b| String::from_utf8_lossy(&b).into_owned());
+        return Err(Error::Unsupported(format!("compiling the overlay shader: {}", message.unwrap_or(err.message()))));
+    }
+    Ok(code.map(|c| unsafe { blob(&c) }).unwrap_or_default())
+}
+
+/// Render target views of the luma and chroma planes of an NV12 `target`.
+fn plane_views(
+    device: &ID3D11Device,
+    target: &ID3D11Texture2D,
+) -> Result<(ID3D11RenderTargetView, ID3D11RenderTargetView)> {
+    let plane = |format| -> Result<ID3D11RenderTargetView> {
+        let desc = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 } },
+        };
+        let mut view = None;
+        unsafe { device.CreateRenderTargetView(target, Some(&desc), Some(&mut view)) }
+            .context("Drawing on the frames")?;
+        view.ok_or(Error::Unsupported("no frame plane view".into()))
+    };
+    Ok((plane(DXGI_FORMAT_R8_UNORM)?, plane(DXGI_FORMAT_R8G8_UNORM)?))
 }
 
 /// A compiler blob's bytes.

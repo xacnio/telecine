@@ -46,7 +46,8 @@ pub(crate) struct VideoConfig {
     pub height: u32,
     pub fps: u32,
     pub rate: RateControl,
-    pub keyframe_secs: u32,
+    /// Frames from one keyframe to the next.
+    pub keyint: u32,
     pub tuning: crate::Tuning,
 }
 
@@ -223,7 +224,7 @@ pub(crate) fn probe(gpu: &Gpu, codec: VideoCodec) -> Result<String> {
         height: 360,
         fps: 30,
         rate: RateControl::Cbr { kbps: 1000 },
-        keyframe_secs: 1,
+        keyint: 30,
         tuning: Default::default(),
     };
     let (tx, rx) = mpsc::sync_channel(16);
@@ -389,7 +390,7 @@ fn configure(transform: &IMFTransform, cfg: &VideoConfig) -> bool {
         // No lossless mode here; the finest quantizer comes closest. AV1 refuses 0.
         RateControl::Lossless => constant_qp((cfg.codec == VideoCodec::Av1) as u8),
     };
-    set32(&CODECAPI_AVEncMPVGOPSize, cfg.fps * cfg.keyframe_secs.max(1));
+    set32(&CODECAPI_AVEncMPVGOPSize, cfg.keyint.max(1));
     // No B-frames: output order is decode order and latency stays at one frame.
     set32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     rate
@@ -583,7 +584,7 @@ mod tests {
             height: 360,
             fps: 30,
             rate: RateControl::Cbr { kbps: 12_000 },
-            keyframe_secs: 1,
+            keyint: 30,
             tuning: Default::default(),
         };
         let mut filler = Filler::new(&cfg).unwrap();

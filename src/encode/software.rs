@@ -44,7 +44,7 @@ impl SoftwareEncoder {
         preset: Preset,
         mux: SyncSender<MuxMsg>,
     ) -> Result<Self> {
-        let keyint = cfg.fps * cfg.keyframe_secs.max(1);
+        let keyint = cfg.keyint.max(1);
         let codec = SoftCodec::new(library, cfg.width, cfg.height, cfg.fps, keyint, preset, (cfg.rate, cfg.tuning.cbr_buffer_ms))?;
         let textures = (0..POOL).map(|_| nv12_texture(gpu, cfg.width, cfg.height)).collect::<Result<Vec<_>>>()?;
         let staging = (0..POOL).map(|_| staging_texture(gpu, cfg.width, cfg.height)).collect::<Result<Vec<_>>>()?;

@@ -67,7 +67,7 @@ fn encode(gpu: &Gpu, codec: VideoCodec, coded: (u32, u32), planes: &[u8], qp: u8
         height: coded.1,
         fps: 30,
         rate: RateControl::ConstantQp(qp),
-        keyframe_secs: 1,
+        keyint: 30,
         tuning: crate::Tuning { preset: 7, ..Default::default() },
     };
     let (tx, rx) = mpsc::sync_channel(16);

@@ -21,7 +21,7 @@ pub(in crate::export) fn video(
     mux: SyncSender<MuxMsg>,
     progress: &mut dyn FnMut(f64) -> bool,
 ) -> Result<bool> {
-    let mut encoder = VideoOut::open(export, size, fps, mux)?;
+    let mut encoder = VideoOut::open(export, size, (fps, export.keyint(fps as f64)), mux)?;
     let total = pieces.last().map_or(1, |p| p.offset + p.length).max(1);
     let (width, height) = (size.0 as usize, size.1 as usize);
     // Black, in limited range.
@@ -50,7 +50,7 @@ pub(in crate::export) fn video(
                         shown = (shown * num as u64 + den as u64 / 2) / den as u64;
                     }
                     let area = fit((shown as u32, frame.height), size);
-                    (area, Pipeline::new(None, 0, (area.2, area.3), None))
+                    (area, Pipeline::new(None, ((false, false), 0), (area.2, area.3), None))
                 });
                 let picture = pipeline.frame(&frame)?;
                 if (area.2, area.3) == size {

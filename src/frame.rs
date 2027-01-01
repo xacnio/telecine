@@ -398,6 +398,44 @@ pub(crate) fn turn_plane(src: &[u8], (width, height): (usize, usize), channels: 
     });
 }
 
+/// Mirrors a tight plane of `width` x `height` samples of `channels` bytes
+/// each in place: left and right with `horizontal`, top and bottom with
+/// `vertical`.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn flip_plane(
+    plane: &mut [u8],
+    (width, height): (usize, usize),
+    channels: usize,
+    (horizontal, vertical): (bool, bool),
+) {
+    let row = width * channels;
+    let plane = &mut plane[..row * height];
+    if vertical {
+        for y in 0..height / 2 {
+            let (top, bottom) = plane.split_at_mut((height - 1 - y) * row);
+            top[y * row..(y + 1) * row].swap_with_slice(&mut bottom[..row]);
+        }
+    }
+    if horizontal {
+        for line in plane.chunks_exact_mut(row) {
+            for x in 0..width / 2 {
+                let (left, right) = line.split_at_mut((width - 1 - x) * channels);
+                left[x * channels..(x + 1) * channels].swap_with_slice(&mut right[..channels]);
+            }
+        }
+    }
+}
+
+/// Darkens limited range NV12 toward black in place: `level` 0 is black, 1
+/// leaves it as it is.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn darken(nv12: &mut [u8], luma: usize, level: f32) {
+    let scale = (level.clamp(0.0, 1.0) * 256.0).round() as i32;
+    let (y, uv) = nv12.split_at_mut(luma.min(nv12.len()));
+    y.iter_mut().for_each(|v| *v = (16 + (((*v as i32 - 16) * scale + 128) >> 8)).clamp(0, 255) as u8);
+    uv.iter_mut().for_each(|v| *v = (128 + (((*v as i32 - 128) * scale + 128) >> 8)).clamp(0, 255) as u8);
+}
+
 /// Full-range NV12 into limited range, in place.
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn limit_range(nv12: &mut [u8], luma: usize) {
@@ -737,6 +775,21 @@ mod tests {
         let mut range = vec![0u8, 255, 0, 255];
         limit_range(&mut range, 2);
         assert_eq!(range, [16, 235, 16, 240]);
+    }
+
+    #[test]
+    fn flips_and_darkens_planes() {
+        // 3 x 2 samples of 2 bytes.
+        let mut plane: Vec<u8> = (0..12).collect();
+        flip_plane(&mut plane, (3, 2), 2, (true, false));
+        assert_eq!(plane, [4, 5, 2, 3, 0, 1, 10, 11, 8, 9, 6, 7]);
+        flip_plane(&mut plane, (3, 2), 2, (true, true));
+        assert_eq!(plane, [6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5]);
+        let mut nv12 = vec![235, 16, 126, 240, 16];
+        darken(&mut nv12, 3, 0.5);
+        assert_eq!(nv12, [126, 16, 71, 184, 72]);
+        darken(&mut nv12, 3, 0.0);
+        assert_eq!(nv12, [16, 16, 16, 128, 128]);
     }
 
     #[test]

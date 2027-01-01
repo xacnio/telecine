@@ -7,11 +7,12 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::timeline::Timeline;
 use super::{audio, container_for, output_size, Export, ExportStats, Rotation};
 use crate::clock::HNS_PER_SEC;
 use crate::codec::AudioCodec;
 use crate::error::{Error, Result};
-use crate::frame::{limit_range, turn_plane, Overlay, Scaler};
+use crate::frame::{darken, flip_plane, limit_range, turn_plane, Overlay, Scaler};
 use crate::media;
 use crate::mux::{self, MuxConfig, MuxMsg, MuxStats, Packet};
 use crate::output::Outputs;
@@ -25,7 +26,6 @@ impl Export {
     pub(super) fn export(self, mut progress: impl FnMut(f64) -> bool) -> Result<ExportStats> {
         let began = Instant::now();
         let info = media::probe(&self.source)?;
-        let source_video = info.video.clone().ok_or(Error::Unsupported("the source has no video".into()))?;
         let duration = (info.duration.as_nanos() / 100) as i64;
         let (start, end) = match &self.range {
             Some(range) => ((range.start.as_nanos() / 100) as i64, ((range.end.as_nanos() / 100) as i64).min(duration)),
@@ -34,7 +34,14 @@ impl Export {
         if end <= start {
             return Err(Error::Unsupported("an empty range".into()));
         }
-        let fps = source_video.fps.round().max(1.0) as u32;
+        if self.no_video {
+            return self.export_sound(&info, (start, end), progress);
+        }
+        let source_video = info.video.clone().ok_or(Error::Unsupported("the source has no video".into()))?;
+        let rate = self.output_rate(source_video.fps);
+        let exact_fps = rate.map_or(source_video.fps, |(num, den)| num as f64 / den as f64).max(1.0);
+        let fps = exact_fps.round().max(1.0) as u32;
+        let length = ((end - start) as f64 / self.speed).round() as i64;
         let (mut shown_w, mut shown_h) = match self.crop {
             Some((x, y, w, h)) => {
                 let (x, y) = (x.min(source_video.width.saturating_sub(2)), y.min(source_video.height.saturating_sub(2)));
@@ -60,20 +67,18 @@ impl Export {
             None => container_for(&self.target)?,
         };
 
-        let tracks = audio::audio_tracks(&self.source)?;
+        let origin = video.origin();
+        let names = info.audio.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        let planned = self.planned_audio(&names, origin, (start, end), length)?;
+        let settings = self.audio_settings();
         // Tracks already in the codec asked for, whose sound nothing changes,
         // are copied; the others are encoded.
-        let copies = tracks.iter().any(|t| self.loudness.is_none() && audio::copies_as(t, self.audio_codec));
-        container.check(self.codec, (!tracks.is_empty()).then_some(self.audio_codec))?;
+        let copies = planned.iter().any(|p| matches!(&p.inputs[..], [i] if i.retimed && settings.copies(&i.track)));
+        container.check(self.codec, (!planned.is_empty()).then_some(self.audio_codec))?;
         if copies {
             container.check(self.codec, Some(AudioCodec::Aac))?;
         }
-
-        let origin = video.origin();
-
-        let names = info.audio.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
-        let settings = audio::Settings { codec: self.audio_codec, kbps: self.audio_kbps, loudness: self.loudness };
-        let mut audio_tracks = audio::Tracks::open(&self.source, tracks, &names, &settings, origin, (start, end))?;
+        let mut audio_tracks = audio::Tracks::open(planned, &settings, length)?;
 
         let outputs = Outputs::new(Some(self.target.clone()), container, None, None)?;
         let outputs = Arc::new(Mutex::new(outputs.with_metadata(self.file_metadata())));
@@ -83,8 +88,9 @@ impl Export {
             audio_samples: AtomicU64::new(0),
         });
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(fps as usize * 2 + 256);
-        let mut encoder = VideoOut::open(&self, (width, height), fps, mux_tx.clone())?;
-        let mut picture = Pipeline::new(self.crop, turns, (width, height), self.watermark.as_ref());
+        let keyint = self.keyint(exact_fps);
+        let mut encoder = VideoOut::open(&self, (width, height), (fps, keyint), mux_tx.clone())?;
+        let mut picture = Pipeline::new(self.crop, (self.flip, turns), (width, height), self.watermark.as_ref());
         let writer = {
             let (outputs, stats) = (outputs.clone(), stats.clone());
             let audio = audio_tracks.described.clone();
@@ -98,10 +104,16 @@ impl Export {
         audio_tracks.start(&mux_tx);
         drop(mux_tx);
 
-        let frame_hns = HNS_PER_SEC / fps as i64;
-        let mut frames = 0u64;
+        let frame_hns = (HNS_PER_SEC as f64 / source_video.fps.max(1.0)) as i64;
+        let out_frame = (HNS_PER_SEC as f64 / exact_fps) as i64;
+        let mut timeline = Timeline::new(start, self.speed, rate, length);
+        let fades = self.fades_hns();
+        let luma = width as usize * height as usize;
+        let mut out = Out { encoder: &mut encoder, frames: 0, faded: Vec::new(), luma };
+        // The last picture as it was, to show again.
+        let mut held: Vec<u8> = Vec::new();
         let mut cancelled = false;
-        let mut last_time = -1;
+        let mut last_time = None;
         let video_result = std::thread::scope(|scope| -> Result<()> {
             if start > 0 {
                 video.seek(start)?;
@@ -127,17 +139,33 @@ impl Export {
                 if time + frame_hns / 2 < start {
                     continue;
                 }
-                let pts = (time - start).max(0).max(last_time + 1);
-                last_time = pts;
-                encoder.encode(picture.frame(&decoded)?, pts)?;
-                frames += 1;
-                if !progress((pts as f64 / (end - start) as f64).clamp(0.0, 1.0)) {
+                last_time = Some(time);
+                let placed = timeline.place(time);
+                for &pts in &placed.repeats {
+                    out.send(&held, pts, timeline.fade(pts, out_frame, fades))?;
+                }
+                let Some(&pts) = placed.times.last() else { continue };
+                let nv12 = picture.frame(&decoded)?;
+                if rate.is_some() {
+                    held.clear();
+                    held.extend_from_slice(nv12);
+                }
+                for &pts in &placed.times {
+                    out.send(nv12, pts, timeline.fade(pts, out_frame, fades))?;
+                }
+                if !progress((pts as f64 / length as f64).clamp(0.0, 1.0)) {
                     cancelled = true;
                     break;
                 }
             }
+            if !cancelled && let Some(time) = last_time {
+                for pts in timeline.tail(time + frame_hns) {
+                    out.send(&held, pts, timeline.fade(pts, out_frame, fades))?;
+                }
+            }
             Ok(())
         });
+        let frames = out.frames;
         let finished = encoder.finish();
         let audio_result = audio_tracks.join();
         let written = writer.join().map_err(|_| Error::Stopped("the file writer"))?;
@@ -149,10 +177,10 @@ impl Export {
             return Err(Error::Stopped("the export (cancelled)"));
         }
         progress(1.0);
-        let seconds = (end - start) as f64 / HNS_PER_SEC as f64;
+        let seconds = length as f64 / HNS_PER_SEC as f64;
         Ok(ExportStats {
             frames,
-            duration: Duration::from_nanos((end - start) as u64 * 100),
+            duration: Duration::from_nanos(length as u64 * 100),
             bytes: stats.bytes.load(std::sync::atomic::Ordering::Relaxed),
             width,
             height,
@@ -161,10 +189,36 @@ impl Export {
     }
 }
 
+/// Where the export's pictures go: darkened for a fade, then encoded.
+struct Out<'a> {
+    encoder: &'a mut VideoOut,
+    frames: u64,
+    faded: Vec<u8>,
+    luma: usize,
+}
+
+impl Out<'_> {
+    fn send(&mut self, nv12: &[u8], pts: i64, level: f32) -> Result<()> {
+        let nv12 = if level < 1.0 {
+            self.faded.clear();
+            self.faded.extend_from_slice(nv12);
+            darken(&mut self.faded, self.luma, level);
+            &self.faded
+        } else {
+            nv12
+        };
+        self.encoder.encode(nv12, pts)?;
+        self.frames += 1;
+        Ok(())
+    }
+}
+
 /// A decoded frame into the export's NV12: BT.709 limited range, cropped,
 /// scaled, turned and watermarked.
 struct Pipeline {
     crop: Option<(u32, u32, u32, u32)>,
+    /// Mirrored left to right and top to bottom, before turning.
+    flip: (bool, bool),
     turns: u32,
     size: (u32, u32),
     overlay: Option<Overlay>,
@@ -176,12 +230,18 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    fn new(crop: Option<(u32, u32, u32, u32)>, turns: u32, size: (u32, u32), watermark: Option<&super::Watermark>) -> Self {
+    fn new(
+        crop: Option<(u32, u32, u32, u32)>,
+        (flip, turns): ((bool, bool), u32),
+        size: (u32, u32),
+        watermark: Option<&super::Watermark>,
+    ) -> Self {
         let overlay = watermark.map(|watermark| {
             let (picture, place) = watermark.placed(size);
             Overlay::new(&picture, watermark.opacity, place)
         });
-        Self { crop, turns, size, overlay, scalers: None, scaled: Vec::new(), turned: Vec::new(), range: Vec::new() }
+        let (scaled, turned, range) = (Vec::new(), Vec::new(), Vec::new());
+        Self { crop, flip, turns, size, overlay, scalers: None, scaled, turned, range }
     }
 
     /// The part of a `width` x `height` picture kept, on even numbers.
@@ -222,6 +282,10 @@ impl Pipeline {
         let (scaled_luma, scaled_chroma) = self.scaled.split_at_mut(plane);
         luma.run(source_luma, y as usize * stride + x as usize, stride, scaled_luma);
         chroma.run(source_chroma, y as usize / 2 * stride + x as usize, stride, scaled_chroma);
+        if self.flip != (false, false) {
+            flip_plane(scaled_luma, (scaled_w as usize, scaled_h as usize), 1, self.flip);
+            flip_plane(scaled_chroma, (scaled_w as usize / 2, scaled_h as usize / 2), 2, self.flip);
+        }
         let out = if self.turns.is_multiple_of(4) {
             &mut self.scaled
         } else {
@@ -284,8 +348,12 @@ fn cpu_preset(export: &Export, asked: Option<crate::soft::Preset>) -> crate::sof
 }
 
 impl VideoOut {
-    fn open(export: &Export, (width, height): (u32, u32), fps: u32, mux: SyncSender<MuxMsg>) -> Result<Self> {
-        let keyint = fps * 2;
+    fn open(
+        export: &Export,
+        (width, height): (u32, u32),
+        (fps, keyint): (u32, u32),
+        mux: SyncSender<MuxMsg>,
+    ) -> Result<Self> {
         let rate = (export.rate, export.tuning.cbr_buffer_ms);
         #[cfg(any(feature = "x264", feature = "x265", feature = "svt-av1"))]
         let cpu = cpu_encoder(export.encoder);
@@ -326,7 +394,7 @@ impl VideoOut {
                     height,
                     fps,
                     rate: export.rate,
-                    keyframe_secs: 2,
+                    keyint,
                     nv12: true,
                 };
                 Kind::VideoToolbox(crate::macos::video::VideoEncoder::new(&settings, mux.clone())?)

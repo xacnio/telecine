@@ -959,7 +959,7 @@ mod tests {
     fn encode_plain(codec: VideoCodec) -> Vec<(Vec<u8>, i64)> {
         let (sender, receiver) = sync_channel(FRAMES * 2);
         let settings =
-            VideoSettings { codec, width: WIDTH, height: HEIGHT, fps: 30, rate: RateControl::Vbr { kbps: 2000, max_kbps: 4000 }, keyframe_secs: 1, nv12: false };
+            VideoSettings { codec, width: WIDTH, height: HEIGHT, fps: 30, rate: RateControl::Vbr { kbps: 2000, max_kbps: 4000 }, keyint: 30, nv12: false };
         let encoder = VideoEncoder::new(&settings, sender).unwrap();
         for i in 0..FRAMES {
             encoder.encode(&picture(i, false), i as i64 * FRAME, i == 0).unwrap();

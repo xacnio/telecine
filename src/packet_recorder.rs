@@ -23,7 +23,8 @@ const EARLY_PACKETS: usize = 256;
 
 /// Sets up a [`PacketRecorder`].
 pub struct PacketRecorderBuilder {
-    video: Track,
+    /// None for audio alone.
+    video: Option<Track>,
     audio: Vec<Track>,
     path: Option<PathBuf>,
     container: Container,
@@ -109,9 +110,23 @@ impl PacketRecorderBuilder {
         if self.path.is_none() && self.replay_secs.is_none() && self.stream.is_none() {
             return Err(Error::Unsupported("nothing to write: give a file, a replay buffer or a stream".into()));
         }
-        let TrackKind::Video { codec, width, height } = self.video.kind else {
-            return Err(Error::Unsupported("the first track has to be video".into()));
+        let (codec, width, height) = match &self.video {
+            Some(video) => match video.kind {
+                TrackKind::Video { codec, width, height } => (codec, width, height),
+                _ => return Err(Error::Unsupported("the first track has to be video".into())),
+            },
+            // Any video codec the container carries, for its checks of the audio.
+            None if self.container == Container::WebM => (VideoCodec::Vp9, 0, 0),
+            None => (VideoCodec::H264, 0, 0),
         };
+        if self.video.is_none() {
+            if self.audio.is_empty() {
+                return Err(Error::Unsupported("nothing to record: no video and no audio".into()));
+            }
+            if self.replay_secs.is_some() || self.stream.is_some() || self.container == Container::Ts {
+                return Err(Error::Unsupported("audio alone goes only to an MP4, MOV, Matroska or WebM file".into()));
+            }
+        }
         let mut audio = Vec::new();
         for (i, track) in self.audio.iter().enumerate() {
             let name = track.language.clone().unwrap_or_else(|| format!("Track {}", i + 1));
@@ -141,16 +156,21 @@ impl PacketRecorderBuilder {
         // Audio from one packet before the trim, so its decoder warms up.
         let audio_from = audio.iter().map(|a| (self.trim - a.frame as i64 * HNS_PER_SEC / a.sample_rate as i64).max(0)).collect();
         let sizes = audio.iter().map(Sizes::new).collect();
-        let video_config = self.video.config.clone();
+        let video_config = self.video.as_ref().map(|v| v.config.clone()).unwrap_or_default();
+        let audio_only = self.video.is_none();
         let cfg = MuxConfig { codec, kbps: 0, width, height, fps: self.fps, video_config, audio, trim: self.trim };
         let writer = {
             let (outputs, stats) = (outputs.clone(), stats.clone());
             std::thread::Builder::new()
                 .name("telecine packet writer".into())
-                .spawn(move || mux::run(cfg, rx, &outputs, &stats))
+                .spawn(move || match audio_only {
+                    true => mux::run_audio(cfg, rx, &outputs, &stats),
+                    false => mux::run(cfg, rx, &outputs, &stats),
+                })
                 .map_err(Error::Io)?
         };
-        let parameter_sets = config_units(codec, &self.video.config);
+        let config = self.video.as_ref().map(|v| v.config.clone()).unwrap_or_default();
+        let parameter_sets = config_units(codec, &config);
         Ok(PacketRecorder {
             tx: Some(tx),
             writer: Some(writer),
@@ -158,12 +178,12 @@ impl PacketRecorderBuilder {
             stats,
             codec,
             fps: self.fps,
-            video_id: self.video.id,
+            video_id: self.video.as_ref().map(|v| v.id),
             audio_ids: self.audio.iter().map(|t| t.id).collect(),
             audio_from,
             sizes,
-            length_prefixed: matches!(codec, VideoCodec::H264 | VideoCodec::Hevc) && !self.video.config.is_empty(),
-            config: self.video.config,
+            length_prefixed: matches!(codec, VideoCodec::H264 | VideoCodec::Hevc) && !config.is_empty(),
+            config,
             key: None,
             early: Vec::new(),
             lead: vec![0; self.audio.len()],
@@ -217,7 +237,8 @@ pub struct PacketRecorder {
     stats: Arc<MuxStats>,
     codec: VideoCodec,
     fps: u32,
-    video_id: u32,
+    /// None for audio alone.
+    video_id: Option<u32>,
     audio_ids: Vec<u32>,
     /// Per audio track, the first time kept on the file's timeline.
     audio_from: Vec<i64>,
@@ -256,8 +277,19 @@ impl PacketRecorder {
     /// A recorder for `video` and the given audio tracks, from
     /// [`Demuxer::tracks`](crate::Demuxer::tracks).
     pub fn builder(video: &Track, audio: impl IntoIterator<Item = Track>) -> PacketRecorderBuilder {
+        Self::with_video(Some(video.clone()), audio)
+    }
+
+    /// A recorder for audio tracks alone, into an MP4, MOV, Matroska or WebM
+    /// file: no replay buffer or stream. Recording starts at the first
+    /// packet; times start at 0 there.
+    pub fn audio_builder(audio: impl IntoIterator<Item = Track>) -> PacketRecorderBuilder {
+        Self::with_video(None, audio)
+    }
+
+    fn with_video(video: Option<Track>, audio: impl IntoIterator<Item = Track>) -> PacketRecorderBuilder {
         PacketRecorderBuilder {
-            video: video.clone(),
+            video,
             audio: audio.into_iter().collect(),
             path: None,
             container: Container::default(),
@@ -274,10 +306,14 @@ impl PacketRecorder {
 
     /// Writes one packet. Packets of other tracks are skipped.
     pub fn write(&mut self, packet: &Packet) -> Result<()> {
-        let video = packet.track == self.video_id;
+        let video = Some(packet.track) == self.video_id;
         let audio = self.audio_ids.iter().position(|&id| id == packet.track);
         if !video && audio.is_none() {
             return Ok(());
+        }
+        if self.origin.is_none() && self.video_id.is_none() {
+            // Audio alone starts at once.
+            self.origin = Some(packet.pts);
         }
         let Some(origin) = self.origin else {
             // Held from the first keyframe until the sound reaches it: sound

@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
-use super::audio::{self, CHANNELS, SAMPLE_RATE};
+use super::audio;
+use super::timeline::Timeline;
 use super::{container_for, output_size, Export, ExportStats, Rotation};
 use crate::codec::AudioCodec;
 use crate::clock::HNS_PER_SEC;
@@ -24,13 +25,13 @@ use crate::encode::video::VideoConfig;
 use crate::encode::ActiveEncoder;
 use crate::error::{Error, Result};
 use crate::gpu::Gpu;
-use crate::loudness::{Limiter, LoudnessMeter};
+use crate::loudness::LoudnessMeter;
 use crate::media;
 use crate::mf;
 use crate::mux::{self, AudioTrack, MuxConfig, MuxMsg, MuxStats, Packet};
 use crate::nvdec::{Decoder, Nv12, NvdecReader};
 use crate::output::Outputs;
-use crate::overlay::Overlay;
+use crate::overlay::{Fade, Overlay};
 use crate::reader::{self, Frame, Reader, StreamKind};
 use crate::recorder::describe;
 use crate::video_reader::VideoReader;
@@ -42,7 +43,6 @@ impl Export {
     pub(super) fn export(self, mut progress: impl FnMut(f64) -> bool) -> Result<ExportStats> {
         let began = Instant::now();
         let info = media::probe(&self.source)?;
-        let source_video = info.video.clone().ok_or(Error::Unsupported("the source has no video".into()))?;
         let duration = (info.duration.as_nanos() / 100) as i64;
         let (start, end) = match &self.range {
             Some(range) => ((range.start.as_nanos() / 100) as i64, ((range.end.as_nanos() / 100) as i64).min(duration)),
@@ -51,7 +51,14 @@ impl Export {
         if end <= start {
             return Err(Error::Unsupported("an empty range".into()));
         }
-        let fps = source_video.fps.round().max(1.0) as u32;
+        if self.no_video {
+            return self.export_sound(&info, (start, end), progress);
+        }
+        let source_video = info.video.clone().ok_or(Error::Unsupported("the source has no video".into()))?;
+        let rate = self.output_rate(source_video.fps);
+        let exact_fps = rate.map_or(source_video.fps, |(num, den)| num as f64 / den as f64).max(1.0);
+        let fps = exact_fps.round().max(1.0) as u32;
+        let length = ((end - start) as f64 / self.speed).round() as i64;
         let gpu = Gpu::new()?;
         let mut video = Video::open(&self.source, &gpu, self.decoder)?;
         // Pixels that aren't square become square ones.
@@ -80,29 +87,28 @@ impl Export {
         // The crate's demuxer and decoders read the audio, as on macOS and
         // Linux; Media Foundation only what the demuxer can't read.
         let names = info.audio.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
-        let demuxed = audio::audio_tracks(&self.source).and_then(|tracks| {
+        let settings = self.audio_settings();
+        let replaced = self.added_audio.as_ref().is_some_and(|(_, replace)| *replace);
+        let demuxed = self.no_audio || replaced || audio::audio_tracks(&self.source).is_ok();
+        let mut audio = if demuxed {
             let origin = match &video {
                 Video::Own(reader) => reader.origin(),
-                _ => audio::video_origin(&self.source)?,
+                _ => audio::video_origin(&self.source).unwrap_or(0),
             };
-            Ok((tracks, origin))
-        });
-        let mut audio = match demuxed {
-            Ok((tracks, demuxer_origin)) => {
-                let copies = tracks.iter().any(|t| self.loudness.is_none() && audio::copies_as(t, self.audio_codec));
-                container.check(self.codec, (!tracks.is_empty()).then_some(self.audio_codec))?;
-                if copies {
-                    container.check(self.codec, Some(AudioCodec::Aac))?;
-                }
-                let settings = audio::Settings { codec: self.audio_codec, kbps: self.audio_kbps, loudness: self.loudness };
-                Audio::Own(audio::Tracks::open(&self.source, tracks, &names, &settings, demuxer_origin, (start, end))?)
+            let planned = self.planned_audio(&names, origin, (start, end), length)?;
+            let copies = planned.iter().any(|p| matches!(&p.inputs[..], [i] if i.retimed && settings.copies(&i.track)));
+            container.check(self.codec, (!planned.is_empty()).then_some(self.audio_codec))?;
+            if copies {
+                container.check(self.codec, Some(AudioCodec::Aac))?;
             }
-            Err(_) => {
-                container.check(self.codec, (!info.audio.is_empty()).then_some(self.audio_codec))?;
-                // Audio times count from the first frame shown on Media Foundation's clock.
-                let origin = media::first_shown(&self.source);
-                Audio::Media(MediaAudio::open(&self, &names, origin, (start, end))?)
-            }
+            Audio::Own(audio::Tracks::open(planned, &settings, length)?)
+        } else if self.added_audio.is_some() || self.mix_audio {
+            return Err(Error::Unsupported("adding or mixing audio needs a source this crate's demuxer reads".into()));
+        } else {
+            container.check(self.codec, (!info.audio.is_empty()).then_some(self.audio_codec))?;
+            // Audio times count from the first frame shown on Media Foundation's clock.
+            let origin = media::first_shown(&self.source);
+            Audio::Media(MediaAudio::open(&self, &names, origin, (start, end), length)?)
         };
 
         let outputs = Outputs::new(Some(self.target.clone()), container, None, None)?;
@@ -113,10 +119,13 @@ impl Export {
             audio_samples: AtomicU64::new(0),
         });
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(fps as usize * 2 + 256);
-        let config = VideoConfig { codec: self.codec, width, height, fps, rate: self.rate, keyframe_secs: 2, tuning: self.tuning };
+        let keyint = self.keyint(exact_fps);
+        let (codec, rate_control, tuning) = (self.codec, self.rate, self.tuning);
+        let config = VideoConfig { codec, width, height, fps, rate: rate_control, keyint, tuning };
         let encoder = ActiveEncoder::new(&gpu, self.encoder, &config, mux_tx.clone())?;
         let mut converter = Converter::new(&gpu, (width, height), fps, encoder.textures().to_vec())?;
         converter.set_view(self.crop, turns);
+        converter.set_flip(self.flip);
         converter.set_pixel_aspect(aspect.unwrap_or((1, 1)));
         let overlay = match &self.watermark {
             Some(watermark) => {
@@ -138,13 +147,25 @@ impl Export {
         audio.start(&mux_tx);
         drop(mux_tx);
 
-        let frame_hns = HNS_PER_SEC / fps as i64;
+        let frame_hns = (HNS_PER_SEC as f64 / source_video.fps.max(1.0)) as i64;
+        let out_frame = (HNS_PER_SEC as f64 / exact_fps) as i64;
+        let mut timeline = Timeline::new(start, self.speed, rate, length);
+        let fades = self.fades_hns();
+        let fade = match fades != (0, 0) {
+            true => Some(Fade::new(&gpu, encoder.textures())?),
+            false => None,
+        };
+        // The last picture as it was, to show again.
+        let held = match rate {
+            Some(_) => Some(copy_of(&gpu, &encoder.textures()[0])?),
+            None => None,
+        };
+        let mut out = Out { gpu: &gpu, encoder: &encoder, fade: fade.as_ref(), held: held.as_ref(), frames: 0 };
         let mut uploaded: Uploaded = None;
         let mut readback = FrameReader::new();
         let mut tone_map: Option<ToneMap> = None;
-        let mut frames = 0u64;
         let mut cancelled = false;
-        let mut last_time = -1;
+        let mut last_time = None;
         let video_result = std::thread::scope(|scope| -> Result<()> {
             if start > 0 {
                 video.seek(start)?;
@@ -186,23 +207,32 @@ impl Export {
                 if time + frame_hns / 2 < start {
                     continue;
                 }
-                let pts = (time - start).max(0).max(last_time + 1);
-                last_time = pts;
+                last_time = Some(time);
+                let placed = timeline.place(time);
+                for &pts in &placed.repeats {
+                    out.repeat(pts, timeline.fade(pts, out_frame, fades))?;
+                }
+                let Some(&pts) = placed.times.last() else { continue };
                 let (ticket, slot) = acquire(&encoder)?;
                 let scratch = (&mut readback, &mut tone_map, &mut uploaded);
                 convert_frame(&gpu, &mut converter, decoded, picture, slot, scratch)?;
                 if let Some(overlay) = &overlay {
                     overlay.draw(slot)?;
                 }
-                encoder.submit(ticket, pts)?;
-                frames += 1;
-                if !progress((pts as f64 / (end - start) as f64).clamp(0.0, 1.0)) {
+                out.submit(ticket, slot, &placed.times, |pts| timeline.fade(pts, out_frame, fades))?;
+                if !progress((pts as f64 / length as f64).clamp(0.0, 1.0)) {
                     cancelled = true;
                     break;
                 }
             }
+            if !cancelled && let Some(time) = last_time {
+                for pts in timeline.tail(time + frame_hns) {
+                    out.repeat(pts, timeline.fade(pts, out_frame, fades))?;
+                }
+            }
             Ok(())
         });
+        let frames = out.frames;
         let finished = encoder.finish();
         let audio_result = audio.join();
         let written = writer.join().map_err(|_| Error::Stopped("the file writer"))?;
@@ -214,16 +244,81 @@ impl Export {
             return Err(Error::Stopped("the export (cancelled)"));
         }
         progress(1.0);
-        let seconds = (end - start) as f64 / HNS_PER_SEC as f64;
+        let seconds = length as f64 / HNS_PER_SEC as f64;
         Ok(ExportStats {
             frames,
-            duration: Duration::from_nanos((end - start) as u64 * 100),
+            duration: Duration::from_nanos(length as u64 * 100),
             bytes: stats.bytes.load(std::sync::atomic::Ordering::Relaxed),
             width,
             height,
             speed: seconds / began.elapsed().as_secs_f64().max(1e-6),
         })
     }
+}
+
+/// Where the export's pictures go: kept to show again, darkened for a
+/// fade, then encoded.
+struct Out<'a> {
+    gpu: &'a Gpu,
+    encoder: &'a ActiveEncoder,
+    fade: Option<&'a Fade>,
+    held: Option<&'a ID3D11Texture2D>,
+    frames: u64,
+}
+
+impl Out<'_> {
+    /// Encodes the picture in `slot` at each of `times`, from the first;
+    /// `level` says how bright it is at a time.
+    fn submit(
+        &mut self,
+        ticket: crate::encode::Ticket,
+        slot: usize,
+        times: &[i64],
+        level: impl Fn(i64) -> f32,
+    ) -> Result<()> {
+        let texture = &self.encoder.textures()[slot];
+        if let Some(held) = self.held {
+            unsafe { self.gpu.context.CopyResource(held, texture) };
+        }
+        self.darken(slot, level(times[0]))?;
+        self.encoder.submit(ticket, times[0])?;
+        self.frames += 1;
+        for &pts in &times[1..] {
+            self.repeat(pts, level(pts))?;
+        }
+        Ok(())
+    }
+
+    /// Encodes the picture kept again at `pts`, at `level`.
+    fn repeat(&mut self, pts: i64, level: f32) -> Result<()> {
+        let Some(held) = self.held else { return Ok(()) };
+        let (ticket, slot) = acquire(self.encoder)?;
+        unsafe { self.gpu.context.CopyResource(&self.encoder.textures()[slot], held) };
+        self.darken(slot, level)?;
+        self.encoder.submit(ticket, pts)?;
+        self.frames += 1;
+        Ok(())
+    }
+
+    fn darken(&self, slot: usize, level: f32) -> Result<()> {
+        match self.fade {
+            Some(fade) if level < 1.0 => fade.draw(slot, level),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// An empty texture like `texture`, to copy it into.
+fn copy_of(gpu: &Gpu, texture: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    desc.MiscFlags = 0;
+    desc.CPUAccessFlags = 0;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    let mut made = None;
+    unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut made)) }
+        .map_err(|e| Error::Windows { context: "Creating a frame copy", source: e })?;
+    made.ok_or(Error::Unsupported("no frame copy".into()))
 }
 
 /// The audio of an export.
@@ -269,25 +364,40 @@ struct MediaAudio {
 }
 
 impl MediaAudio {
-    /// `origin`: Media Foundation's time of the first frame shown.
-    fn open(export: &Export, names: &[Option<String>], origin: i64, (start, end): (i64, i64)) -> Result<Self> {
+    /// `origin`: Media Foundation's time of the first frame shown. `length`
+    /// is the output's, 100 ns.
+    fn open(
+        export: &Export,
+        names: &[Option<String>],
+        origin: i64,
+        (start, end): (i64, i64),
+        length: i64,
+    ) -> Result<Self> {
         let streams = Reader::open(&export.source)?.streams();
-        let audio_streams: Vec<u32> =
-            streams.iter().filter(|s| matches!(s.kind, StreamKind::Audio { .. })).map(|s| s.index).collect();
+        let audio = streams.iter().filter(|s| matches!(s.kind, StreamKind::Audio { .. }));
+        let all: Vec<u32> = audio.map(|s| s.index).collect();
+        let picked = match &export.audio_tracks {
+            Some(tracks) => tracks.clone(),
+            None => (0..all.len()).collect(),
+        };
         let mut out = Self { described: Vec::new(), threads: Vec::new(), go: Vec::new() };
-        for (track, &stream) in audio_streams.iter().enumerate() {
+        for (index, track) in picked.into_iter().enumerate() {
+            let stream = *all.get(track).ok_or_else(|| {
+                Error::Unsupported(format!("no audio track {}: the source has {}", track + 1, all.len()))
+            })?;
             let name = names.get(track).cloned().flatten().unwrap_or_else(|| format!("Track {}", track + 1));
             let (go, go_rx) = mpsc::channel::<SyncSender<MuxMsg>>();
             out.go.push(go);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<AudioTrack>>(1);
-            let (source, codec, kbps, loudness) = (export.source.clone(), export.audio_codec, export.audio_kbps, export.loudness);
+            let (source, settings) = (export.source.clone(), export.audio_settings());
             out.threads.push(std::thread::spawn(move || -> Result<()> {
                 mf::com_thread()?;
+                let (rate, channels) = settings.format();
                 let setup = (|| {
-                    let encoder = SoundEncoder::new(codec, SAMPLE_RATE, CHANNELS, kbps)?;
+                    let encoder = SoundEncoder::new(settings.codec, rate, channels as u32, settings.kbps)?;
                     let reader = Reader::open(&source)?;
                     reader.select(&[stream])?;
-                    reader.audio_as_float_at(stream, SAMPLE_RATE, CHANNELS)?;
+                    reader.audio_as_float_at(stream, rate, channels as u32)?;
                     Ok((encoder, reader))
                 })();
                 let (encoder, reader) = match setup {
@@ -299,8 +409,10 @@ impl MediaAudio {
                 };
                 let _ = ready_tx.send(Ok(describe(&name, &encoder)));
                 let Ok(mux) = go_rx.recv() else { return Ok(()) };
-                let result = audio_track(&reader, stream, encoder, track, (start, end), origin, loudness, &mux);
-                let _ = mux.send(MuxMsg::AudioEnd(track));
+                let format = (rate, channels);
+                let cut = MediaCut { reader: &reader, stream, range: (start, end), late: origin, format };
+                let result = audio_track(&cut, encoder, index, &settings, length, &mux);
+                let _ = mux.send(MuxMsg::AudioEnd(index));
                 result
             }));
             out.described.push(ready_rx.recv().map_err(|_| Error::Stopped("an audio track"))??);
@@ -375,43 +487,46 @@ fn acquire(encoder: &ActiveEncoder) -> Result<(crate::encode::Ticket, usize)> {
     encoder.wait_acquire(Duration::from_secs(20)).ok_or(Error::Stopped("the video encoder (stalled)"))
 }
 
-/// Decodes, cuts and encodes one audio track with Media Foundation, first
-/// measuring it if it is to be brought to a loudness.
-#[allow(clippy::too_many_arguments)]
-fn audio_track(
-    reader: &Reader,
+/// One audio stream Media Foundation reads, cut at `range` with `late`
+/// its time of the first frame, at `format`.
+struct MediaCut<'a> {
+    reader: &'a Reader,
     stream: u32,
-    mut encoder: SoundEncoder,
-    track: usize,
     range: (i64, i64),
     late: i64,
-    loudness: Option<f64>,
+    format: (u32, u16),
+}
+
+/// Decodes, cuts, retimes, fades and encodes one audio track with Media
+/// Foundation, first measuring it if it is to be brought to a loudness.
+fn audio_track(
+    cut: &MediaCut,
+    mut encoder: SoundEncoder,
+    track: usize,
+    settings: &audio::Settings,
+    length: i64,
     mux: &SyncSender<MuxMsg>,
 ) -> Result<()> {
-    let channels = CHANNELS as usize;
-    let mut limiter = None;
-    if let Some(target) = loudness {
-        let mut meter = LoudnessMeter::new(SAMPLE_RATE, CHANNELS);
-        let mut scratch = Vec::new();
-        read_cut(reader, stream, range, late, |piece| {
-            to_float(piece, &mut scratch);
-            meter.push(&scratch);
+    let (rate, channels) = cut.format;
+    let total = audio::frames(length, rate);
+    let mut loudness = None;
+    if let Some(target) = settings.loudness {
+        let mut meter = LoudnessMeter::new(rate, channels as u32);
+        cut.timed(settings, total, |samples| {
+            meter.push(samples);
             Ok(())
         })?;
-        if let Some(measured) = meter.integrated() {
-            let gain = 10f64.powf(((target - measured).min(30.0)) / 20.0) as f32;
-            limiter = Some(Limiter::new(SAMPLE_RATE, CHANNELS, gain, 10f32.powf(-1.0 / 20.0)));
-        }
-        reader.seek(0)?;
+        loudness = meter.integrated().map(|measured| (target, measured));
+        cut.reader.seek(0)?;
     }
-
+    let mut post = audio::Post::new(settings, total, loudness, false);
     let mut written = 0i64;
     let mut packets: Vec<Packet> = Vec::new();
-    let (mut float, mut limited) = (Vec::new(), Vec::new());
+    let mut processed = Vec::new();
     let mut encode = |samples: &[f32], packets: &mut Vec<Packet>| -> Result<()> {
-        let pts = (written as i128 * HNS_PER_SEC as i128 / SAMPLE_RATE as i128) as i64;
+        let pts = (written as i128 * HNS_PER_SEC as i128 / rate as i128) as i64;
         encoder.encode(samples, pts, packets)?;
-        written += (samples.len() / channels) as i64;
+        written += (samples.len() / channels as usize) as i64;
         Ok(())
     };
     let send = |packets: &mut Vec<Packet>| -> Result<()> {
@@ -420,28 +535,51 @@ fn audio_track(
         }
         Ok(())
     };
-    read_cut(reader, stream, range, late, |piece| {
-        match &mut limiter {
-            Some(limiter) => {
-                to_float(piece, &mut float);
-                limited.clear();
-                limiter.push(&float, &mut limited);
-                encode(&limited, &mut packets)?;
-            }
-            None => match piece {
-                Piece::Pcm(samples) => encode(samples, &mut packets)?,
-                Piece::Silence(frames) => encode(&vec![0.0; frames * channels], &mut packets)?,
-            },
-        }
+    cut.timed(settings, total, |samples| {
+        processed.clear();
+        post.push(samples, &mut processed);
+        encode(&processed, &mut packets)?;
         send(&mut packets)
     })?;
-    if let Some(limiter) = &mut limiter {
-        limited.clear();
-        limiter.finish(&mut limited);
-        encode(&limited, &mut packets)?;
-    }
+    processed.clear();
+    post.finish(&mut processed);
+    encode(&processed, &mut packets)?;
     encoder.drain(&mut packets)?;
     send(&mut packets)
+}
+
+impl MediaCut<'_> {
+    /// The cut on the output's clock, at most `total` frames.
+    fn timed(
+        &self,
+        settings: &audio::Settings,
+        total: usize,
+        mut each: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<()> {
+        let channels = self.format.1 as usize;
+        let mut timed = audio::Timed::new(true, settings);
+        let (mut left, mut out, mut silence) = (total, Vec::new(), Vec::new());
+        let mut give = |out: &[f32]| -> Result<()> {
+            let count = (out.len() / channels).min(left);
+            left -= count;
+            if count > 0 { each(&out[..count * channels]) } else { Ok(()) }
+        };
+        read_cut(self, |piece| {
+            out.clear();
+            match piece {
+                Piece::Pcm(samples) => timed.push(samples, &mut out),
+                Piece::Silence(frames) => {
+                    silence.clear();
+                    silence.resize(frames * channels, 0.0);
+                    timed.push(&silence, &mut out);
+                }
+            }
+            give(&out)
+        })?;
+        out.clear();
+        timed.finish(&mut out);
+        give(&out)
+    }
 }
 
 /// Audio of a cut, in order.
@@ -452,25 +590,12 @@ enum Piece<'a> {
     Silence(usize),
 }
 
-fn to_float(piece: Piece, out: &mut Vec<f32>) {
-    out.clear();
-    match piece {
-        Piece::Pcm(samples) => out.extend_from_slice(samples),
-        Piece::Silence(frames) => out.resize(frames * CHANNELS as usize, 0.0),
-    }
-}
-
-/// Reads the part of the track inside `(start, end)`, with silence for gaps,
-/// as one sample count from the cut's start.
-fn read_cut(
-    reader: &Reader,
-    stream: u32,
-    (start, end): (i64, i64),
-    late: i64,
-    mut each: impl FnMut(Piece) -> Result<()>,
-) -> Result<()> {
-    let channels = CHANNELS as usize;
-    let to_frames = |t: i64| (t as i128 * SAMPLE_RATE as i128 / HNS_PER_SEC as i128) as i64;
+/// Reads the part of the track inside the cut's range, with silence for
+/// gaps, as one sample count from the cut's start.
+fn read_cut(cut: &MediaCut, mut each: impl FnMut(Piece) -> Result<()>) -> Result<()> {
+    let (reader, stream, (start, end), late) = (cut.reader, cut.stream, cut.range, cut.late);
+    let (rate, channels) = (cut.format.0, cut.format.1 as usize);
+    let to_frames = |t: i64| (t as i128 * rate as i128 / HNS_PER_SEC as i128) as i64;
     let (first, last) = (to_frames(start), to_frames(end));
     // Decoders time their first output after a seek loosely: start a second
     // early, so that happens before the cut.

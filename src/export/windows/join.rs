@@ -28,7 +28,8 @@ pub(in crate::export) fn video(
     let gpu = Gpu::new()?;
     let (width, height) = size;
     let (codec, rate, tuning) = (export.codec, export.rate, export.tuning);
-    let config = VideoConfig { codec, width, height, fps, rate, keyframe_secs: 2, tuning };
+    let keyint = export.keyint(fps as f64);
+    let config = VideoConfig { codec, width, height, fps, rate, keyint, tuning };
     let encoder = ActiveEncoder::new(&gpu, export.encoder, &config, mux)?;
     let mut converter = Converter::new(&gpu, size, fps, encoder.textures().to_vec())?;
     let total = pieces.last().map_or(1, |p| p.offset + p.length).max(1);
