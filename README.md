@@ -112,10 +112,10 @@ codec. Without one, or without VA-API, they need the `x264`, `x265` or
 - Export and the media tools read files with the crate's demuxer and
   decoders; Media Foundation only reads what the demuxer doesn't (ASF) or
   decodes what the crate has no decoder for. D3D11 decodes MPEG-1, MPEG-2
-  and VP8 where the GPU has them (few have VP8), but interlaced MPEG-2 is
-  deinterlaced on the CPU after it, so 1080i MPEG-2, like 1080p VP8 on the
-  CPU, exports at about four times real time on 16 threads, half as fast as
-  Media Foundation's decoders did.
+  and VP8 where the GPU has them (few have VP8). The crate's VP8 decoder
+  runs on one thread, so 1080p VP8 on the CPU exports at about five times
+  real time on 16 threads, against about seven with Media Foundation's
+  decoder.
 
 **On every system**
 
@@ -353,8 +353,10 @@ AVI, MOV as `jpeg`, `mjpa` or `mjpb`, MP4 and Matroska; 4:2:0, 4:2:2 and
 4:4:4 brought to 4:2:0, two-field frames, the annex K Huffman tables for
 frames without their own; within one level of a reference decoder, about
 150 frames a second of 1080p 4:2:2 on 16 threads). Interlaced H.264,
-MPEG-2 and ProRes frames and Motion JPEG's field pairs come deinterlaced, MPEG-2 the GPU decoded too (on
-the CPU, after a copy), unless
+MPEG-2 and ProRes frames and Motion JPEG's field pairs come deinterlaced
+(about a millisecond a 1080i frame on one core), the GPU's too: on Windows
+by shaders that give the same samples, elsewhere on the CPU after a copy,
+unless
 `set_deinterlace(false)` asks for the woven fields, which `DecodedFrame` then
 marks. None of these needs a decoder library of the system. On
 Windows, CPU pictures are in memory (`DecodedFrame::luma` and `chroma`) and

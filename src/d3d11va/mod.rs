@@ -674,7 +674,8 @@ impl VideoDecoder {
     /// Whether interlaced H.264, MPEG-2 and ProRes pictures come out
     /// deinterlaced, one picture a frame (the default), or as their two
     /// fields woven together, marked [`interlaced`](DecodedFrame::interlaced).
-    /// The GPU's MPEG-2 pictures are deinterlaced on the CPU and copied back.
+    /// The GPU's pictures are deinterlaced on the GPU, to the same samples
+    /// as on the CPU.
     pub fn set_deinterlace(&mut self, on: bool) {
         self.deinterlace = on;
         if let Inner::Cpu(cpu) = &mut self.inner {
