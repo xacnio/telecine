@@ -231,9 +231,10 @@ pub(crate) fn adts_header(config: &[u8]) -> Option<[u8; 7]> {
     if object == 0 || frequency > 12 {
         return None;
     }
-    // ADTS has profiles for the first four object types; HE-AAC plays as its
-    // LC core.
-    let profile = (object.min(4) - 1) & 3;
+    // ADTS has profiles for the first four object types; HE-AAC (5, and 29
+    // with parametric stereo) goes as its LC core, whose rate and channels
+    // follow the object type, and decoders find the SBR data in the frames.
+    let profile = if matches!(object, 5 | 29) { 1 } else { (object.min(4) - 1) & 3 };
     Some([0xFF, 0xF1, profile << 6 | frequency << 2 | channels >> 2, (channels & 3) << 6, 0, 0x1F, 0xFC])
 }
 

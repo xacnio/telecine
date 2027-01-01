@@ -267,13 +267,25 @@ impl Elementary {
                 self.vbr = Some(info);
                 continue;
             }
-            let kind = TrackKind::Audio { codec: frame.codec, sample_rate: frame.rate, channels: frame.channels };
-            if tracks.first().is_none_or(|t| t.kind != kind || t.config != frame.config) {
+            let mut kind = TrackKind::Audio { codec: frame.codec, sample_rate: frame.rate, channels: frame.channels };
+            let same = tracks.first().is_some_and(|t| match frame.codec {
+                AudioCodec::Aac => crate::aac::core_config(&t.config).is_some_and(|c| c[..] == frame.config[..]),
+                _ => t.kind == kind && t.config == frame.config,
+            });
+            if !same {
                 let gaps = self.vbr.as_ref().and_then(|v| Some((v.frames, v.gaps?)));
+                let mut config = frame.config.clone();
+                // Frames stay timed at the core rate.
+                if frame.codec == AudioCodec::Aac
+                    && let Some((sbr, rate, channels)) = crate::aac::implicit_sbr(&frame.config, &data[frame.header..])
+                {
+                    kind = TrackKind::Audio { codec: frame.codec, sample_rate: rate, channels };
+                    config = sbr;
+                }
                 *tracks = vec![Track {
                     id: TRACK,
                     kind,
-                    config: frame.config.clone(),
+                    config,
                     language: None,
                     audio_start: gaps.map(|(_, (delay, _))| to_hns(delay as i64, frame.rate)),
                     audio_end: gaps.and_then(|(frames, (_, padding))| {

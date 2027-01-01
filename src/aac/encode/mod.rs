@@ -5,10 +5,15 @@
 //! codebooks. The scale factor estimate from the threshold follows 3GPP
 //! TS 26.403. Temporal noise shaping where the spectrum predicts well, and
 //! noise substitution of noisy high bands at low rates. No intensity stereo.
+//!
+//! HE-AAC: spectral band replication (`sbr`) codes the upper half of the spectrum and the core
+//! runs at half the rate; HE-AAC v2 adds parametric stereo (`ps`) over a mono core.
 
 mod mdct;
 mod pns;
+mod ps;
 mod quantize;
+mod sbr;
 mod tns;
 
 use crate::aac::filterbank::windows;
@@ -18,12 +23,20 @@ use crate::bit_writer::BitWriter;
 use crate::psy::Psy;
 use mdct::Mdct;
 use quantize::{plan, quantize, write_channel, Coded, Layout, Plan, Target};
+use sbr::{Bits, SbrEncoder};
 use tns::TnsCode;
 
 /// Samples per channel in a frame.
 pub(crate) const FRAME: usize = 1024;
 /// Samples the decoded stream starts late by.
 pub(crate) const DELAY: u32 = 1024;
+/// With SBR, at the output rate: the slots the SBR frames lag the input and the delay of the
+/// 64-band analysis and synthesis pair.
+const HE_DELAY: u32 = 64 * sbr::LAG as u32 + 577;
+/// Audio object types of the AudioSpecificConfig.
+const AOT_LC: u32 = 2;
+const AOT_SBR: u32 = 5;
+const AOT_PS: u32 = 29;
 /// The forward transform of ISO/IEC 14496-3 has a factor of 2: with it
 /// the decoder's IMDCT rebuilds samples in 16-bit units.
 const MDCT_SCALE: f32 = 2.0;
@@ -72,6 +85,9 @@ pub(crate) struct AacEncoder {
     max_reservoir: f64,
     fed: u64,
     emitted: u64,
+    /// HE-AAC: the SBR encoder in front of this core, and the samples it was given.
+    sbr: Option<Box<SbrEncoder>>,
+    sbr_fed: u64,
 }
 
 impl AacEncoder {
@@ -131,7 +147,43 @@ impl AacEncoder {
             max_reservoir: (CHANNEL_BITS * channels as f64 - mean_bits).max(0.0),
             fed: 0,
             emitted: 0,
+            sbr: None,
+            sbr_fed: 0,
         })
+    }
+
+    /// HE-AAC at output rate `sample_rate` (32, 44.1 or 48 kHz): an AAC-LC core at half the rate
+    /// with spectral band replication; with `ps` a stereo input is coded as HE-AAC v2, a mono
+    /// core with parametric stereo.
+    pub fn new_he(sample_rate: u32, channels: u32, bitrate: u32, ps: bool) -> Result<Self, &'static str> {
+        if !matches!(sample_rate, 32_000 | 44_100 | 48_000) {
+            return Err("HE-AAC encodes 32, 44.1 or 48 kHz");
+        }
+        if !(1..=2).contains(&channels) {
+            return Err("HE-AAC encodes mono or stereo");
+        }
+        if ps && channels != 2 {
+            return Err("HE-AAC v2 encodes stereo");
+        }
+        let sbr = SbrEncoder::new(sample_rate, channels as usize, bitrate, ps);
+        let mut core = Self::new(sample_rate / 2, sbr.core_channels() as u32, bitrate)?;
+        // The core codes up to the crossover, SBR the rest.
+        let nyquist = sample_rate as f32 / 4.0;
+        let cutoff = sbr.crossover_hz().min(nyquist);
+        core.cutoff = ((cutoff / nyquist * 1024.0).round() as usize, (cutoff / nyquist * 128.0).round() as usize);
+        core.noise_from = core.noise_from.filter(|&hz| hz < cutoff);
+        core.sbr = Some(Box::new(sbr));
+        Ok(core)
+    }
+
+    /// Samples per channel and frame at the output rate.
+    pub fn frame_len(&self) -> u32 {
+        if self.sbr.is_some() { 2 * FRAME as u32 } else { FRAME as u32 }
+    }
+
+    /// Samples the decoded stream starts late by, at the output rate.
+    pub fn delay(&self) -> u32 {
+        if self.sbr.is_some() { HE_DELAY } else { DELAY }
     }
 
     /// Bits per second, as lowered to what frames hold.
@@ -139,14 +191,41 @@ impl AacEncoder {
         self.bitrate
     }
 
-    /// The AudioSpecificConfig: AAC-LC, the rate's index, the channels.
-    pub fn config(&self) -> [u8; 2] {
-        let value = (2u16 << 11) | ((self.rate_index as u16) << 7) | ((self.channels as u16) << 3);
-        value.to_be_bytes()
+    /// The AudioSpecificConfig: AAC-LC, the rate's index, the channels. HE-AAC is signalled
+    /// explicitly, as object type 5 (29 with parametric stereo) with the output rate, then the
+    /// AAC-LC core.
+    pub fn config(&self) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        if let Some(sbr) = &self.sbr {
+            w.put(if sbr.has_ps() { AOT_PS } else { AOT_SBR }, 5);
+            w.put(self.rate_index as u32, 4);
+            w.put(self.channels as u32, 4);
+            let output = SAMPLE_RATES.iter().position(|&r| r == 2 * self.sample_rate).unwrap_or(3);
+            w.put(output as u32, 4);
+        }
+        w.put(AOT_LC, 5);
+        if self.sbr.is_none() {
+            w.put(self.rate_index as u32, 4);
+            w.put(self.channels as u32, 4);
+        }
+        // GASpecificConfig: 1024-sample frames, no core coder delay, no extension.
+        w.put(0, 3);
+        w.finish()
     }
 
     /// Encodes interleaved samples in -1..1 and appends finished frames.
     pub fn encode(&mut self, pcm: &[f32], out: &mut Vec<Vec<u8>>) {
+        if let Some(sbr) = &mut self.sbr {
+            let mut core = Vec::with_capacity(pcm.len() / 2 + 64);
+            sbr.feed(pcm, &mut core);
+            self.sbr_fed += (pcm.len() / sbr.input_channels()) as u64;
+            self.push(&core, out);
+        } else {
+            self.push(pcm, out);
+        }
+    }
+
+    fn push(&mut self, pcm: &[f32], out: &mut Vec<Vec<u8>>) {
         for frame in pcm.chunks_exact(self.channels) {
             for (input, &s) in self.input.iter_mut().zip(frame) {
                 input.push(s * 32768.0);
@@ -154,19 +233,30 @@ impl AacEncoder {
         }
         self.fed += (pcm.len() / self.channels) as u64;
         while self.input[0].len() >= 3 * FRAME {
-            out.push(self.frame());
+            let ext = self.sbr.as_mut().map(|s| s.frame());
+            out.push(self.frame(ext));
         }
     }
 
     /// Encodes the rest, padded with silence, so the decoded stream holds
     /// every sample after the delay.
     pub fn flush(&mut self, out: &mut Vec<Vec<u8>>) {
+        if let Some(sbr) = &self.sbr {
+            let needed = (self.sbr_fed + HE_DELAY as u64).div_ceil(2 * FRAME as u64);
+            let silence = vec![0f32; 64 * sbr.input_channels()];
+            while self.emitted < needed {
+                let fed = self.sbr_fed;
+                self.encode(&silence, out);
+                self.sbr_fed = fed;
+            }
+            return;
+        }
         let needed = (self.fed + DELAY as u64).div_ceil(FRAME as u64);
         while self.emitted < needed {
             for input in &mut self.input {
                 input.resize(3 * FRAME, 0.0);
             }
-            out.push(self.frame());
+            out.push(self.frame(None));
         }
     }
 
@@ -187,7 +277,8 @@ impl AacEncoder {
         }
     }
 
-    fn frame(&mut self) -> Vec<u8> {
+    /// One raw data block; `ext` is the SBR payload to add in a fill element.
+    fn frame(&mut self, ext: Option<Bits>) -> Vec<u8> {
         // Short windows sit at 448..1600 of the 2048 a frame covers, the
         // next frame's at 1472..2624.
         self.find_attacks();
@@ -345,7 +436,10 @@ impl AacEncoder {
         if short {
             want += 0.25 * self.reservoir;
         }
-        let target = want.min(available).max(self.mean_bits * 0.5).floor() as u32;
+        // The fill element with the SBR data: its type, the count and the payload in bytes.
+        let ext_bytes = ext.as_ref().map_or(0, |e| (4 + sbr::total(e) as usize).div_ceil(8));
+        let ext_bits = if ext.is_some() { 3 + 4 + if ext_bytes >= 15 { 8 } else { 0 } + 8 * ext_bytes } else { 0 };
+        let target = (want.min(available).max(self.mean_bits * 0.5) - ext_bits as f64).max(0.0).floor() as u32;
 
         let fixed = 3 + 4 + 3 + if self.channels == 2 { 1 + 2 } else { 0 } + if short { 15 } else { 11 };
         let try_offset = |offset: i32| -> (u32, Vec<Coded>, Vec<Plan>, usize, u8) {
@@ -431,6 +525,21 @@ impl AacEncoder {
             }
         }
         debug_assert_eq!(w.len() as u32 + 3, bits, "counted bits");
+        if let Some(ext) = ext {
+            // A fill element holds 269 bytes at most.
+            debug_assert!(ext_bytes <= 269);
+            w.put(6, 3);
+            if ext_bytes >= 15 {
+                w.put(15, 4);
+                w.put(ext_bytes as u32 - 14, 8);
+            } else {
+                w.put(ext_bytes as u32, 4);
+            }
+            // EXT_SBR_DATA.
+            w.put(13, 4);
+            sbr::put(&mut w, &ext);
+            w.zeros((8 * ext_bytes - 4 - sbr::total(&ext) as usize) as u64);
+        }
 
         // ID_END. Bits the reservoir can't keep are not spent: easy
         // stretches come out smaller.

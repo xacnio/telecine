@@ -1,5 +1,5 @@
 //! Audio encoders: AAC, MP3 and FLAC with the encoders Windows ships, Opus with
-//! the vendored libopus.
+//! the vendored libopus, HE-AAC with this crate's encoder.
 
 use std::mem::ManuallyDrop;
 
@@ -34,6 +34,8 @@ enum Backend {
     Mf { transform: IMFTransform, out_size: u32, provides: bool },
     #[cfg(feature = "opus")]
     Opus { encoder: OpusEncoder, pending: Vec<i16>, lookahead: u32 },
+    /// The encoder of macOS and Linux, for what Windows has none of.
+    Own(Box<crate::sound_encode::SoundEncoder>),
 }
 
 /// An encoder for one track.
@@ -60,6 +62,21 @@ impl SoundEncoder {
     pub fn new(codec: AudioCodec, sample_rate: u32, channels: u32, bitrate_kbps: u32) -> Result<Self> {
         let (clsid, subtype, frame) = match codec {
             AudioCodec::Aac => (AACMFTEncoder, MFAudioFormat_AAC, 1024),
+            AudioCodec::HeAac | AudioCodec::HeAacV2 => {
+                let own = crate::sound_encode::SoundEncoder::new(codec, sample_rate, channels, bitrate_kbps)?;
+                return Ok(Self {
+                    codec: own.codec,
+                    sample_rate,
+                    channels,
+                    bitrate: own.bitrate,
+                    frame: own.frame,
+                    delay: own.delay,
+                    backend: Backend::Own(Box::new(own)),
+                    fed: 0,
+                    start: None,
+                    emitted: 0,
+                });
+            }
             AudioCodec::Mp3 => (MP3_ENCODER, MFAudioFormat_MP3, 1152),
             AudioCodec::Flac => (FLAC_ENCODER, MFAudioFormat_FLAC, 0),
             #[cfg(feature = "opus")]
@@ -190,6 +207,9 @@ impl SoundEncoder {
             head.extend_from_slice(&[0, 0, 0]);
             return head;
         }
+        if let Backend::Own(own) = &self.backend {
+            return own.config();
+        }
         match self.codec {
             AudioCodec::Aac => {
                 let index = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
@@ -212,6 +232,9 @@ impl SoundEncoder {
         }
         self.start.get_or_insert(pts);
         self.fed += (pcm.len() / self.channels as usize) as u64;
+        if let Backend::Own(own) = &mut self.backend {
+            return own.encode(pcm, pts, out);
+        }
         #[cfg(feature = "opus")]
         if let Backend::Opus { encoder, pending, .. } = &mut self.backend {
             pending.extend_from_slice(pcm);
@@ -229,8 +252,7 @@ impl SoundEncoder {
         }
         let transform = match &self.backend {
             Backend::Mf { transform, .. } => transform.clone(),
-            #[cfg(feature = "opus")]
-            Backend::Opus { .. } => unreachable!(),
+            _ => unreachable!(),
         };
         let bytes = std::mem::size_of_val(pcm) as u32;
         unsafe {
@@ -281,6 +303,7 @@ impl SoundEncoder {
                 let pts = self.start.unwrap_or(0) + self.emitted as i64 * OPUS_FRAME as i64 * HNS_PER_SEC / self.sample_rate as i64;
                 return self.encode(&tail, pts, out);
             }
+            Backend::Own(own) => return own.drain(out),
         }
         match self.pull(out) {
             // The FLAC encoder fails here once it has given out its last frame.
@@ -296,6 +319,7 @@ impl SoundEncoder {
             Backend::Mf { transform, out_size, provides } => (transform.clone(), *out_size, *provides),
             #[cfg(feature = "opus")]
             Backend::Opus { .. } => return Ok(()),
+            Backend::Own(_) => return Ok(()),
         };
         loop {
             unsafe {
@@ -371,7 +395,7 @@ mod tests {
     fn encoders_make_packets() {
         crate::mf::startup().unwrap();
         crate::mf::com_thread().unwrap();
-        let mut codecs = vec![AudioCodec::Aac, AudioCodec::Mp3, AudioCodec::Flac];
+        let mut codecs = vec![AudioCodec::Aac, AudioCodec::HeAac, AudioCodec::HeAacV2, AudioCodec::Mp3, AudioCodec::Flac];
         if cfg!(feature = "opus") {
             codecs.push(AudioCodec::Opus);
         }

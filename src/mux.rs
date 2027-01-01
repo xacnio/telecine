@@ -381,7 +381,7 @@ impl Writer<'_> {
             b.u32(1);
             let pcm = crate::demuxer::pcm_format(&audio.config);
             let entry = b.open(match audio.codec {
-                AudioCodec::Aac | AudioCodec::Mp3 => b"mp4a",
+                AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 | AudioCodec::Mp3 => b"mp4a",
                 AudioCodec::Opus => b"Opus",
                 AudioCodec::Flac => b"fLaC",
                 AudioCodec::Pcm if pcm.is_some_and(|(_, float)| float) => b"fpcm",
@@ -403,7 +403,7 @@ impl Writer<'_> {
             b.u32(0);
             b.u32(audio.sample_rate << 16);
             match audio.codec {
-                AudioCodec::Aac | AudioCodec::Mp3 => esds(&mut b, audio),
+                AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 | AudioCodec::Mp3 => esds(&mut b, audio),
                 AudioCodec::Opus => dops(&mut b, &audio.config),
                 AudioCodec::Pcm => {
                     // Little endian, and the sample size.
@@ -765,7 +765,7 @@ fn esds(b: &mut Boxes, audio: &AudioTrack) {
     let esds = b.full(b"esds", 0, 0);
     let config_len = audio.config.len() as u8;
     // MP3 has no decoder config.
-    let has_config = audio.codec == AudioCodec::Aac;
+    let has_config = matches!(audio.codec, AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2);
     let decoder_len = 13 + if has_config { 2 + config_len } else { 0 };
     let es_len = 3 + 2 + decoder_len + 3;
     b.u8(0x03);

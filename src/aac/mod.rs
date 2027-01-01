@@ -25,7 +25,7 @@ pub(crate) mod filterbank;
 mod huffman;
 mod huffman_tables;
 mod ics;
-mod sbr;
+pub(crate) mod sbr;
 mod stereo;
 mod tables;
 mod tables_gen;
@@ -90,6 +90,41 @@ enum SbrMode {
     Undecided,
     /// `downsampled` keeps the output at the core rate.
     On { downsampled: bool },
+}
+
+/// Whether an AudioSpecificConfig states SBR at twice the core rate: frames then hold 2048
+/// samples at the output rate.
+pub(crate) fn sbr_config(config: &[u8]) -> bool {
+    AudioConfig::parse(config).is_ok_and(|c| c.sbr_present && c.extension_rate != Some(c.sample_rate))
+}
+
+/// The two-byte AAC-LC AudioSpecificConfig of a config's core, as an ADTS header states it.
+pub(crate) fn core_config(config: &[u8]) -> Option<[u8; 2]> {
+    let c = AudioConfig::parse(config).ok()?;
+    let index = tables::SAMPLE_RATES.iter().position(|&r| r == c.sample_rate)? as u8;
+    Some([(2 << 3) | (index >> 1), ((index & 1) << 7) | (c.channel_config << 3)])
+}
+
+/// ADTS does not signal SBR: whether `frame`, the first of a stream with AAC-LC config `config`,
+/// carries it. If so, the config that states it (object type 5 and the output rate), the output
+/// rate and the channels the decoder makes.
+pub(crate) fn implicit_sbr(config: &[u8], frame: &[u8]) -> Option<(Vec<u8>, u32, u16)> {
+    let mut decoder = AacDecoder::new(config).ok()?;
+    decoder.decode(frame).ok()?;
+    if decoder.sbr_mode != (SbrMode::On { downsampled: false }) {
+        return None;
+    }
+    let (rate, channels) = decoder.format();
+    let [core, output] = [decoder.config.sample_rate, rate].map(|r| tables::SAMPLE_RATES.iter().position(|&s| s == r));
+    let mut w = crate::bit_writer::BitWriter::new();
+    w.put(5, 5);
+    w.put(core? as u32, 4);
+    w.put(decoder.config.channel_config as u32, 4);
+    w.put(output? as u32, 4);
+    w.put(2, 5);
+    // GASpecificConfig: no frame length flag, core coder dependence or extension.
+    w.put(0, 3);
+    Some((w.finish(), rate, channels))
 }
 
 /// AAC-LC, HE-AAC and HE-AAC v2 decoder for one stream.

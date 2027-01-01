@@ -1123,14 +1123,15 @@ impl Ts {
                     const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
                     let rate = RATES.get(rate_index as usize).copied().unwrap_or(48_000);
                     let blocks = (h[6] & 3) as i64 + 1;
-                    let config = vec![(profile << 3) | (rate_index >> 1), ((rate_index & 1) << 7) | (channel_config << 3)];
+                    let config = [(profile << 3) | (rate_index >> 1), ((rate_index & 1) << 7) | (channel_config << 3)];
                     if let TrackKind::Audio { sample_rate, channels, .. } = &mut track.kind
-                        && (track.config != config || *sample_rate != rate)
+                        && crate::aac::core_config(&track.config) != Some(config)
                     {
-                        track.config = config;
-                        *sample_rate = rate;
+                        // Frames stay timed at the core rate.
+                        let count = if channel_config == 7 { 8 } else { channel_config as u16 };
+                        (track.config, *sample_rate, *channels) = crate::aac::implicit_sbr(&config, &h[header..length])
+                            .unwrap_or((config.to_vec(), rate, count));
                         *changed = true;
-                        *channels = if channel_config == 7 { 8 } else { channel_config as u16 };
                     }
                     // Counted in samples, so frame lengths don't round.
                     let (base, samples) = time.unwrap_or((0, 0));

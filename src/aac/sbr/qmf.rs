@@ -55,6 +55,56 @@ impl Analysis {
     }
 }
 
+/// Analysis of 64 time samples into 64 complex subband samples per call, the encoder's bank at the
+/// SBR rate: `X(k) = sum_n u(n) exp(i pi/128 (k + 1/2)(2n - 1))` over the windowed and folded
+/// 640-sample history, with `u(n) = sum_j x(n + 128 j) c(n + 128 j)`. With the 64-band synthesis
+/// it reconstructs, and its low 32 bands match the 32-band analysis of the signal at half the rate.
+pub(crate) struct Analysis64 {
+    /// Input history, newest sample first.
+    x: [f32; 640],
+    fft: Fft,
+    pre: [Cplx; 128],
+    post: [Cplx; 64],
+    re: [f32; 128],
+    im: [f32; 128],
+}
+
+impl Analysis64 {
+    pub fn new() -> Self {
+        let pre = std::array::from_fn(|n| {
+            let a = PI * n as f64 / 128.0;
+            [a.cos() as f32, a.sin() as f32]
+        });
+        let post = std::array::from_fn(|k| {
+            let a = -PI * (k as f64 + 0.5) / 128.0;
+            [a.cos() as f32, a.sin() as f32]
+        });
+        Self { x: [0.0; 640], fft: Fft::new(128), pre, post, re: [0.0; 128], im: [0.0; 128] }
+    }
+
+    pub fn run(&mut self, input: &[f32], out: &mut [Cplx; 64]) {
+        self.x.copy_within(0..576, 64);
+        for (d, &s) in self.x[..64].iter_mut().zip(input[..64].iter().rev()) {
+            *d = s;
+        }
+        for n in 0..128 {
+            let mut u = 0.0;
+            for j in 0..5 {
+                u += self.x[n + 128 * j] * QMF_WINDOW[n + 128 * j];
+            }
+            // Conjugated, for an inverse transform through the forward FFT.
+            self.re[n] = u * self.pre[n][0];
+            self.im[n] = -u * self.pre[n][1];
+        }
+        self.fft.run(&mut self.re, &mut self.im);
+        for (k, o) in out.iter_mut().enumerate() {
+            let (a, b) = (self.re[k], -self.im[k]);
+            let [c, s] = self.post[k];
+            *o = [a * c - b * s, a * s + b * c];
+        }
+    }
+}
+
 /// DCT-IV of 64 values, `out[n] = sum_k x[k] cos(pi/64 (k + 1/2)(n + 1/2))`, through a 32-point FFT.
 struct Dct4 {
     fft: Fft,
@@ -354,6 +404,70 @@ mod synthesis_tests {
                 }
             }
             assert!(worst < 1e-5, "bands {bands}: worst {worst:e}");
+        }
+    }
+
+    fn noise(len: usize) -> Vec<f32> {
+        let mut seed = 1u32;
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+            })
+            .collect()
+    }
+
+    /// The encoder's 64-band analysis and the 64-band synthesis rebuild white noise, 577 samples late.
+    #[test]
+    fn analysis64_reconstructs_noise() {
+        let input = noise(64 * 150);
+        let mut a = Analysis64::new();
+        let mut s = Synthesis::new(64);
+        let mut out = vec![0f32; input.len()];
+        let mut sub = [[0.0; 2]; 64];
+        for (i, o) in input.chunks(64).zip(out.chunks_mut(64)) {
+            a.run(i, &mut sub);
+            s.run(&sub, o);
+        }
+        let (mut sig, mut err) = (0f64, 0f64);
+        for i in 1000..input.len() - 577 {
+            let (o, v) = (out[i + 577] as f64, input[i] as f64);
+            sig += v * v;
+            err += (o - v) * (o - v);
+        }
+        let snr = 10.0 * (sig / err).log10();
+        assert!(snr > 50.0, "SNR {snr}");
+    }
+
+    /// Its low 32 bands through the 32-band synthesis are the signal at half the rate: the 32-band
+    /// analysis of that gives them back, 9 slots later, at the same level.
+    #[test]
+    fn analysis64_low_bands_match_half_rate() {
+        let input = noise(64 * 200);
+        let (mut a64, mut s32, mut a32) = (Analysis64::new(), Synthesis::new(32), Analysis::new());
+        let (mut high, mut low) = (Vec::new(), Vec::new());
+        for chunk in input.chunks(64) {
+            let mut sub = [[0f32; 2]; 64];
+            a64.run(chunk, &mut sub);
+            let mut core = [0f32; 32];
+            s32.run(&sub[..32], &mut core);
+            let mut back = [[0f32; 2]; 32];
+            a32.run(&core, &mut back);
+            high.push(sub);
+            low.push(back);
+        }
+        for k in [0usize, 5, 17, 29] {
+            let (mut cross, mut ea, mut eb) = ([0f64; 2], 0f64, 0f64);
+            for t in 20..180 {
+                let (a, b) = (high[t][k], low[t + 9][k]);
+                cross[0] += (a[0] * b[0] + a[1] * b[1]) as f64;
+                cross[1] += (a[1] * b[0] - a[0] * b[1]) as f64;
+                ea += (a[0] * a[0] + a[1] * a[1]) as f64;
+                eb += (b[0] * b[0] + b[1] * b[1]) as f64;
+            }
+            let similar = cross[0].hypot(cross[1]) / (ea * eb).sqrt();
+            assert!(similar > 0.99, "band {k}: {similar}");
+            assert!((eb / ea - 1.0).abs() < 0.02, "band {k}: gain {}", eb / ea);
         }
     }
 }

@@ -287,6 +287,7 @@ impl RecorderBuilder {
     }
 
     /// The codec of every audio track: [`AudioCodec::Aac`] (the default),
+    /// [`AudioCodec::HeAac`] or [`AudioCodec::HeAacV2`] for low bitrates,
     /// [`AudioCodec::Opus`] (with the opus feature), [`AudioCodec::Mp3`] or
     /// [`AudioCodec::Flac`].
     pub fn audio_codec(mut self, codec: AudioCodec) -> Self {

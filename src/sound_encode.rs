@@ -1,7 +1,7 @@
 //! Audio encoders for macOS and Linux: AAC, MP3 and FLAC of this crate,
 //! Opus with the vendored libopus. On macOS AAC goes to AudioToolbox first,
 //! with this crate's encoder when it fails. Windows uses Media Foundation
-//! (`encode::sound`).
+//! (`encode::sound`), and this module for HE-AAC.
 
 use crate::aac::encode::{self as aac, AacEncoder};
 use crate::clock::HNS_PER_SEC;
@@ -63,6 +63,14 @@ impl SoundEncoder {
                 let encoder = AacEncoder::new(sample_rate, channels, bits).map_err(unsupported)?;
                 let bitrate = encoder.bitrate();
                 (Backend::Aac(Box::new(encoder)), bitrate, aac::FRAME as u32, aac::DELAY)
+            }
+            // This crate's encoder on every system; the track is AAC all the same.
+            AudioCodec::HeAac | AudioCodec::HeAacV2 => {
+                let ps = codec == AudioCodec::HeAacV2;
+                let encoder = AacEncoder::new_he(sample_rate, channels, bits, ps).map_err(unsupported)?;
+                let (bitrate, frame, delay) = (encoder.bitrate(), encoder.frame_len(), encoder.delay());
+                let backend = Backend::Aac(Box::new(encoder));
+                return Ok(Self::with(backend, AudioCodec::Aac, sample_rate, channels, bitrate, frame, delay));
             }
             AudioCodec::Mp3 => {
                 let encoder = Mp3Encoder::new(sample_rate, channels, bits).map_err(unsupported)?;
@@ -306,6 +314,27 @@ mod tests {
             let least = if codec == AudioCodec::Flac { 80.0 } else { 15.0 };
             assert!(quality > least, "{codec:?}: {quality:.1} dB");
         }
+    }
+
+    #[test]
+    fn he_aac_tracks() {
+        let pcm = stereo("noise", 48_000, 1.0);
+        let ints: Vec<i16> = pcm.iter().map(|&s| (s * 32768.0).round() as i16).collect();
+        for codec in [AudioCodec::HeAac, AudioCodec::HeAacV2] {
+            let mut encoder = SoundEncoder::new(codec, 48_000, 2, 32).unwrap();
+            // The track is AAC at the output rate, 2048 samples a frame.
+            let track = encoder.track("");
+            assert_eq!((track.codec, track.sample_rate, track.frame, track.delay), (AudioCodec::Aac, 48_000, 2048, 3585));
+            assert!(crate::aac::sbr_config(&track.config));
+            let mut packets = Vec::new();
+            encoder.encode(&ints, 0, &mut packets).unwrap();
+            encoder.drain(&mut packets).unwrap();
+            assert!(packets.windows(2).all(|w| (w[1].pts - w[0].pts - 2048 * HNS_PER_SEC / 48_000).abs() <= 1), "{codec:?}");
+            // Every input sample is out after the delay.
+            assert!(packets.len() * 2048 >= 48_000 + 3585, "{codec:?}: {} packets", packets.len());
+        }
+        assert!(SoundEncoder::new(AudioCodec::HeAacV2, 48_000, 1, 32).is_err());
+        assert!(SoundEncoder::new(AudioCodec::HeAac, 24_000, 2, 32).is_err());
     }
 
     #[test]

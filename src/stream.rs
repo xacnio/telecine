@@ -202,7 +202,7 @@ const MP3_HEADER: u8 = 0x2f;
 
 fn audio_fourcc(codec: AudioCodec) -> &'static [u8; 4] {
     match codec {
-        AudioCodec::Aac => b"mp4a",
+        AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 => b"mp4a",
         AudioCodec::Mp3 => b".mp3",
         AudioCodec::Opus => b"Opus",
         AudioCodec::Flac => b"fLaC",

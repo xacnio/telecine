@@ -88,7 +88,7 @@ fn video_name(codec: VideoCodec) -> &'static str {
 
 fn audio_name(codec: AudioCodec) -> &'static str {
     match codec {
-        AudioCodec::Aac => "aac",
+        AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 => "aac",
         AudioCodec::Opus => "opus",
         AudioCodec::Mp3 => "mp3",
         AudioCodec::Flac => "flac",

@@ -13,7 +13,7 @@ lists every gap.
 - **Recording**: a monitor, a window or part of either, kept on the GPU from capture to encoder.
 - **Encoding**: H.264, HEVC and AV1 on NVIDIA, AMD and Intel GPUs or on the CPU.
 - **Audio**: system sound, one app, microphones, each as its own track or mixed;
-  AAC (HE-AAC v2 included), MP3, Opus, Vorbis, FLAC, ALAC, AC-3 and E-AC-3 decoded, and AAC, MP3 and FLAC encoded, by code of its own on every system.
+  AAC (HE-AAC v2 included), MP3, Opus, Vorbis, FLAC, ALAC, AC-3 and E-AC-3 decoded, and AAC (HE-AAC v2 included), MP3 and FLAC encoded, by code of its own on every system.
 - **Files**: MP4, MOV, Matroska, WebM and MPEG-TS that stay playable after a crash.
 - **Replay buffer**: keep the last N seconds and save them at any time.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
@@ -36,7 +36,7 @@ lists every gap.
 | Audio capture | System, one process, all but one process, any playback device, microphones | The same; system sound and processes need macOS 13, a playback device macOS 14.2 | The same, from PulseAudio or PipeWire |
 | Audio tracks while recording | One per source, mixed or both; volume, mute, noise suppression, delay; volume and mute change live | The same | The same |
 | Live capture controls | Pause, move the area, cover picture, freeze, restart capture, snapshots | The same | The same |
-| Audio codecs | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC | AAC, Opus, MP3, FLAC |
+| Audio codecs | AAC, HE-AAC, HE-AAC v2, Opus, MP3, FLAC | AAC, HE-AAC, HE-AAC v2, Opus, MP3, FLAC | AAC, HE-AAC, HE-AAC v2, Opus, MP3, FLAC |
 | Files, replay buffer, streaming | Yes | Yes | Yes |
 | Reading containers, copying packets, join, repair, subtitles | Yes | Yes | Yes |
 | Decoding ([video](#video-decoding); audio: AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3, E-AC-3, PCM) | Yes: D3D11, Media Foundation and NVDEC in export | Yes: VideoToolbox, the CPU | Yes: NVDEC, VA-API, the CPU |
@@ -93,8 +93,7 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
   the CPU only.
 - Audio codecs other than AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3,
   E-AC-3 and PCM (DTS, TrueHD and others) are not decoded. E-AC-3 frames with
-  enhanced coupling come out silent. The AAC encoder makes AAC-LC only, not
-  HE-AAC.
+  enhanced coupling come out silent.
 
 ## Features in detail
 
@@ -130,14 +129,19 @@ processes it started, everything but one process, any playback device and
 microphones. Each source can be its own track, mixed into one, or both. Each
 has its own volume and mute that can change while recording, and a microphone
 can have noise suppression. `audio_devices` lists the playback devices and
-microphones. Tracks are encoded as AAC, Opus, MP3 or FLAC.
+microphones. Tracks are encoded as AAC, HE-AAC, HE-AAC v2, Opus, MP3 or FLAC.
 
 Windows uses WASAPI; macOS uses ScreenCaptureKit for system and process sound
 (macOS 13), the microphone's audio unit, and a process tap for a playback
 device (macOS 14.2); Linux uses PulseAudio or PipeWire's PulseAudio server,
 with a program's streams followed as they come and go. Windows encodes AAC, MP3
 and FLAC through Media Foundation; macOS uses AudioToolbox for AAC; elsewhere
-AAC-LC, MP3 and FLAC have encoders of this crate's own.
+AAC-LC, MP3 and FLAC have encoders of this crate's own. HE-AAC (spectral band
+replication over an AAC-LC core at half the rate, for 32 to 64 kbit/s stereo)
+and HE-AAC v2 (parametric stereo over a mono core, 16 to 40 kbit/s) come from
+the crate's own encoder on every system, at 32, 44.1 or 48 kHz. MP4, Matroska
+and RTMP signal them in the decoder config; ADTS and MPEG-TS carry the AAC-LC
+core, whose frames hold the rest, as players expect.
 
 ### Files, replay buffer and streaming
 
@@ -357,6 +361,7 @@ telecine probe live.ts                      # tracks, length, frame rate, bitrat
 telecine probe clip.mp4 --packets --json    # every packet, as JSON
 telecine convert live.ts clip.mp4 --copy -s 1:30 -e 2:00
 telecine convert clip.mp4 small.mkv --codec hevc --height 720 --bitrate 4000 --audio opus
+telecine convert talk.mp4 small.mp4 --bitrate 800 --audio he-aac-v2 --audio-bitrate 32
 telecine convert clip.mp4 short.mp4 --crop 1080:1080:420:0 --watermark logo.png --loudness -14
 telecine convert film.mkv sound.flac --audio-track 2   # or .wav, .aac or .mp3; the same codec is copied
 telecine convert clip.mp4 rtmp://live.example.com/app/key   # streams it in real time

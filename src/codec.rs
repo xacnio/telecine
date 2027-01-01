@@ -23,6 +23,13 @@ pub enum AudioCodec {
     /// AAC-LC: plays everywhere.
     #[default]
     Aac,
+    /// HE-AAC: AAC-LC at half the sample rate plus spectral band replication
+    /// for the highs, for 32 to 64 kbit/s stereo. Encoding only: tracks read,
+    /// and tracks this writes, are `Aac`, whatever the profile.
+    HeAac,
+    /// HE-AAC v2: HE-AAC of one channel plus parametric stereo, for stereo
+    /// at 16 to 40 kbit/s. Encoding only, like `HeAac`.
+    HeAacV2,
     /// Smaller than AAC at the same quality.
     Opus,
     /// For players and services that take nothing newer.

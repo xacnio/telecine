@@ -286,7 +286,8 @@ impl RecorderBuilder {
         self
     }
 
-    /// Audio bitrate. AAC supports 96, 128, 160 and 192; FLAC ignores it.
+    /// Audio bitrate. AAC supports 96, 128, 160 and 192; HE-AAC suits 32 to 64,
+    /// HE-AAC v2 16 to 40; FLAC ignores it.
     pub fn audio_bitrate_kbps(mut self, kbps: u32) -> Self {
         self.audio_bitrate_kbps = kbps;
         self
@@ -298,7 +299,8 @@ impl RecorderBuilder {
         self
     }
 
-    /// The codec of every audio track. [`AudioCodec::Aac`] by default.
+    /// The codec of every audio track. [`AudioCodec::Aac`] by default;
+    /// [`AudioCodec::HeAac`] and [`AudioCodec::HeAacV2`] for low bitrates.
     pub fn audio_codec(mut self, codec: AudioCodec) -> Self {
         self.audio_codec = codec;
         self

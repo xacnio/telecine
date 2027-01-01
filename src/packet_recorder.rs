@@ -109,7 +109,8 @@ impl PacketRecorderBuilder {
                     audio.push(AudioTrack {
                         name: track.language.clone().unwrap_or_else(|| format!("Track {}", i + 1)),
                         codec: AudioCodec::Aac,
-                        frame: 1024,
+                        // HE-AAC frames hold 2048 samples at the output rate.
+                        frame: if crate::aac::sbr_config(&track.config) { 2048 } else { 1024 },
                         sample_rate,
                         channels: channels.max(1) as u32,
                         bitrate: 0,

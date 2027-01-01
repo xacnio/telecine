@@ -35,6 +35,7 @@ const PIXEL_WIDTH: u32 = 0xB0;
 const PIXEL_HEIGHT: u32 = 0xBA;
 const AUDIO: u32 = 0xE1;
 const SAMPLING_FREQUENCY: u32 = 0xB5;
+const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5;
 const CHANNELS: u32 = 0x9F;
 
 /// Larger elements than this aren't held in memory: they're skipped.
@@ -252,6 +253,7 @@ impl Mkv {
             }
             let (mut number, mut codec, mut config, mut language) = (0u32, "", Vec::new(), None);
             let (mut width, mut height, mut rate, mut channels, mut default_duration) = (0u32, 0u32, 0f64, 1u16, 0u64);
+            let mut output_rate = 0f64;
             let mut codec_delay = 0u64;
             children(entry, |id, b| match id {
                 TRACK_NUMBER => number = uint(b) as u32,
@@ -267,6 +269,7 @@ impl Mkv {
                 }),
                 AUDIO => children(b, |id, b| match id {
                     SAMPLING_FREQUENCY => rate = float(b),
+                    OUTPUT_SAMPLING_FREQUENCY => output_rate = float(b),
                     CHANNELS => channels = uint(b) as u16,
                     _ => {}
                 }),
@@ -303,6 +306,8 @@ impl Mkv {
             let kind = if let Some(codec) = video {
                 TrackKind::Video { codec, width, height }
             } else if let Some(codec) = audio {
+                // SBR doubles the rate; frames hold 1024 samples at the first.
+                let rate = if output_rate > 0.0 { output_rate } else { rate };
                 TrackKind::Audio { codec, sample_rate: rate.round() as u32, channels }
             } else if let Some(codec) = subtitle {
                 TrackKind::Subtitle { codec }

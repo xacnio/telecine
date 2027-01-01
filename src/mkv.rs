@@ -107,7 +107,7 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
             Media::Audio { codec, sample_rate, channels } => {
                 uint(&mut entry, 0x83, 2);
                 match codec {
-                    AudioCodec::Aac => {
+                    AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 => {
                         text(&mut entry, 0x86, "A_AAC");
                         element(&mut entry, 0x63A2, &track.config);
                     }
@@ -144,7 +144,13 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
                 uint(&mut entry, 0x88, default_audio as u64);
                 default_audio = false;
                 let mut audio = Vec::new();
-                float(&mut audio, 0xB5, *sample_rate as f64);
+                // With SBR the rate is the core's, the output rate follows.
+                if *codec == AudioCodec::Aac && crate::aac::sbr_config(&track.config) {
+                    float(&mut audio, 0xB5, (*sample_rate / 2) as f64);
+                    float(&mut audio, 0x78B5, *sample_rate as f64);
+                } else {
+                    float(&mut audio, 0xB5, *sample_rate as f64);
+                }
                 uint(&mut audio, 0x9F, *channels as u64);
                 element(&mut entry, 0xE1, &audio);
             }

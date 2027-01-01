@@ -78,7 +78,11 @@ impl Container {
             Self::Ts if !matches!(video, VideoCodec::H264 | VideoCodec::Hevc) => {
                 Err(Error::Unsupported("MPEG-TS output carries H.264 and HEVC video".into()))
             }
-            Self::Ts if audio.is_some_and(|a| !matches!(a, AudioCodec::Aac | AudioCodec::Mp3 | AudioCodec::Opus)) => {
+            Self::Ts
+                if audio.is_some_and(|a| {
+                    !matches!(a, AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::HeAacV2 | AudioCodec::Mp3 | AudioCodec::Opus)
+                }) =>
+            {
                 Err(Error::Unsupported("MPEG-TS output carries AAC, MP3 or Opus sound".into()))
             }
             _ => Ok(()),

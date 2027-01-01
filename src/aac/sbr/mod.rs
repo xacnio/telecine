@@ -12,12 +12,12 @@
 //! SBR frame is `x_low[l + HF_ADJ]`, and `x_low[HF_GEN..]` holds the analysis of the current core
 //! frame. The high band of envelopes that run past the frame end is kept in `y` for the next one.
 
-mod freq;
+pub(crate) mod freq;
 mod hf;
 pub(crate) mod ps;
-mod qmf;
-mod syntax;
-mod tables;
+pub(crate) mod qmf;
+pub(crate) mod syntax;
+pub(crate) mod tables;
 mod tables_gen;
 
 use crate::aac::DecodeError;

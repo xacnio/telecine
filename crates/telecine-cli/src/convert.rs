@@ -146,6 +146,8 @@ pub(crate) enum PresetArg {
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub(crate) enum AudioArg {
     Aac,
+    HeAac,
+    HeAacV2,
     Opus,
     Mp3,
     Flac,
@@ -203,6 +205,8 @@ impl From<AudioArg> for AudioCodec {
     fn from(codec: AudioArg) -> Self {
         match codec {
             AudioArg::Aac => AudioCodec::Aac,
+            AudioArg::HeAac => AudioCodec::HeAac,
+            AudioArg::HeAacV2 => AudioCodec::HeAacV2,
             AudioArg::Opus => AudioCodec::Opus,
             AudioArg::Mp3 => AudioCodec::Mp3,
             AudioArg::Flac => AudioCodec::Flac,

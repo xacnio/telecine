@@ -104,6 +104,8 @@ pub fn save_audio(source: impl AsRef<Path>, track: usize, target: impl AsRef<Pat
                 }
                 // MPEG-2 layer III frames below 32 kHz hold half as many.
                 let per_frame = match codec {
+                    // Twice as many at the output rate with SBR.
+                    AudioCodec::Aac if crate::aac::sbr_config(&info.config) => 2048,
                     AudioCodec::Aac => 1024,
                     _ if sample_rate < 32_000 => 576,
                     _ => 1152,
