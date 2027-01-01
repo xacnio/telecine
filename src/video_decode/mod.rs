@@ -1,6 +1,6 @@
 //! Video decoding on Linux and macOS with the shape Windows has: the
-//! system's GPU decoder first, then the CPU: this crate's own H.264
-//! decoder, and on Linux decoders from system libraries loaded at run
+//! system's GPU decoder first, then the CPU: this crate's own H.264 and
+//! VP8 decoders, and on Linux decoders from system libraries loaded at run
 //! time. Pictures come back in memory, NV12 or P010.
 
 #[cfg(target_os = "linux")]
@@ -37,9 +37,9 @@ pub enum Decoder {
     /// VA-API on the GPU only.
     #[cfg(target_os = "linux")]
     VaApi,
-    /// The CPU only: this crate's own decoder for H.264, and on Linux the
-    /// system's libraries, libde265 for HEVC, libvpx for VP9 and libdav1d
-    /// for AV1. On macOS only H.264.
+    /// The CPU only: this crate's own decoders for H.264 and VP8, and on
+    /// Linux the system's libraries, libde265 for HEVC, libvpx for VP9 and
+    /// libdav1d for AV1. On macOS only H.264 and VP8.
     Cpu,
     /// VideoToolbox only.
     #[cfg(target_os = "macos")]
@@ -178,6 +178,7 @@ fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
         VideoCodec::Hevc => Box::new(nal::Units::new(codec, de265::De265::new()?)),
         VideoCodec::Vp9 => Box::new(vpx::Vpx::new()?),
         VideoCodec::Av1 => Box::new(dav1d::Dav1d::new()?),
+        VideoCodec::Vp8 => Box::new(crate::vp8dec::Vp8Decoder::new()?),
     })
 }
 
@@ -185,6 +186,7 @@ fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
 fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
     match codec {
         VideoCodec::H264 => Ok(Box::new(crate::h264dec::H264Decoder::new()?)),
+        VideoCodec::Vp8 => Ok(Box::new(crate::vp8dec::Vp8Decoder::new()?)),
         _ => Err(Error::Unsupported(format!("{codec:?} has no CPU decoder on macOS"))),
     }
 }
@@ -203,16 +205,37 @@ impl Backend for crate::h264dec::H264Decoder {
         crate::h264dec::H264Decoder::reset(self)
     }
     fn receive(&mut self) -> Option<DecodedFrame> {
-        let f = crate::h264dec::H264Decoder::receive(self)?;
-        // The planes hold the visible picture only, packed.
-        let mut frame = DecodedFrame::from_planes(f.data, f.stride, f.rows, f.width, f.height, 8, f.time);
-        frame.sample_aspect = f.signal.sample_aspect;
-        frame.full_range = f.signal.full_range;
-        frame.matrix = f.signal.matrix;
-        frame.primaries = f.signal.primaries;
-        frame.transfer = f.signal.transfer;
-        Some(frame)
+        crate::h264dec::H264Decoder::receive(self).map(packed)
     }
+}
+
+impl Backend for crate::vp8dec::Vp8Decoder {
+    fn configure(&mut self, _record: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn decode(&mut self, data: &[u8], time: i64) -> Result<()> {
+        crate::vp8dec::Vp8Decoder::decode(self, data, time)
+    }
+    fn flush(&mut self) -> Result<()> {
+        crate::vp8dec::Vp8Decoder::flush(self)
+    }
+    fn reset(&mut self) {
+        crate::vp8dec::Vp8Decoder::reset(self)
+    }
+    fn receive(&mut self) -> Option<DecodedFrame> {
+        crate::vp8dec::Vp8Decoder::receive(self).map(packed)
+    }
+}
+
+/// A picture of the CPU decoders, whose planes hold the visible picture only, packed.
+fn packed(f: crate::h264dec::Frame) -> DecodedFrame {
+    let mut frame = DecodedFrame::from_planes(f.data, f.stride, f.rows, f.width, f.height, 8, f.time);
+    frame.sample_aspect = f.signal.sample_aspect;
+    frame.full_range = f.signal.full_range;
+    frame.matrix = f.signal.matrix;
+    frame.primaries = f.signal.primaries;
+    frame.transfer = f.signal.transfer;
+    frame
 }
 
 /// The reason inside an error, without its kind.
@@ -235,9 +258,9 @@ struct Trial {
 
 /// Video decoding with the system's GPU decoder, NVDEC or VA-API on Linux
 /// and VideoToolbox on macOS, or on the CPU: H.264, HEVC (Main and Main 10),
-/// VP9 and AV1, 4:2:0.
+/// VP9 and AV1, 4:2:0, and VP8 on the CPU.
 ///
-/// Feed it access units, or VP9 and AV1 frames as their containers hold
+/// Feed it access units, or VP8, VP9 and AV1 frames as their containers hold
 /// them, with [`decode`](Self::decode), then take the pictures that are
 /// ready, in display order, with [`receive`](Self::receive) until it
 /// returns `None`. Pictures come back in memory: NV12, P010 for more than
@@ -380,7 +403,7 @@ impl VideoDecoder {
     /// Takes the decoder configuration record from the container (`avcC`,
     /// `hvcC` or `av1C`): its parameter sets, and for H.264 and HEVC from
     /// then on access units come with length prefixes instead of start
-    /// codes. VP9 needs none; its record is ignored.
+    /// codes. VP8 and VP9 need none; their records are ignored.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
         self.record = record.to_vec();
         match self.backend.configure(record) {
@@ -593,6 +616,22 @@ mod tests {
 
     fn dir() -> std::path::PathBuf {
         std::path::PathBuf::from(std::env::var("TC_LINDEC_DIR").unwrap())
+    }
+
+    #[test]
+    fn decodes_vp8_on_the_cpu() {
+        let packets = crate::webp::vp8::tests::ivf(crate::vp8dec::tests::CLIP);
+        let mut decoder = VideoDecoder::new(VideoCodec::Vp8).unwrap();
+        assert_eq!(decoder.decoder(), Decoder::Cpu);
+        let mut frames = Vec::new();
+        for (i, packet) in packets.iter().enumerate() {
+            decoder.decode(packet, i as i64).unwrap();
+            frames.extend(std::iter::from_fn(|| decoder.receive()));
+        }
+        decoder.flush().unwrap();
+        frames.extend(std::iter::from_fn(|| decoder.receive()));
+        assert_eq!(frames.len(), packets.len() - 1);
+        assert_eq!((frames[0].width, frames[0].height, frames[0].matrix), (72, 46, 6));
     }
 
     /// Decodes the streams in TC_LINDEC_DIR and compares every picture with

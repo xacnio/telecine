@@ -12,6 +12,8 @@ pub enum VideoCodec {
     Av1,
     /// For decoding WebM only: nothing here encodes it.
     Vp9,
+    /// For decoding WebM and Matroska only, on the CPU: nothing here encodes it.
+    Vp8,
 }
 
 /// Audio codecs: of recorded tracks, and of tracks read.

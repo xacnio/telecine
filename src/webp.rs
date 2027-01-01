@@ -6,7 +6,7 @@
 
 mod animate;
 mod decode;
-mod vp8;
+pub(crate) mod vp8;
 mod vp8l;
 
 pub(crate) use animate::encode as encode_animation;

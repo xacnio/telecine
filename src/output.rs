@@ -53,7 +53,7 @@ pub enum Container {
     MovFragmented,
     /// Matroska: playable up to the last half second after a crash.
     Mkv,
-    /// WebM: Matroska for the web, with AV1 or VP9 video and Opus sound.
+    /// WebM: Matroska for the web, with AV1, VP8 or VP9 video and Opus sound.
     WebM,
     /// MPEG transport stream, as broadcast and HLS use: H.264 or HEVC with
     /// AAC, MP3 or Opus. Playable up to the last packet after a crash.
@@ -69,8 +69,8 @@ impl Container {
     /// Fails before anything is encoded when this container can't carry the codecs.
     pub(crate) fn check(self, video: VideoCodec, audio: Option<AudioCodec>) -> Result<()> {
         match self {
-            Self::WebM if !matches!(video, VideoCodec::Av1 | VideoCodec::Vp9) => {
-                Err(Error::Unsupported("WebM carries AV1 or VP9 video only".into()))
+            Self::WebM if !matches!(video, VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8) => {
+                Err(Error::Unsupported("WebM carries AV1, VP8 or VP9 video only".into()))
             }
             Self::WebM if audio.is_some_and(|a| a != AudioCodec::Opus) => {
                 Err(Error::Unsupported("WebM carries Opus sound only".into()))

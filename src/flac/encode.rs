@@ -437,18 +437,18 @@ fn write_residual(w: &mut BitWriter, residual: &[i64], n: usize, order: usize, r
 
 /// MD5 (RFC 1321), for the STREAMINFO signature.
 #[derive(Clone)]
-struct Md5 {
+pub(crate) struct Md5 {
     state: [u32; 4],
     buffer: Vec<u8>,
     length: u64,
 }
 
 impl Md5 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476], buffer: Vec::with_capacity(64), length: 0 }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.length += data.len() as u64;
         if !self.buffer.is_empty() {
             let take = (64 - self.buffer.len()).min(data.len());
@@ -467,7 +467,7 @@ impl Md5 {
         self.buffer.extend_from_slice(rest);
     }
 
-    fn finish(mut self) -> [u8; 16] {
+    pub(crate) fn finish(mut self) -> [u8; 16] {
         let bits = self.length.wrapping_mul(8);
         let mut tail = vec![0x80u8];
         while (self.buffer.len() + tail.len()) % 64 != 56 {

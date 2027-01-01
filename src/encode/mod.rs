@@ -65,6 +65,9 @@ impl ActiveEncoder {
         if cfg.codec == crate::VideoCodec::Vp9 {
             return Err(crate::Error::Unsupported("nothing here encodes VP9".into()));
         }
+        if cfg.codec == crate::VideoCodec::Vp8 {
+            return Err(crate::Error::Unsupported("nothing here encodes VP8".into()));
+        }
         match kind {
             Encoder::Hardware => match nvenc::NvencEncoder::new(gpu, cfg, mux.clone()) {
                 Ok(encoder) => Ok(Self::Nvenc(encoder)),

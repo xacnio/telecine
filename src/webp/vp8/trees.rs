@@ -65,3 +65,57 @@ pub fn read_tree(d: &mut crate::webp::vp8::bool_coder::BoolDecoder, tree: &[i8],
         i = next as usize;
     }
 }
+
+/// Modes of inter frames: the intra ones above, then the motion vector modes.
+pub const NEARESTMV: u8 = 5;
+pub const NEARMV: u8 = 6;
+pub const ZEROMV: u8 = 7;
+pub const NEWMV: u8 = 8;
+pub const SPLITMV: u8 = 9;
+
+pub const YMODE_TREE: [i8; 8] =
+    [-(DC_PRED as i8), 2, 4, 6, -(V_PRED as i8), -(H_PRED as i8), -(TM_PRED as i8), -(B_PRED as i8)];
+pub const YMODE_PROBS: [u8; 4] = [112, 86, 140, 37];
+pub const UV_MODE_PROBS: [u8; 3] = [162, 101, 204];
+/// Subblock modes of inter frames, without contexts.
+pub const BMODE_PROBS: [u8; 9] = [120, 90, 79, 133, 87, 85, 80, 111, 151];
+
+pub const MV_REF_TREE: [i8; 8] = [-(ZEROMV as i8), 2, -(NEARESTMV as i8), 4, -(NEARMV as i8), 6, -(NEWMV as i8), -(SPLITMV as i8)];
+/// Probabilities of `MV_REF_TREE` by how often the neighbours use each vector.
+pub const MODE_CONTEXTS: [[u8; 4]; 6] =
+    [[7, 1, 1, 143], [14, 18, 14, 107], [135, 64, 57, 68], [60, 56, 128, 65], [159, 134, 128, 34], [234, 188, 128, 28]];
+
+/// Split partitionings: 16x8, 8x16, quarters and 4x4.
+pub const SPLIT_TREE: [i8; 6] = [-3, 2, -2, 4, 0, -1];
+pub const SPLIT_PROBS: [u8; 3] = [110, 111, 150];
+/// The partition of each subblock, by partitioning.
+pub const SPLITS: [[u8; 16]; 4] = [
+    [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1],
+    [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1],
+    [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+];
+pub const SPLIT_COUNTS: [usize; 4] = [2, 2, 4, 16];
+
+/// A subblock vector: the left one, the above one, zero or a new one.
+pub const SUB_LEFT: u8 = 0;
+pub const SUB_ABOVE: u8 = 1;
+pub const SUB_ZERO: u8 = 2;
+pub const SUB_NEW: u8 = 3;
+pub const SUB_MV_TREE: [i8; 6] = [-(SUB_LEFT as i8), 2, -(SUB_ABOVE as i8), 4, -(SUB_ZERO as i8), -(SUB_NEW as i8)];
+/// By context: normal, left zero, above zero, both the same, both zero.
+pub const SUB_MV_PROBS: [[u8; 3]; 5] = [[147, 136, 18], [106, 145, 1], [179, 121, 1], [223, 1, 34], [208, 1, 1]];
+
+/// Short vector magnitudes, 0 to 7.
+pub const SMALL_MV_TREE: [i8; 14] = [2, 8, 4, 6, 0, -1, -2, -3, 10, 12, -4, -5, -6, -7];
+
+/// Motion vector probabilities, rows then columns: short or long, sign,
+/// the short tree, then the long bits.
+pub const MV_PROBS: [[u8; 19]; 2] = [
+    [162, 128, 225, 146, 172, 147, 214, 39, 156, 128, 129, 132, 75, 145, 178, 206, 239, 254, 254],
+    [164, 128, 204, 170, 119, 235, 140, 230, 228, 128, 130, 130, 74, 148, 180, 203, 236, 254, 254],
+];
+pub const MV_UPDATE_PROBS: [[u8; 19]; 2] = [
+    [237, 246, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 250, 250, 252, 254, 254],
+    [231, 243, 245, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 251, 251, 254, 254, 254],
+];

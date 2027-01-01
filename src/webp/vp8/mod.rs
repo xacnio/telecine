@@ -1,5 +1,6 @@
-//! Lossy WebP: one VP8 key frame in a RIFF container, with the alpha plane in an
-//! ALPH chunk when the picture has transparency. Encoder and decoder.
+//! VP8: the video decoder, and lossy WebP, one VP8 key frame in a RIFF
+//! container with the alpha plane in an ALPH chunk when the picture has
+//! transparency. Encoder and decoder.
 //!
 //! Written from the VP8 data format (RFC 6386) and the WebP container (RFC 9649).
 
@@ -10,6 +11,7 @@ mod bool_coder;
 mod decoder;
 mod encoder;
 mod filter;
+mod inter;
 mod predict;
 mod tables;
 mod tokens;
@@ -18,12 +20,12 @@ mod trees;
 mod yuv;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::fmt;
 
 pub(crate) use alpha::NEIGHBOURS;
-pub(crate) use decoder::decode_alpha;
+pub(crate) use decoder::{decode_alpha, Decoder, Picture};
 
 /// Largest width or height a VP8 frame can carry.
 pub const MAX_SIDE: u32 = 16383;

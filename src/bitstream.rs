@@ -75,7 +75,7 @@ fn kind(codec: VideoCodec, nal: &[u8]) -> Kind {
             35 => Kind::Delimiter,
             _ => Kind::Other,
         },
-        VideoCodec::Av1 | VideoCodec::Vp9 => Kind::Other,
+        VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8 => Kind::Other,
     }
 }
 

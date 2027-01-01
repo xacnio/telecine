@@ -315,6 +315,7 @@ impl Conn {
             VideoCodec::Hevc => Some("hvc1"),
             VideoCodec::Av1 => Some("av01"),
             VideoCodec::Vp9 => Some("vp09"),
+            VideoCodec::Vp8 => Some("vp08"),
         };
         if let Some(fourcc) = fourcc {
             props.push(("fourCcList".to_string(), Amf::Array(vec![Amf::str(fourcc)])));

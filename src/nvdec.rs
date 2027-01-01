@@ -7,11 +7,11 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::Path;
 
 use windows::core::{Interface, GUID};
-use windows::Win32::Media::MediaFoundation::{MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC};
+use windows::Win32::Media::MediaFoundation::{MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_VP80};
 
 use crate::d3d11va::D3d11va;
 use crate::error::{Error, Result};
-use crate::frame::bgra_of_nv12;
+use crate::frame::{bgra_of_nv12, scale_nv12};
 use crate::reader::{self, Reader, StreamKind};
 use crate::VideoCodec;
 
@@ -40,7 +40,8 @@ pub enum Decoder {
     /// through system memory on their way to the encoder.
     Nvdec,
     /// D3D11 video decoding on any GPU: H.264 (8-bit 4:2:0, progressive)
-    /// and HEVC Main. Frames pass through system memory like NVDEC's.
+    /// and HEVC Main. Frames pass through system memory like NVDEC's. VP8
+    /// decodes on the CPU here.
     D3d11va,
 }
 
@@ -69,6 +70,7 @@ impl Nvdec {
             VideoCodec::Hevc => 1,
             VideoCodec::Av1 => 2,
             VideoCodec::Vp9 => return Err(Error::Unsupported("NVDEC isn't used for VP9 here".into())),
+            VideoCodec::Vp8 => return Err(Error::Unsupported("NVDEC isn't used for VP8 here".into())),
         };
         let device = device.map_or(std::ptr::null_mut(), |d| d.as_raw());
         let (mut session, mut err) = (std::ptr::null_mut(), [0 as c_char; 256]);
@@ -117,20 +119,50 @@ impl Drop for Nvdec {
 // SAFETY: The session is only used through `&mut self`; CUDA calls push its context.
 unsafe impl Send for Nvdec {}
 
-/// The GPU decoder behind a [`NvdecReader`].
+/// The decoder behind a [`NvdecReader`]: the GPU's, or for VP8 the CPU's.
 pub(crate) enum Backend {
     Nvdec(Nvdec),
     D3d11va(Box<D3d11va>),
+    Vp8(Box<Vp8>),
+}
+
+/// This crate's VP8 decoder, frames scaled like the GPU decoders'.
+pub(crate) struct Vp8 {
+    decoder: crate::vp8dec::Vp8Decoder,
+    size: (u32, u32),
+    shown: Vec<u8>,
+}
+
+impl Vp8 {
+    fn send(&mut self, data: &[u8], time: i64, end: bool) -> Result<()> {
+        if end { self.decoder.flush() } else { self.decoder.decode(data, time) }
+    }
+
+    fn receive(&mut self) -> Option<Nv12<'_>> {
+        let f = self.decoder.receive()?;
+        // NV12 rows come in pairs: odd sizes are rounded up.
+        let size = match self.size {
+            (0, 0) => (f.width, f.height),
+            (w, h) => (w.next_multiple_of(2), h.next_multiple_of(2)),
+        };
+        let (w, h) = size;
+        self.shown = if size == (f.width, f.height) { f.data } else { scale_nv12(&f.data, f.width, f.height, w, h) };
+        Some(Nv12 { time: f.time, width: w, height: h, data: &self.shown })
+    }
 }
 
 impl Backend {
-    /// `Auto` tries NVDEC, then D3D11.
+    /// `Auto` tries NVDEC, then D3D11. VP8 goes to the CPU but for `Nvdec`.
     pub(crate) fn new(
         kind: Decoder,
         device: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
         codec: VideoCodec,
         size: (u32, u32),
     ) -> Result<Self> {
+        if codec == VideoCodec::Vp8 && matches!(kind, Decoder::Auto | Decoder::D3d11va) {
+            let decoder = crate::vp8dec::Vp8Decoder::new()?;
+            return Ok(Self::Vp8(Box::new(Vp8 { decoder, size, shown: Vec::new() })));
+        }
         let d3d11va = || D3d11va::new(device, codec, size).map(|d| Self::D3d11va(Box::new(d)));
         match kind {
             Decoder::D3d11va => d3d11va(),
@@ -145,6 +177,7 @@ impl Backend {
         match self {
             Self::Nvdec(d) => d.send(data, time, end),
             Self::D3d11va(d) => d.send(data, time, end),
+            Self::Vp8(d) => d.send(data, time, end),
         }
     }
 
@@ -152,6 +185,7 @@ impl Backend {
         match self {
             Self::Nvdec(d) => d.ready(),
             Self::D3d11va(d) => d.ready(),
+            Self::Vp8(d) => d.decoder.has_ready(),
         }
     }
 
@@ -159,6 +193,7 @@ impl Backend {
         match self {
             Self::Nvdec(d) => d.receive(),
             Self::D3d11va(d) => d.receive().map(|(time, width, height, data)| Nv12 { time, width, height, data }),
+            Self::Vp8(d) => d.receive(),
         }
     }
 }
@@ -220,6 +255,7 @@ impl NvdecReader {
         // gets a new parser, D3D11 forgets its pictures.
         match &mut self.decoder {
             Some(Backend::D3d11va(d)) => d.reset(),
+            Some(Backend::Vp8(d)) => d.decoder.reset(),
             _ => {
                 self.decoder = None;
                 self.decoder = Some(Backend::new(Decoder::Nvdec, self.device.as_ref(), self.codec, self.size)?);
@@ -311,6 +347,7 @@ fn codec_of(subtype: &GUID) -> Option<VideoCodec> {
         s if s == MFVideoFormat_H264 => Some(VideoCodec::H264),
         s if s == MFVideoFormat_HEVC => Some(VideoCodec::Hevc),
         s if s == MFVideoFormat_AV1 => Some(VideoCodec::Av1),
+        s if s == MFVideoFormat_VP80 => Some(VideoCodec::Vp8),
         _ => None,
     }
 }

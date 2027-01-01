@@ -40,11 +40,19 @@ const CHANNELS: u32 = 0x9F;
 /// Larger elements than this aren't held in memory: they're skipped.
 const MAX_ELEMENT: u64 = 64 << 20;
 
+/// The picture size a VP8 or VP9 keyframe gives.
+fn keyframe_size(codec: VideoCodec, frame: &[u8]) -> Option<(u32, u32)> {
+    match codec {
+        VideoCodec::Vp8 => crate::webp::vp8::frame_size(frame).map(|(w, h)| (w as u32, h as u32)),
+        _ => vp9::keyframe_size(frame),
+    }
+}
+
 struct MkvTrack {
     /// In nanoseconds, 0 when the file doesn't say.
     default_duration: u64,
-    /// Waits for a keyframe to learn the size.
-    vp9_size: bool,
+    /// VP8 or VP9 waiting for a keyframe to learn the size.
+    size_later: Option<VideoCodec>,
     sample_rate: u32,
     audio: Option<AudioCodec>,
     /// What the decoder leaves out itself, in 100 ns units: Opus's codec
@@ -266,6 +274,7 @@ impl Mkv {
             });
             let video = match codec {
                 "V_VP9" => Some(VideoCodec::Vp9),
+                "V_VP8" => Some(VideoCodec::Vp8),
                 "V_MPEG4/ISO/AVC" => Some(VideoCodec::H264),
                 "V_MPEGH/ISO/HEVC" => Some(VideoCodec::Hevc),
                 "V_AV1" => Some(VideoCodec::Av1),
@@ -303,7 +312,7 @@ impl Mkv {
             if number == 0 {
                 return;
             }
-            let vp9_size = video == Some(VideoCodec::Vp9) && width == 0;
+            let size_later = video.filter(|v| matches!(v, VideoCodec::Vp8 | VideoCodec::Vp9) && width == 0);
             let decoder_delay = match audio {
                 Some(AudioCodec::Opus | AudioCodec::Vorbis) => codec_delay as i64 / 100,
                 Some(AudioCodec::Mp3) if rate > 0.0 => (529.0 * 1e7 / rate).round() as i64,
@@ -316,7 +325,7 @@ impl Mkv {
                 _ => config,
             };
             let vorbis = (audio == Some(AudioCodec::Vorbis)).then(|| crate::vorbis::Setup::parse(&config)).flatten().map(|s| (Box::new(s), None));
-            self.tracks.insert(number, MkvTrack { default_duration, vp9_size, sample_rate, audio, decoder_delay, flow: None, vorbis });
+            self.tracks.insert(number, MkvTrack { default_duration, size_later, sample_rate, audio, decoder_delay, flow: None, vorbis });
             let language = language.filter(|l| l != "und");
             // The codec delay of MP3 counts Layer III's 529 decoder samples,
             // which the decoder leaves out itself.
@@ -395,13 +404,13 @@ impl Mkv {
         // Each Vorbis packet then starts where its sound does.
         let shift = if track.audio == Some(AudioCodec::Vorbis) { track.decoder_delay } else { 0 };
         for (i, frame) in frames.into_iter().enumerate() {
-            if track.vp9_size
-                && key
-                && let Some((width, height)) = vp9::keyframe_size(frame)
+            if key
+                && let Some(codec) = track.size_later
+                && let Some((width, height)) = keyframe_size(codec, frame)
                 && let Some(t) = tracks.iter_mut().find(|t| t.id == number)
             {
-                t.kind = TrackKind::Video { codec: VideoCodec::Vp9, width, height };
-                track.vp9_size = false;
+                t.kind = TrackKind::Video { codec, width, height };
+                track.size_later = None;
                 self.changed = true;
             }
             let pts = start + each * i as i64 - shift;
@@ -527,6 +536,22 @@ mod tests {
         assert_eq!(opus_length(&[16 << 3 | 3, 4]), Some(100_000));
     }
 
+    /// A VP8 track that gives no size takes it from its first keyframe.
+    #[test]
+    fn vp8_size_from_the_keyframe() {
+        let element = |id: u8, body: &[u8]| [&[id, 0x80 | body.len() as u8], body].concat();
+        let entry = [element(0xD7, &[1]), element(0x86, b"V_VP8"), element(0xE0, &[])].concat();
+        let mut mkv = Mkv { scale: 1_000_000, ..Default::default() };
+        let mut tracks = Vec::new();
+        mkv.tracks(&element(0xAE, &entry), &mut tracks);
+        assert!(matches!(tracks[0].kind, TrackKind::Video { codec: VideoCodec::Vp8, width: 0, .. }));
+        // Track 1 at time 0, a keyframe of 71x45.
+        let frame = [0x50, 0x01, 0x00, 0x9d, 0x01, 0x2a, 71, 0, 45, 0];
+        let block = [[0x81, 0, 0, 0x80].as_slice(), &frame].concat();
+        mkv.block(&block, None, None, 0, &mut tracks, &mut VecDeque::new());
+        assert!(matches!(tracks[0].kind, TrackKind::Video { codec: VideoCodec::Vp8, width: 71, height: 45 }));
+    }
+
     /// The last block's padding ends the sound where the frames counted on
     /// from the first say, less what the decoder leaves out itself.
     #[test]
@@ -535,7 +560,7 @@ mod tests {
         let delay = 65_000;
         let track = MkvTrack {
             default_duration: 20_000_000,
-            vp9_size: false,
+            size_later: None,
             sample_rate: 48_000,
             audio: Some(AudioCodec::Opus),
             decoder_delay: delay,

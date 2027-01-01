@@ -355,6 +355,7 @@ fn codec_name(subtype: &GUID) -> String {
         (MFVideoFormat_H264, "h264"),
         (MFVideoFormat_HEVC, "hevc"),
         (MFVideoFormat_AV1, "av1"),
+        (MFVideoFormat_VP80, "vp8"),
         (MFVideoFormat_VP90, "vp9"),
         (MFAudioFormat_AAC, "aac"),
         (MFAudioFormat_Opus, "opus"),

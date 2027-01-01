@@ -97,6 +97,7 @@ impl Decoder {
             VideoCodec::Hevc => Codec::Hevc(Default::default()),
             VideoCodec::Vp9 => Codec::Vp9(Default::default()),
             VideoCodec::Av1 => Codec::Av1(Default::default()),
+            VideoCodec::Vp8 => return Err(Error::Unsupported("VP8 isn't decoded through this front end".into())),
         };
         Ok(Self { codec, length_size: 0 })
     }

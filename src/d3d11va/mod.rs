@@ -75,6 +75,7 @@ impl Layout {
             VideoCodec::Vp9 if !ten_bit => (D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, 1, 128),
             VideoCodec::Vp9 => return Err(Error::Unsupported("D3D11 decoding takes only VP9 profile 0 (8-bit 4:2:0)".into())),
             VideoCodec::Av1 => (D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, 1, 128),
+            VideoCodec::Vp8 => return Err(Error::Unsupported("D3D11 decoding isn't used for VP8 here".into())),
         };
         let format = if ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
         Ok(Self { profile, raw, width: layout.width, height: layout.height, align, count: layout.count, format })
@@ -332,10 +333,11 @@ impl Accel for Dxva {
 /// 4:2:0, progressive), HEVC (Main and Main 10), VP9 (profile 0) and AV1
 /// (Main, 8 and 10-bit 4:2:0) on any GPU whose driver decodes them. H.264
 /// the GPU doesn't decode, or turns down on its first pictures, goes to
-/// this crate's own decoder on the CPU, and its pictures to the GPU.
+/// this crate's own decoder on the CPU, and its pictures to the GPU. VP8
+/// always decodes on the CPU, its pictures going to the GPU the same way.
 ///
-/// Feed it access units, VP9 frames as WebM holds them or AV1 temporal
-/// units, with [`decode`](Self::decode), then take the
+/// Feed it access units, VP8 and VP9 frames as WebM holds them or AV1
+/// temporal units, with [`decode`](Self::decode), then take the
 /// pictures that are ready, in display order, with
 /// [`receive`](Self::receive) until it returns `None`. Pictures stay on the
 /// GPU: each is a slice of an NV12 texture array, P010 for 10-bit video, on
@@ -374,11 +376,53 @@ enum Inner {
     Cpu(Box<Cpu>),
 }
 
-/// This crate's H.264 decoder, its pictures copied to textures in turn.
+/// This crate's H.264 or VP8 decoder, its pictures copied to textures in turn.
 struct Cpu {
-    decoder: crate::h264dec::H264Decoder,
+    decoder: CpuDecoder,
     upload: Option<Upload>,
     next: usize,
+}
+
+enum CpuDecoder {
+    H264(crate::h264dec::H264Decoder),
+    Vp8(Box<crate::vp8dec::Vp8Decoder>),
+}
+
+impl CpuDecoder {
+    fn configure(&mut self, record: &[u8]) -> Result<()> {
+        match self {
+            Self::H264(d) => d.configure(record),
+            Self::Vp8(_) => Ok(()),
+        }
+    }
+
+    fn decode(&mut self, data: &[u8], time: i64) -> Result<()> {
+        match self {
+            Self::H264(d) => d.decode(data, time),
+            Self::Vp8(d) => d.decode(data, time),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        match self {
+            Self::H264(d) => d.flush(),
+            Self::Vp8(d) => d.flush(),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::H264(d) => d.reset(),
+            Self::Vp8(d) => d.reset(),
+        }
+    }
+
+    fn receive(&mut self) -> Option<crate::h264dec::Frame> {
+        match self {
+            Self::H264(d) => d.receive(),
+            Self::Vp8(d) => d.receive(),
+        }
+    }
 }
 
 /// A staging texture pictures are written to, and the textures they are
@@ -393,8 +437,13 @@ struct Upload {
 const UPLOAD_TEXTURES: usize = 4;
 
 impl Cpu {
-    fn new() -> Result<Self> {
-        Ok(Self { decoder: crate::h264dec::H264Decoder::new()?, upload: None, next: 0 })
+    fn new(codec: VideoCodec) -> Result<Self> {
+        let decoder = match codec {
+            VideoCodec::H264 => CpuDecoder::H264(crate::h264dec::H264Decoder::new()?),
+            VideoCodec::Vp8 => CpuDecoder::Vp8(Box::new(crate::vp8dec::Vp8Decoder::new()?)),
+            _ => return Err(Error::Unsupported(format!("{codec:?} has no CPU decoder on Windows"))),
+        };
+        Ok(Self { decoder, upload: None, next: 0 })
     }
 
     /// Puts a picture in the next texture.
@@ -509,9 +558,12 @@ impl DecodedFrame {
 impl VideoDecoder {
     /// A decoder for `codec` on `device`, which needs
     /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`: the GPU's, or for H.264 the
-    /// CPU's where the GPU has none. Share the device between threads only
-    /// with its multithread protection on.
+    /// CPU's where the GPU has none, and for VP8 the CPU's. Share the device
+    /// between threads only with its multithread protection on.
     pub fn new(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
+        if codec == VideoCodec::Vp8 {
+            return Self::cpu(device, codec);
+        }
         match Self::gpu(device, codec) {
             Ok(mut decoder) => {
                 if codec == VideoCodec::H264 {
@@ -531,19 +583,18 @@ impl VideoDecoder {
             VideoCodec::Hevc => Engine::new(device, &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, "HEVC")?,
             VideoCodec::Vp9 => Engine::new(device, &D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0, "VP9")?,
             VideoCodec::Av1 => Engine::new(device, &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, "AV1")?,
+            VideoCodec::Vp8 => return Err(Error::Unsupported("D3D11 decoding isn't used for VP8 here".into())),
         };
         let inner = Inner::Gpu { accel: Dxva { engine, output: Output::default() }, codec: hwdec::Decoder::new(codec)? };
         Ok(Self { inner, device: device.clone(), record: Vec::new(), trial: None })
     }
 
-    /// A decoder for `codec` on the CPU: this crate's own, for H.264 only
-    /// (up to High, 8-bit 4:2:0, progressive). Its pictures are copied to
+    /// A decoder for `codec` on the CPU: this crate's own, for H.264 (up to
+    /// High, 8-bit 4:2:0, progressive) and VP8. Its pictures are copied to
     /// textures on `device`.
     pub fn cpu(device: &ID3D11Device, codec: VideoCodec) -> Result<Self> {
-        if codec != VideoCodec::H264 {
-            return Err(Error::Unsupported(format!("{codec:?} has no CPU decoder on Windows")));
-        }
-        Ok(Self { inner: Inner::Cpu(Box::new(Cpu::new()?)), device: device.clone(), record: Vec::new(), trial: None })
+        let cpu = Box::new(Cpu::new(codec)?);
+        Ok(Self { inner: Inner::Cpu(cpu), device: device.clone(), record: Vec::new(), trial: None })
     }
 
     /// Whether the CPU decodes, rather than the GPU.
@@ -554,7 +605,8 @@ impl VideoDecoder {
     /// Takes the decoder configuration record from the container (`avcC`
     /// or `hvcC`): its parameter sets, and from then on access units come
     /// with length prefixes instead of start codes. From an `av1C` the
-    /// sequence header is taken. VP9 needs none; its record is ignored.
+    /// sequence header is taken. VP8 and VP9 need none; their records are
+    /// ignored.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
         self.record = record.to_vec();
         let result = match &mut self.inner {
@@ -671,7 +723,7 @@ impl VideoDecoder {
     fn on_trial(&mut self, result: Result<()>) -> Result<()> {
         let Err(first) = result else { return Ok(()) };
         let Some(units) = self.trial.take() else { return Err(first) };
-        let mut cpu = Box::new(Cpu::new()?);
+        let mut cpu = Box::new(Cpu::new(VideoCodec::H264)?);
         if !self.record.is_empty() {
             cpu.decoder.configure(&self.record)?;
         }
@@ -1195,6 +1247,25 @@ pub(crate) mod tests {
             assert!(*got == tight);
         }
         assert!(VideoDecoder::new(&device, VideoCodec::Hevc).is_err());
+    }
+
+    #[test]
+    fn decodes_vp8_on_the_cpu() {
+        let packets: Vec<Vec<u8>> =
+            crate::webp::vp8::tests::ivf(crate::vp8dec::tests::CLIP).into_iter().map(<[u8]>::to_vec).collect();
+        let device = warp_device();
+        let mut decoder = VideoDecoder::new(&device, VideoCodec::Vp8).unwrap();
+        assert!(decoder.is_cpu());
+        assert!(VideoDecoder::gpu(&device, VideoCodec::Vp8).is_err());
+        let got = pictures(&mut decoder, &packets);
+        let mut cpu = crate::vp8dec::Vp8Decoder::new().unwrap();
+        let mut direct = Vec::new();
+        for (i, packet) in packets.iter().enumerate() {
+            cpu.decode(packet, i as i64).unwrap();
+            direct.extend(std::iter::from_fn(|| cpu.receive()));
+        }
+        assert_eq!(got.len(), packets.len() - 1);
+        assert!(got.iter().zip(&direct).all(|(got, f)| *got == f.data));
     }
 
     /// The CPU's pictures match the GPU's, and the video processor the

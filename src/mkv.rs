@@ -83,11 +83,12 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
                     b"hvc1" | b"hev1" => "V_MPEGH/ISO/HEVC",
                     b"av01" => "V_AV1",
                     b"vp09" => "V_VP9",
+                    b"vp08" => "V_VP8",
                     _ => return Err(Error::Unsupported("a video codec Matroska output can't carry".into())),
                 };
                 text(&mut entry, 0x86, codec);
-                // VP9 needs no private data; its `vpcC` isn't Matroska's.
-                if fourcc != b"vp09" {
+                // VP8 and VP9 need no private data; their `vpcC` isn't Matroska's.
+                if !matches!(fourcc, b"vp08" | b"vp09") {
                     element(&mut entry, 0x63A2, &track.config);
                 }
                 let mut video = Vec::new();
@@ -178,16 +179,16 @@ pub(crate) struct MkvSink {
 }
 
 impl MkvSink {
-    /// Starts `path`; as WebM when `webm`, which takes AV1 or VP9 and Opus only.
+    /// Starts `path`; as WebM when `webm`, which takes AV1, VP8 or VP9 and Opus only.
     pub fn create(path: &Path, init: &[u8], webm: bool) -> Result<Self> {
         let tracks = demux::tracks(init).ok_or(Error::Unsupported("an MP4 header this crate can't read".into()))?;
         let fits_webm = |t: &TrackInfo| match &t.media {
-            Media::Video { fourcc, .. } => matches!(fourcc, b"av01" | b"vp09"),
+            Media::Video { fourcc, .. } => matches!(fourcc, b"av01" | b"vp08" | b"vp09"),
             Media::Audio { codec, .. } => *codec == AudioCodec::Opus,
             Media::Subtitle { .. } => false,
         };
         if webm && !tracks.iter().all(fits_webm) {
-            return Err(Error::Unsupported("WebM carries AV1 or VP9 video and Opus sound only".into()));
+            return Err(Error::Unsupported("WebM carries AV1, VP8 or VP9 video and Opus sound only".into()));
         }
         let mut head = Vec::new();
         let mut ebml = Vec::new();

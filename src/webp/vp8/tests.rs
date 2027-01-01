@@ -476,3 +476,120 @@ fn quality_mapping_is_monotonic() {
     assert_eq!(crate::webp::vp8::encoder::quality_to_qi(50), 44);
     assert_eq!(crate::webp::vp8::encoder::quality_to_qi(75), 30);
 }
+
+/// The frames of an IVF file.
+pub(crate) fn ivf(data: &[u8]) -> Vec<&[u8]> {
+    let mut frames = Vec::new();
+    let mut pos = u16::from_le_bytes([data[6], data[7]]) as usize;
+    while pos + 12 <= data.len() {
+        let size = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        frames.push(&data[pos + 12..(pos + 12 + size).min(data.len())]);
+        pos += 12 + size;
+    }
+    frames
+}
+
+/// The visible part of a picture as I420.
+pub(crate) fn i420(p: &crate::webp::vp8::Picture, w: usize, h: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w * h * 3 / 2);
+    for y in 0..h {
+        out.extend_from_slice(&p.y[p.y0 + y * p.stride..][..w]);
+    }
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    for plane in [&p.u, &p.v] {
+        for y in 0..ch {
+            out.extend_from_slice(&plane[p.uv0 + y * p.uv_stride..][..cw]);
+        }
+    }
+    out
+}
+
+fn md5_hex(data: &[u8]) -> String {
+    let mut md5 = crate::flac::encode::Md5::new();
+    md5.update(data);
+    md5.finish().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A clip from another encoder, 71x45 with a hidden frame, decodes to the
+/// pictures another decoder gives.
+#[test]
+fn decodes_a_clip() {
+    let mut dec = crate::webp::vp8::Decoder::new();
+    let (mut all, mut shown) = (Vec::new(), 0);
+    for frame in ivf(include_bytes!("testdata/clip.ivf")) {
+        let f = dec.decode(frame).unwrap();
+        if f.show {
+            all.extend(i420(dec.picture(f.picture), f.width, f.height));
+            shown += 1;
+        }
+    }
+    assert_eq!(shown, 24);
+    assert_eq!(md5_hex(&all), "0d61a4a14bd026689d4cb9298fe34fa3");
+}
+
+/// Decodes the test vectors in `VP8_VECTORS` (`vp80-00-comprehensive-*.ivf`
+/// and their `.md5` files) and compares every shown frame.
+#[test]
+#[ignore]
+fn conformance_vectors() {
+    let dir = std::path::PathBuf::from(std::env::var("VP8_VECTORS").expect("VP8_VECTORS"));
+    let mut failed = Vec::new();
+    for i in 1..=18 {
+        let name = format!("vp80-00-comprehensive-{i:03}.ivf");
+        let Ok(data) = std::fs::read(dir.join(&name)) else { continue };
+        let sums = std::fs::read_to_string(dir.join(format!("{name}.md5"))).unwrap();
+        let expected: Vec<&str> = sums.lines().filter_map(|l| l.split_whitespace().next()).collect();
+        let mut dec = crate::webp::vp8::Decoder::new();
+        let mut got = Vec::new();
+        for (n, frame) in ivf(&data).into_iter().enumerate() {
+            match dec.decode(frame) {
+                Ok(f) if f.show => got.push(md5_hex(&i420(dec.picture(f.picture), f.width, f.height))),
+                Ok(_) => {}
+                Err(e) => eprintln!("{name} frame {n}: {e}"),
+            }
+        }
+        let bad = got.iter().zip(&expected).position(|(a, b)| a != b);
+        eprintln!("{name}: {} frames, {} expected, first mismatch {bad:?}", got.len(), expected.len());
+        if bad.is_some() || got.len() != expected.len() {
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Decodes `VP8_FILE` (IVF) and compares it with `VP8_FILE.yuv`, raw I420
+/// from another decoder, then times decoding.
+#[test]
+#[ignore]
+fn matches_reference_decoder() {
+    let path = std::env::var("VP8_FILE").expect("VP8_FILE");
+    let data = std::fs::read(&path).unwrap();
+    let reference = std::fs::read(format!("{path}.yuv")).ok();
+    let frames = ivf(&data);
+    let mut dec = crate::webp::vp8::Decoder::new();
+    let mut at = 0;
+    let mut shown = 0;
+    for (n, frame) in frames.iter().enumerate() {
+        let f = dec.decode(frame).unwrap_or_else(|e| panic!("frame {n}: {e}"));
+        if !f.show {
+            continue;
+        }
+        let pic = i420(dec.picture(f.picture), f.width, f.height);
+        if let Some(r) = &reference {
+            assert!(r[at..at + pic.len()] == pic[..], "frame {n} (shown {shown}) differs");
+        }
+        at += pic.len();
+        shown += 1;
+    }
+    let mut best = f64::MAX;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let mut dec = crate::webp::vp8::Decoder::new();
+        for frame in &frames {
+            dec.decode(frame).unwrap();
+        }
+        best = best.min(start.elapsed().as_secs_f64());
+    }
+    let fps = frames.len() as f64 / best;
+    eprintln!("{shown} frames match; {fps:.1} frames a second");
+}

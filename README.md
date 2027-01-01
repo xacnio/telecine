@@ -19,7 +19,7 @@ lists every gap.
 - **Live streaming**: RTMP and RTMPS, with reconnects.
 - **Editing and export**: cut, crop, scale, watermark, join, repair, thumbnails, GIFs.
 - **Video decoding**: H.264, HEVC, VP9 and AV1 on the GPU (D3D11, NVDEC, VA-API, VideoToolbox),
-  and H.264 on the CPU with a decoder of its own.
+  and H.264 and VP8 on the CPU with decoders of its own.
 - **Pictures**: open and save JPEG, PNG, WebP, JPEG XL, HEIC, AVIF, TIFF and more, with codecs of its own
   for most; animated GIF, WebP, APNG and JPEG XL, and converting between them.
 - **Playback**: read, decode and play files and live streams (HLS, DASH).
@@ -59,7 +59,7 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 - macOS encodes only H.264 and HEVC on the GPU; AV1 needs the `svt-av1`
   feature, which builds only for Intel Macs. Linux encodes only H.264 on the
   GPU (VA-API); HEVC and AV1 need the `x265` or `svt-av1` feature.
-- With no GPU decoder for a stream, macOS can decode only H.264 on the CPU, so
+- With no GPU decoder for a stream, macOS can decode only H.264 and VP8 on the CPU, so
   AV1 does not play on Macs without AV1 hardware. Linux needs libde265,
   libvpx or libdav1d installed for HEVC, VP9 or AV1 on the CPU.
 - JPEG XR is not opened or saved. Linux does not open HEIC, AVIF or camera raw.
@@ -76,7 +76,7 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 **On Windows**
 
-- `VideoDecoder` has a CPU path for H.264 only: HEVC, VP9 or AV1 the GPU
+- `VideoDecoder` has a CPU path for H.264 and VP8 only: HEVC, VP9 or AV1 the GPU
   doesn't decode fails there (export still uses Media Foundation and NVDEC).
   D3D11 takes VP9 only as 8-bit 4:2:0 and AV1 only as Main (8 and 10-bit
   4:2:0). Opening AVIF without the Store extension needs a GPU that decodes
@@ -86,8 +86,9 @@ the `x264`, `x265` or `svt-av1` features. Opus sound needs the `opus` feature
 
 - The crate's own H.264 decoder takes progressive 8-bit 4:2:0 only: no
   interlaced video, High 10, 4:2:2 or 4:4:4. GPU decoders may take them.
-- Video codecs other than H.264, HEVC, VP9 and AV1 (MPEG-2, VC-1, VP8 video,
-  ProRes and others) are not decoded; VP9 is not encoded.
+- Video codecs other than H.264, HEVC, VP8, VP9 and AV1 (MPEG-2, VC-1, ProRes
+  and others) are not decoded; VP8 and VP9 are not encoded. VP8 is decoded on
+  the CPU only.
 - Audio codecs other than AAC, MP3, MP2, Opus, Vorbis, FLAC, ALAC, AC-3,
   E-AC-3 and PCM (DTS, TrueHD and others) are not decoded. E-AC-3 frames with
   enhanced coupling come out silent. The AAC encoder makes AAC-LC only, not
@@ -172,13 +173,15 @@ display order with their colour information (BT.601, BT.709, BT.2020, PQ, HLG):
 
 | System | Tried in turn | Pictures come as |
 |---|---|---|
-| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP9; then the CPU for H.264 | NV12 or P010 textures, nothing copied from the GPU |
+| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP9; then the CPU for H.264, and VP8 | NV12 or P010 textures, nothing copied from the GPU |
 | Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP9), the CPU | NV12 or P010 in memory |
 | macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it), the CPU | NV12 or P010 in memory |
 
 On the CPU, H.264 is decoded by a decoder of this crate (progressive 8-bit
 4:2:0, Baseline to High, bit-exact on the conformance streams it takes, about
-twice real time for 1080p60 on one core and faster with more). On Linux, HEVC,
+twice real time for 1080p60 on one core and faster with more), and so is VP8
+(bit-exact on the test vectors of RFC 6386, about 200 frames a second for
+1080p on one core). On Linux, HEVC,
 VP9 and AV1 use the system's libde265, libvpx and libdav1d, loaded when first
 needed. On Windows, CPU pictures are copied to NV12 textures on your device,
 so they draw like the GPU's. When a GPU decoder turns a stream down before its
@@ -190,7 +193,7 @@ into scaled BGRA, HDR tone mapped to SDR.
 | Type | What it does |
 |---|---|
 | `Demuxer` | Reads packets as they arrive (HLS, DASH, live), from any `Read`, or from a file or ranged reader with seeking |
-| `VideoDecoder` | Decodes H.264, HEVC (10-bit and HDR10/HLG included), VP9 and AV1; see [Video decoding](#video-decoding) |
+| `VideoDecoder` | Decodes H.264, HEVC (10-bit and HDR10/HLG included), VP8, VP9 and AV1; see [Video decoding](#video-decoding) |
 | `FrameReader` | Turns decoded frames into scaled BGRA for previews, tone mapping HDR to SDR |
 | `AudioDecoder` | Turns AAC (LC, HE-AAC and HE-AAC v2 with parametric stereo), MP3 and MP2, Opus, Vorbis, FLAC, ALAC (Apple Lossless, from MP4, MOV and Matroska), AC-3 and E-AC-3 (up to 7.1, with spectral extension and the adaptive hybrid transform) and PCM into f32 PCM at the rate and channel count you ask for, with decoders of its own on every system. HE-AAC and parametric stereo match the ISO conformance references to the limit of their 24-bit samples |
 | `save_audio` | Saves a track as WAV, FLAC, AAC or MP3; a track already in the target codec is copied |
@@ -431,13 +434,13 @@ It builds in third-party code under these licenses:
 | Apple ALAC (Golomb decoding, predictor) | `src/alac.rs` | Apache-2.0 |
 | libjxl (tables and steps) | `src/jxl` | BSD-3-Clause |
 | jxl-oxide (transforms, ICC) | `src/jxl` | MIT or Apache-2.0 |
-| VP8 data format, RFC 6386 (tables) | `src/webp/vp8` | BSD-3-Clause |
+| VP8 data format, RFC 6386 (tables and steps) | `src/webp/vp8` | BSD-3-Clause |
 | The Independent JPEG Group's software (IDCT, FDCT, upsampling) | `src/jpeg` | IJG license |
 
 [NOTICE](NOTICE) holds their copyright notices and license texts. This
 software is based in part on the work of the Independent JPEG Group.
 
-The codecs written here (AAC and MP3 decoders and encoders, FLAC, Vorbis, AC-3 and E-AC-3, H.264, VP8 and VP8L WebP, JPEG XL, JPEG,
+The codecs written here (AAC and MP3 decoders and encoders, FLAC, Vorbis, AC-3 and E-AC-3, H.264, VP8 video and WebP, VP8L WebP, JPEG XL, JPEG,
 PNG and deflate, GIF, TIFF, BMP, HEIF, PGS, VobSub and DVB subtitles) name the specifications and code they
 follow in their source files.
 

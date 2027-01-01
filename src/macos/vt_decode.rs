@@ -220,6 +220,7 @@ fn describe(codec: VideoCodec, key: &FormatKey, hdr: &Hdr) -> Result<Cf> {
                     &mut description,
                 )
             }
+            VideoCodec::Vp8 => return Err(Error::Unsupported("VideoToolbox isn't used for VP8 here".into())),
             VideoCodec::Vp9 | VideoCodec::Av1 => {
                 let (codec_type, name) = if codec == VideoCodec::Vp9 {
                     (ffi::kCMVideoCodecType_VP9, c"vpcC")
@@ -393,6 +394,7 @@ impl VtDecoder {
                 }
                 Stream::Av1(Av1::default())
             }
+            VideoCodec::Vp8 => return Err(Error::Unsupported("VideoToolbox isn't used for VP8 here".into())),
         };
         Ok(Self {
             codec,

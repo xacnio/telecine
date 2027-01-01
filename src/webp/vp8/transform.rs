@@ -135,3 +135,34 @@ pub fn fwht(dc: &[i32; 16]) -> [i32; 16] {
     }
     out
 }
+
+/// Adds the inverse DCT of the dequantized block `c` to the 4x4 pixels at `o`.
+/// The first pass keeps 16 bits, as decoders store it.
+#[inline]
+pub fn idct_add_in_place(c: &[i16; 16], dst: &mut [u8], o: usize, stride: usize) {
+    let mut t = [0i32; 16];
+    for i in 0..4 {
+        let col = idct_1d(c[i] as i32, c[4 + i] as i32, c[8 + i] as i32, c[12 + i] as i32);
+        for k in 0..4 {
+            t[4 * k + i] = col[k] as i16 as i32;
+        }
+    }
+    for r in 0..4 {
+        let res = idct_1d(t[4 * r], t[4 * r + 1], t[4 * r + 2], t[4 * r + 3]);
+        let row = &mut dst[o + r * stride..][..4];
+        for (p, v) in row.iter_mut().zip(res) {
+            *p = (*p as i32 + ((v + 4) >> 3)).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Adds a block that has only its DC coefficient to the 4x4 pixels at `o`.
+#[inline]
+pub fn dc_add_in_place(dc: i16, dst: &mut [u8], o: usize, stride: usize) {
+    let v = (dc as i32 + 4) >> 3;
+    for r in 0..4 {
+        for p in &mut dst[o + r * stride..][..4] {
+            *p = (*p as i32 + v).clamp(0, 255) as u8;
+        }
+    }
+}

@@ -1,116 +1,246 @@
-//! The loop filters (RFC 6386 section 15), applied after a whole frame is reconstructed.
+//! The loop filters (RFC 6386 section 15).
+//!
+//! Each edge is filtered as rows of lanes: eight rows p3 to q3 across the
+//! edge, one lane per pixel along it. Vertical edges are transposed first.
 
 use crate::webp::vp8::yuv::Planes;
 
-#[derive(Clone, Copy)]
-struct Limits {
-    /// Edge limit for macroblock edges and for subblock edges.
-    mb_edge: i32,
-    sub_edge: i32,
-    interior: i32,
-    hev: i32,
+/// Thresholds of one macroblock's edges.
+#[derive(Clone, Copy, Default)]
+pub struct Limits {
+    /// Edge limits of macroblock edges and of subblock edges.
+    pub mb_edge: i16,
+    pub sub_edge: i16,
+    pub interior: i16,
+    pub hev: i16,
 }
 
-fn limits(level: u8, sharpness: u8) -> Limits {
-    let level = level as i32;
-    let sharpness = sharpness as i32;
+/// The thresholds of a filter level, on a key frame or an inter frame.
+pub fn limits(level: u8, sharpness: u8, key: bool) -> Limits {
+    let level = level as i16;
+    let sharpness = sharpness as i16;
     let mut interior = level;
     if sharpness > 0 {
         interior >>= if sharpness > 4 { 2 } else { 1 };
         interior = interior.min(9 - sharpness);
     }
     let interior = interior.max(1);
-    let hev = if level >= 40 {
-        2
-    } else if level >= 15 {
-        1
-    } else {
-        0
+    let hev = match (level, key) {
+        (40.., true) => 2,
+        (40.., false) => 3,
+        (20.., false) => 2,
+        (15.., _) => 1,
+        _ => 0,
     };
     Limits { mb_edge: (level + 2) * 2 + interior, sub_edge: level * 2 + interior, interior, hev }
 }
 
-#[inline]
-fn c8(v: i32) -> i32 {
+#[inline(always)]
+fn c8(v: i16) -> i16 {
     v.clamp(-128, 127)
 }
 
-#[inline]
-fn s2u(v: i32) -> u8 {
+#[inline(always)]
+fn u8s(v: i16) -> u8 {
     (c8(v) + 128) as u8
 }
 
-/// Filters across one edge position: `at` is the first pixel past the edge,
-/// `step` the distance between pixels across it.
-#[inline]
-fn filter_px(buf: &mut [u8], at: usize, step: usize, edge_limit: i32, lim: Limits, mb_edge: bool) {
-    let px = |k: isize| buf[(at as isize + k * step as isize) as usize];
-    let (p3, p2, p1, p0) = (px(-4) as i32, px(-3) as i32, px(-2) as i32, px(-1) as i32);
-    let (q0, q1, q2, q3) = (px(0) as i32, px(1) as i32, px(2) as i32, px(3) as i32);
-    if (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) > edge_limit {
-        return;
-    }
-    let i = lim.interior;
-    if (p3 - p2).abs() > i
-        || (p2 - p1).abs() > i
-        || (p1 - p0).abs() > i
-        || (q3 - q2).abs() > i
-        || (q2 - q1).abs() > i
-        || (q1 - q0).abs() > i
-    {
-        return;
-    }
-    let hev = (p1 - p0).abs() > lim.hev || (q1 - q0).abs() > lim.hev;
-    let (sp2, sp1, sp0) = (p2 - 128, p1 - 128, p0 - 128);
-    let (sq0, sq1, sq2) = (q0 - 128, q1 - 128, q2 - 128);
-    let set = |buf: &mut [u8], k: isize, v: i32| buf[(at as isize + k * step as isize) as usize] = s2u(v);
-    if mb_edge && !hev {
-        let w = c8(c8(sp1 - sq1) + 3 * (sq0 - sp0));
-        let a = c8((27 * w + 63) >> 7);
-        set(buf, 0, sq0 - a);
-        set(buf, -1, sp0 + a);
-        let a = c8((18 * w + 63) >> 7);
-        set(buf, 1, sq1 - a);
-        set(buf, -2, sp1 + a);
-        let a = c8((9 * w + 63) >> 7);
-        set(buf, 2, sq2 - a);
-        set(buf, -3, sp2 + a);
-        return;
-    }
-    // Common adjustment: outer taps only when the edge has high variance.
-    let outer = if hev { c8(sp1 - sq1) } else { 0 };
-    let a = c8(outer + 3 * (sq0 - sp0));
-    let b = c8(a + 3) >> 3;
-    let a = c8(a + 4) >> 3;
-    set(buf, 0, sq0 - a);
-    set(buf, -1, sp0 + b);
-    if !mb_edge && !hev {
-        let a = (a + 1) >> 1;
-        set(buf, 1, sq1 - a);
-        set(buf, -2, sp1 + a);
+/// The normal filter across one edge: rows p3, p2, p1, p0, q0, q1, q2, q3.
+#[inline(always)]
+fn normal<const N: usize>(px: &mut [[u8; N]], edge: i16, lim: Limits, mb_edge: bool) {
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = px else { return };
+    for i in 0..N {
+        let (vp3, vp2, vp1, vp0) = (p3[i] as i16, p2[i] as i16, p1[i] as i16, p0[i] as i16);
+        let (vq0, vq1, vq2, vq3) = (q0[i] as i16, q1[i] as i16, q2[i] as i16, q3[i] as i16);
+        let l = lim.interior;
+        let mask = ((vp0 - vq0).abs() * 2 + ((vp1 - vq1).abs() >> 1) <= edge)
+            & ((vp3 - vp2).abs() <= l)
+            & ((vp2 - vp1).abs() <= l)
+            & ((vp1 - vp0).abs() <= l)
+            & ((vq3 - vq2).abs() <= l)
+            & ((vq2 - vq1).abs() <= l)
+            & ((vq1 - vq0).abs() <= l);
+        let hev = ((vp1 - vp0).abs() > lim.hev) | ((vq1 - vq0).abs() > lim.hev);
+        let (sp2, sp1, sp0) = (vp2 - 128, vp1 - 128, vp0 - 128);
+        let (sq0, sq1, sq2) = (vq0 - 128, vq1 - 128, vq2 - 128);
+        let outer = c8(sp1 - sq1);
+        if mb_edge {
+            let w = c8(outer + 3 * (sq0 - sp0));
+            let (f1, f2) = (c8(w + 4) >> 3, c8(w + 3) >> 3);
+            let a0 = c8((27 * w + 63) >> 7);
+            let a1 = c8((18 * w + 63) >> 7);
+            let a2 = c8((9 * w + 63) >> 7);
+            let (n_q0, n_p0) = if hev { (sq0 - f1, sp0 + f2) } else { (sq0 - a0, sp0 + a0) };
+            let (n_q1, n_p1) = if hev { (sq1, sp1) } else { (sq1 - a1, sp1 + a1) };
+            let (n_q2, n_p2) = if hev { (sq2, sp2) } else { (sq2 - a2, sp2 + a2) };
+            let pick = |new: i16, old: u8| if mask { u8s(new) } else { old };
+            (q0[i], p0[i]) = (pick(n_q0, q0[i]), pick(n_p0, p0[i]));
+            (q1[i], p1[i]) = (pick(n_q1, q1[i]), pick(n_p1, p1[i]));
+            (q2[i], p2[i]) = (pick(n_q2, q2[i]), pick(n_p2, p2[i]));
+        } else {
+            let a = c8(if hev { outer } else { 0 } + 3 * (sq0 - sp0));
+            let (f1, f2) = (c8(a + 4) >> 3, c8(a + 3) >> 3);
+            let half = (f1 + 1) >> 1;
+            let (n_q1, n_p1) = if hev { (sq1, sp1) } else { (sq1 - half, sp1 + half) };
+            let pick = |new: i16, old: u8| if mask { u8s(new) } else { old };
+            (q0[i], p0[i]) = (pick(sq0 - f1, q0[i]), pick(sp0 + f2, p0[i]));
+            (q1[i], p1[i]) = (pick(n_q1, q1[i]), pick(n_p1, p1[i]));
+        }
     }
 }
 
-/// The simple filter across one edge position: only the two pixels next to it change.
-#[inline]
-fn simple_px(buf: &mut [u8], at: usize, step: usize, edge_limit: i32) {
-    let (p1, p0, q0, q1) = (buf[at - 2 * step] as i32, buf[at - step] as i32, buf[at] as i32, buf[at + step] as i32);
-    if (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) > edge_limit {
-        return;
+/// The simple filter across one edge: only p0 and q0 change.
+#[inline(always)]
+fn simple<const N: usize>(px: &mut [[u8; N]], edge: i16) {
+    let [_, _, p1, p0, q0, q1, _, _] = px else { return };
+    for i in 0..N {
+        let (vp1, vp0, vq0, vq1) = (p1[i] as i16, p0[i] as i16, q0[i] as i16, q1[i] as i16);
+        let mask = (vp0 - vq0).abs() * 2 + ((vp1 - vq1).abs() >> 1) <= edge;
+        let a = c8(c8(vp1 - vq1) + 3 * (vq0 - vp0));
+        let (f1, f2) = (c8(a + 4) >> 3, c8(a + 3) >> 3);
+        let pick = |new: i16, old: u8| if mask { u8s(new) } else { old };
+        (q0[i], p0[i]) = (pick(vq0 - 128 - f1, q0[i]), pick(vp0 - 128 + f2, p0[i]));
     }
-    let a = c8(c8(p1 - q1) + 3 * (q0 - p0));
-    let b = c8(a + 3) >> 3;
-    let a = c8(a + 4) >> 3;
-    buf[at] = s2u(q0 - 128 - a);
-    buf[at - step] = s2u(p0 - 128 + b);
 }
 
-/// Filters `n` positions along an edge.
-#[inline]
+/// Which edges of a macroblock are filtered.
+#[derive(Clone, Copy)]
+pub struct Edges {
+    pub left: bool,
+    pub top: bool,
+    /// Subblock edges: the macroblock has coefficients or per-subblock prediction.
+    pub inner: bool,
+}
+
+/// `N` rows of the `C` pixels from four left of `o`, transposed: row `k`
+/// holds column `k - 4`, lane `r` pixel row `r`. Without `LEFT`, the
+/// columns left of `o` are not read.
+#[inline(always)]
+fn load_columns<const N: usize, const C: usize, const LEFT: bool>(buf: &[u8], o: usize, stride: usize) -> [[u8; N]; C] {
+    let mut rows = [[0u8; C]; N];
+    for (r, row) in rows.iter_mut().enumerate() {
+        if LEFT {
+            *row = buf[o + r * stride - 4..][..C].try_into().unwrap_or([0; C]);
+        } else {
+            row[4..].copy_from_slice(&buf[o + r * stride..][..C - 4]);
+        }
+    }
+    let mut t = [[0u8; N]; C];
+    for c in 0..C {
+        for r in 0..N {
+            t[c][r] = rows[r][c];
+        }
+    }
+    t
+}
+
+#[inline(always)]
+fn store_columns<const N: usize, const C: usize, const LEFT: bool>(buf: &mut [u8], o: usize, stride: usize, t: &[[u8; N]; C]) {
+    let mut rows = [[0u8; C]; N];
+    for c in 0..C {
+        for r in 0..N {
+            rows[r][c] = t[c][r];
+        }
+    }
+    // The outermost columns never change.
+    for (r, row) in rows.iter().enumerate() {
+        if LEFT {
+            buf[o + r * stride - 3..][..C - 2].copy_from_slice(&row[1..C - 1]);
+        } else {
+            buf[o + r * stride..][..C - 5].copy_from_slice(&row[4..C - 1]);
+        }
+    }
+}
+
+/// `N` rows of `N` pixels at `o` and up to four rows above them.
+#[inline(always)]
+fn load_rows<const N: usize, const C: usize>(buf: &[u8], o: usize, stride: usize, top: bool) -> [[u8; N]; C] {
+    let mut t = [[0u8; N]; C];
+    let first = if top { 0 } else { 4 };
+    for (k, row) in t.iter_mut().enumerate().skip(first) {
+        *row = buf[o + (k + N - 4) * stride - N * stride..][..N].try_into().unwrap_or([0; N]);
+    }
+    t
+}
+
+#[inline(always)]
+fn store_rows<const N: usize, const C: usize>(buf: &mut [u8], o: usize, stride: usize, top: bool, t: &[[u8; N]; C]) {
+    let first = if top { 1 } else { 4 };
+    for (k, row) in t.iter().enumerate().take(C - 1).skip(first) {
+        buf[o + (k + N - 4) * stride - N * stride..][..N].copy_from_slice(row);
+    }
+}
+
+/// Filters one plane of a macroblock, `N` pixels a side, with the normal filter.
+#[inline(always)]
+fn normal_plane<const N: usize, const C: usize>(buf: &mut [u8], o: usize, stride: usize, lim: Limits, e: Edges) {
+    if e.left {
+        let mut t = load_columns::<N, C, true>(buf, o, stride);
+        normal(&mut t[0..8], lim.mb_edge, lim, true);
+        if e.inner {
+            for x in (4..N).step_by(4) {
+                normal(&mut t[x..x + 8], lim.sub_edge, lim, false);
+            }
+        }
+        store_columns::<N, C, true>(buf, o, stride, &t);
+    } else if e.inner {
+        let mut t = load_columns::<N, C, false>(buf, o, stride);
+        for x in (4..N).step_by(4) {
+            normal(&mut t[x..x + 8], lim.sub_edge, lim, false);
+        }
+        store_columns::<N, C, false>(buf, o, stride, &t);
+    }
+    if e.top || e.inner {
+        let mut t = load_rows::<N, C>(buf, o, stride, e.top);
+        if e.top {
+            normal(&mut t[0..8], lim.mb_edge, lim, true);
+        }
+        if e.inner {
+            for y in (4..N).step_by(4) {
+                normal(&mut t[y..y + 8], lim.sub_edge, lim, false);
+            }
+        }
+        store_rows(buf, o, stride, e.top, &t);
+    }
+}
+
+/// Filters a macroblock's luma at `yo` and chroma at `co` with the normal filter.
 #[allow(clippy::too_many_arguments)]
-fn edge(buf: &mut [u8], start: usize, step: usize, along: usize, n: usize, limit: i32, lim: Limits, mb_edge: bool) {
-    for k in 0..n {
-        filter_px(buf, start + k * along, step, limit, lim, mb_edge);
+pub fn filter_mb(y: &mut [u8], ys: usize, yo: usize, u: &mut [u8], v: &mut [u8], cs: usize, co: usize, lim: Limits, e: Edges) {
+    normal_plane::<16, 20>(y, yo, ys, lim, e);
+    normal_plane::<8, 12>(u, co, cs, lim, e);
+    normal_plane::<8, 12>(v, co, cs, lim, e);
+}
+
+/// Filters a macroblock's luma at `yo` with the simple filter.
+pub fn filter_mb_simple(y: &mut [u8], ys: usize, yo: usize, lim: Limits, e: Edges) {
+    if e.left {
+        let mut t = load_columns::<16, 20, true>(y, yo, ys);
+        simple(&mut t[0..8], lim.mb_edge);
+        if e.inner {
+            for x in [4, 8, 12] {
+                simple(&mut t[x..x + 8], lim.sub_edge);
+            }
+        }
+        store_columns::<16, 20, true>(y, yo, ys, &t);
+    } else if e.inner {
+        let mut t = load_columns::<16, 20, false>(y, yo, ys);
+        for x in [4, 8, 12] {
+            simple(&mut t[x..x + 8], lim.sub_edge);
+        }
+        store_columns::<16, 20, false>(y, yo, ys, &t);
+    }
+    if e.top || e.inner {
+        let mut t = load_rows::<16, 20>(y, yo, ys, e.top);
+        if e.top {
+            simple(&mut t[0..8], lim.mb_edge);
+        }
+        if e.inner {
+            for r in [4, 8, 12] {
+                simple(&mut t[r..r + 8], lim.sub_edge);
+            }
+        }
+        store_rows(y, yo, ys, e.top, &t);
     }
 }
 
@@ -122,7 +252,7 @@ pub fn loop_filter(planes: &mut Planes, level: u8, sharpness: u8, inner: &[bool]
     filter_frame(planes, &levels, sharpness, inner, false);
 }
 
-/// Applies the normal or the simple loop filter, each macroblock at its own level.
+/// Applies the normal or the simple loop filter to a key frame, each macroblock at its own level.
 pub fn filter_frame(planes: &mut Planes, levels: &[u8], sharpness: u8, inner: &[bool], simple: bool) {
     let (mbw, mbh) = (planes.mbw, planes.mbh);
     let ys = planes.y_stride();
@@ -133,56 +263,16 @@ pub fn filter_frame(planes: &mut Planes, levels: &[u8], sharpness: u8, inner: &[
             if level == 0 {
                 continue;
             }
-            let lim = limits(level, sharpness);
-            let inner_edges = inner[my * mbw + mx];
+            let lim = limits(level, sharpness, true);
+            let e = Edges { left: mx > 0, top: my > 0, inner: inner[my * mbw + mx] };
+            let yo = my * 16 * ys + mx * 16;
             if simple {
-                let y0 = my * 16 * ys + mx * 16;
-                let y = &mut planes.y;
-                if mx > 0 {
-                    (0..16).for_each(|k| simple_px(y, y0 + k * ys, 1, lim.mb_edge));
-                }
-                if inner_edges {
-                    for x in [4, 8, 12] {
-                        (0..16).for_each(|k| simple_px(y, y0 + x + k * ys, 1, lim.sub_edge));
-                    }
-                }
-                if my > 0 {
-                    (0..16).for_each(|k| simple_px(y, y0 + k, ys, lim.mb_edge));
-                }
-                if inner_edges {
-                    for r in [4, 8, 12] {
-                        (0..16).for_each(|k| simple_px(y, y0 + r * ys + k, ys, lim.sub_edge));
-                    }
-                }
-                continue;
-            }
-
-            let y0 = my * 16 * ys + mx * 16;
-            let c0 = my * 8 * cs + mx * 8;
-            if mx > 0 {
-                edge(&mut planes.y, y0, 1, ys, 16, lim.mb_edge, lim, true);
-                edge(&mut planes.u, c0, 1, cs, 8, lim.mb_edge, lim, true);
-                edge(&mut planes.v, c0, 1, cs, 8, lim.mb_edge, lim, true);
-            }
-            if inner_edges {
-                for x in [4, 8, 12] {
-                    edge(&mut planes.y, y0 + x, 1, ys, 16, lim.sub_edge, lim, false);
-                }
-                edge(&mut planes.u, c0 + 4, 1, cs, 8, lim.sub_edge, lim, false);
-                edge(&mut planes.v, c0 + 4, 1, cs, 8, lim.sub_edge, lim, false);
-            }
-            if my > 0 {
-                edge(&mut planes.y, y0, ys, 1, 16, lim.mb_edge, lim, true);
-                edge(&mut planes.u, c0, cs, 1, 8, lim.mb_edge, lim, true);
-                edge(&mut planes.v, c0, cs, 1, 8, lim.mb_edge, lim, true);
-            }
-            if inner_edges {
-                for y in [4, 8, 12] {
-                    edge(&mut planes.y, y0 + y * ys, ys, 1, 16, lim.sub_edge, lim, false);
-                }
-                edge(&mut planes.u, c0 + 4 * cs, cs, 1, 8, lim.sub_edge, lim, false);
-                edge(&mut planes.v, c0 + 4 * cs, cs, 1, 8, lim.sub_edge, lim, false);
+                filter_mb_simple(&mut planes.y, ys, yo, lim, e);
+            } else {
+                let co = my * 8 * cs + mx * 8;
+                filter_mb(&mut planes.y, ys, yo, &mut planes.u, &mut planes.v, cs, co, lim, e);
             }
         }
     }
 }
+

@@ -89,8 +89,8 @@ pub struct Packet {
     /// [`Track::id`] of its track.
     pub track: u32,
     /// MPEG-TS video: an Annex B access unit. MP4 and Matroska video:
-    /// length-prefixed NAL units as `config` says. VP9: a frame or a
-    /// superframe. AAC: one raw frame without an ADTS header.
+    /// length-prefixed NAL units as `config` says. VP8: a frame. VP9: a
+    /// frame or a superframe. AAC: one raw frame without an ADTS header.
     pub data: Vec<u8>,
     /// Presentation time in 100 ns units, on the stream's own clock: MPEG-TS
     /// times wrap no more, so they only grow.
@@ -1896,7 +1896,7 @@ pub(crate) fn config_units(codec: VideoCodec, record: &[u8]) -> Vec<Vec<u8>> {
                 }
             }
         }
-        VideoCodec::Av1 | VideoCodec::Vp9 => {}
+        VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8 => {}
     }
     out
 }

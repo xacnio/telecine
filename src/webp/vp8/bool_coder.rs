@@ -81,38 +81,62 @@ impl BoolEncoder {
 /// Reads what `BoolEncoder` writes. Bytes past the end read as zero.
 pub struct BoolDecoder<'a> {
     data: &'a [u8],
+    /// Next byte to load, counting zeros loaded past the end.
     pos: usize,
-    value: u32,
+    /// The coding window in the top byte, the bits loaded after it below.
+    value: u64,
+    /// Bits loaded below the window; negative when a load is due.
+    count: i32,
     range: u32,
-    /// Bits of `value` below the 8-bit window; negative when the window is not yet full.
-    bits: i32,
 }
 
 impl<'a> BoolDecoder<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0, value: 0, range: 255, bits: -8 }
+        Self { data, pos: 0, value: 0, range: 255, count: -8 }
     }
 
-    pub fn read(&mut self, prob: u8) -> bool {
-        while self.bits < 0 {
+    /// Loads whole bytes below the window.
+    #[cold]
+    fn fill(&mut self) {
+        // The next byte's lowest bit goes at `shift`.
+        let shift = 48 - self.count;
+        if let Some(bytes) = self.data.get(self.pos..self.pos + 8) {
+            let n = (shift / 8 + 1) as usize;
+            let word = u64::from_be_bytes(bytes.try_into().unwrap_or([0; 8]));
+            let low = shift - 8 * (n as i32 - 1);
+            self.value |= (word >> (64 - 8 * n)) << low;
+            self.pos += n;
+            self.count += 8 * n as i32;
+            return;
+        }
+        let mut shift = shift;
+        while shift >= 0 {
             let byte = self.data.get(self.pos).copied().unwrap_or(0);
             self.pos += 1;
-            self.value = (self.value << 8) | byte as u32;
-            self.bits += 8;
+            self.value |= (byte as u64) << shift;
+            self.count += 8;
+            shift -= 8;
+        }
+    }
+
+    #[inline(always)]
+    pub fn read(&mut self, prob: u8) -> bool {
+        if self.count < 0 {
+            self.fill();
         }
         let split = 1 + (((self.range - 1) * prob as u32) >> 8);
-        let big = split << self.bits;
-        let bit = if self.value >= big {
+        let big = (split as u64) << 56;
+        let bit = self.value >= big;
+        if bit {
             self.value -= big;
             self.range -= split;
-            true
         } else {
             self.range = split;
-            false
-        };
+        }
         let shift = self.range.leading_zeros() - 24;
         self.range <<= shift;
-        self.bits -= shift as i32;
+        self.value <<= shift;
+        self.count -= shift as i32;
         bit
     }
 
@@ -125,13 +149,12 @@ impl<'a> BoolDecoder<'a> {
     }
 
     /// Bytes consumed, including any zeros read past the end.
-    #[cfg(test)]
     pub fn consumed(&self) -> usize {
-        self.pos
+        self.pos - (self.count.max(0) / 8) as usize
     }
 
     /// Zero bytes read past the end of the data.
     pub fn overrun(&self) -> usize {
-        self.pos.saturating_sub(self.data.len())
+        self.consumed().saturating_sub(self.data.len())
     }
 }
