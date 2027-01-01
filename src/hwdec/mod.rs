@@ -131,6 +131,9 @@ impl Decoder {
             VideoCodec::Vp8 => Codec::Vp8(Default::default()),
             VideoCodec::Mpeg2 => Codec::Mpeg2(Default::default()),
             VideoCodec::ProRes => return Err(Error::Unsupported("ProRes isn't decoded through this front end".into())),
+            VideoCodec::Mjpeg => {
+                return Err(Error::Unsupported("Motion JPEG isn't decoded through this front end".into()));
+            }
         };
         Ok(Self { codec, length_size: 0 })
     }

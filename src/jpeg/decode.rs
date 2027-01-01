@@ -64,17 +64,49 @@ struct Reader<'a> {
     scans: usize,
 }
 
+/// A picture's components as decoded, each at its own sampling.
+pub(crate) struct Components {
+    pub width: usize,
+    pub height: usize,
+    pub hmax: usize,
+    pub vmax: usize,
+    pub planes: Vec<Samples>,
+    pub colours: Colours,
+    /// Where the data after the picture's end of image marker starts.
+    pub end: usize,
+    icc: Option<Vec<u8>>,
+    orientation: u16,
+}
+
+/// One component's samples: `width` x `height` of them, `stride` apart,
+/// at sampling factors `h` and `v`.
+pub(crate) struct Samples {
+    pub data: Vec<u8>,
+    pub stride: usize,
+    pub width: usize,
+    pub height: usize,
+    pub h: usize,
+    pub v: usize,
+}
+
 /// The picture in a JPEG file.
 pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
+    components(data)?.into_bgra()
+}
+
+/// The components of the picture in a JPEG file. Tables a picture leaves
+/// out are those of T.81 annex K.3, as Motion JPEG streams expect.
+pub(crate) fn components(data: &[u8]) -> Result<Components> {
     if !super::is_jpeg(data) {
         return Err(broken("no start of image"));
     }
+    let [dc0, dc1, ac0, ac1] = super::huffman::standard_tables()?;
     let mut r = Reader {
         data,
         pos: 2,
         quant: [None; 4],
-        dc: [None, None, None, None],
-        ac: [None, None, None, None],
+        dc: [Some(dc0), Some(dc1), None, None],
+        ac: [Some(ac0), Some(ac1), None, None],
         interval: 0,
         frame: None,
         adobe: None,
@@ -83,9 +115,13 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
         orientation: None,
         scans: 0,
     };
+    let mut end = data.len();
     while let Some(marker) = r.next_marker() {
         match marker {
-            0xd9 => break,
+            0xd9 => {
+                end = r.pos;
+                break;
+            }
             0xd8 | 0xd0..=0xd7 | 0x01 => {}
             0xc0..=0xc2 => r.frame_header(marker == 0xc2)?,
             0xc4 => r.huffman_tables()?,
@@ -110,7 +146,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
             }
         }
     }
-    r.finish()
+    r.finish(end)
 }
 
 impl<'a> Reader<'a> {
@@ -393,14 +429,14 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Decoded> {
+    fn finish(mut self, end: usize) -> Result<Components> {
         let frame = self.frame.take().ok_or_else(|| broken("no frame header"))?;
         if self.scans == 0 {
             return Err(broken("no picture data"));
         }
         let Frame { width, height, mut comps, hmax, vmax, .. } = frame;
         // Each component's samples, `bw * 8` a row; ones never scanned are grey.
-        let samples: Vec<Vec<u8>> = comps
+        let planes: Vec<Samples> = comps
             .iter()
             .map(|c| {
                 let q = c.q.unwrap_or([1; 64]);
@@ -415,7 +451,7 @@ impl<'a> Reader<'a> {
                         }
                     }
                 });
-                plane
+                Samples { data: plane, stride, width: c.width, height: c.height, h: c.h, v: c.v }
             })
             .collect();
         for c in &mut comps {
@@ -437,10 +473,23 @@ impl<'a> Reader<'a> {
                 None => Colours::Cmyk { inverted: false },
             },
         };
-        let planes: Vec<Plane> = comps
+        let icc = match colours {
+            Colours::Cmyk { .. } | Colours::Ycck => None,
+            _ => icc_profile(&mut self.icc),
+        };
+        let orientation = self.orientation.filter(|o| (1..=8).contains(o)).unwrap_or(1);
+        Ok(Components { width, height, hmax, vmax, planes, colours, end, icc, orientation })
+    }
+}
+
+impl Components {
+    /// The picture upsampled and turned into BGRA.
+    fn into_bgra(self) -> Result<Decoded> {
+        let Self { width, height, hmax, vmax, colours, .. } = self;
+        let planes: Vec<Plane> = self
+            .planes
             .iter()
-            .zip(&samples)
-            .map(|(c, s)| Plane { data: s, stride: c.bw * 8, width: c.width, height: c.height, h: c.h, v: c.v })
+            .map(|s| Plane { data: &s.data, stride: s.stride, width: s.width, height: s.height, h: s.h, v: s.v })
             .collect();
         let ycc = Ycc::new();
         let mut pixels = vec![0u8; width * height * 4];
@@ -453,22 +502,13 @@ impl<'a> Reader<'a> {
                 convert(colours, &ycc, &rows, out.as_chunks_mut::<4>().0);
             }
         });
-        let icc = match colours {
-            Colours::Cmyk { .. } | Colours::Ycck => None,
-            _ => icc_profile(&mut self.icc),
-        };
-        Ok(Decoded {
-            width: width as u32,
-            height: height as u32,
-            pixels,
-            icc,
-            orientation: self.orientation.filter(|o| (1..=8).contains(o)).unwrap_or(1),
-        })
+        Ok(Decoded { width: width as u32, height: height as u32, pixels, icc: self.icc, orientation: self.orientation })
     }
 }
 
-#[derive(Clone, Copy)]
-enum Colours {
+/// What the components hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Colours {
     Grey,
     Ycc,
     Rgb,

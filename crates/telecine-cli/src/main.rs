@@ -194,6 +194,7 @@ fn video_name(codec: VideoCodec, config: &[u8]) -> &'static str {
         VideoCodec::Vp8 => "VP8",
         VideoCodec::Mpeg2 => "MPEG-2",
         VideoCodec::ProRes => PRORES.iter().find(|(code, _)| *code == config).map_or("ProRes", |(_, name)| name),
+        VideoCodec::Mjpeg => "Motion JPEG",
         _ => "video",
     }
 }

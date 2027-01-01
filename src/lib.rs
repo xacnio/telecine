@@ -89,6 +89,8 @@ mod deinterlace;
 mod vp9dec;
 // ProRes decoding on the CPU.
 mod prores;
+// Motion JPEG decoding on the CPU.
+mod mjpeg;
 #[cfg(feature = "hls")]
 mod hls;
 #[cfg(feature = "hls")]

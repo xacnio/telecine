@@ -13,7 +13,7 @@ mod sample;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use decode::decode;
+pub(crate) use decode::{components, decode, Colours, Components, Samples};
 pub(crate) use encode::encode;
 
 use crate::error::Error;

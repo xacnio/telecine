@@ -82,7 +82,7 @@ impl VideoEncoder {
                 VideoCodec::H264 => eAVEncH264VProfile_High.0 as u32,
                 VideoCodec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
                 VideoCodec::Av1 => eAVEncAV1VProfile_Main_420_8.0 as u32,
-                VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes => 0,
+                VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes | VideoCodec::Mjpeg => 0,
             };
             output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
             transform.SetOutputType(0, &output, 0).context("Setting the encoder output")?;
@@ -267,6 +267,7 @@ fn output_subtype(codec: VideoCodec) -> GUID {
         VideoCodec::Vp8 => MFVideoFormat_VP80,
         VideoCodec::Mpeg2 => MFVideoFormat_MPEG2,
         VideoCodec::ProRes => crate::nvdec::fourcc_subtype(b"apcn"),
+        VideoCodec::Mjpeg => MFVideoFormat_MJPG,
     }
 }
 
@@ -492,7 +493,12 @@ impl Filler {
             VideoCodec::H264 => &[0, 0, 0, 1, 12],
             VideoCodec::Hevc => &[0, 0, 0, 1, 38 << 1, 1],
             // Muxers drop AV1 padding.
-            VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes => return None,
+            VideoCodec::Av1
+            | VideoCodec::Vp9
+            | VideoCodec::Vp8
+            | VideoCodec::Mpeg2
+            | VideoCodec::ProRes
+            | VideoCodec::Mjpeg => return None,
         };
         let buffer = kbps as i64 * buffer_ms(cfg) as i64 / 8;
         Some(Self { header, per_frame: kbps as i64 * 125 / cfg.fps.max(1) as i64, buffer, owed: 0 })

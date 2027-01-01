@@ -75,6 +75,9 @@ impl Container {
             Self::Mp4 | Self::Mp4Fragmented if video == VideoCodec::ProRes => {
                 Err(Error::Unsupported("MP4 doesn't carry ProRes; MOV and Matroska do".into()))
             }
+            Self::Mp4 | Self::Mp4Fragmented if video == VideoCodec::Mjpeg => {
+                Err(Error::Unsupported("MP4 output doesn't carry Motion JPEG; MOV and Matroska do".into()))
+            }
             Self::WebM if !matches!(video, VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8) => {
                 Err(Error::Unsupported("WebM carries AV1, VP8 or VP9 video only".into()))
             }

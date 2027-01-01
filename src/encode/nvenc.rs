@@ -113,6 +113,7 @@ impl NvencEncoder {
             VideoCodec::Vp8 => return Err(Error::Unsupported("nothing here encodes VP8".into())),
             VideoCodec::Mpeg2 => return Err(Error::Unsupported("nothing here encodes MPEG-2".into())),
             VideoCodec::ProRes => return Err(Error::Unsupported("nothing here encodes ProRes".into())),
+            VideoCodec::Mjpeg => return Err(Error::Unsupported("nothing here encodes Motion JPEG".into())),
         };
         let (mode, kbps, max_kbps, quality) = match cfg.rate {
             RateControl::Cbr { kbps } => (0, kbps, kbps, 0),

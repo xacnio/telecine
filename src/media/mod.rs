@@ -39,8 +39,8 @@ pub struct MediaInfo {
 #[derive(Clone, Debug, Default)]
 /// A video stream.
 pub struct VideoInfo {
-    /// `h264`, `hevc`, `av1`, `vp9`, `vp8`, `mpeg2video`, `mpeg1video` or the
-    /// stream's fourcc.
+    /// `h264`, `hevc`, `av1`, `vp9`, `vp8`, `mpeg2video`, `mpeg1video`,
+    /// `prores`, `mjpeg` or the stream's fourcc.
     pub codec: String,
     /// Width in pixels.
     pub width: u32,

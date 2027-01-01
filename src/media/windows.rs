@@ -510,6 +510,7 @@ fn codec_name(subtype: &GUID) -> String {
         (MFVideoFormat_VP90, "vp9"),
         (MFVideoFormat_MPEG2, "mpeg2video"),
         (MFVideoFormat_MPG1, "mpeg1video"),
+        (MFVideoFormat_MJPG, "mjpeg"),
         (MFAudioFormat_AAC, "aac"),
         (MFAudioFormat_Opus, "opus"),
         (MFAudioFormat_MP3, "mp3"),

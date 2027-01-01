@@ -94,6 +94,7 @@ fn video_name(codec: VideoCodec) -> &'static str {
         VideoCodec::Vp8 => "vp8",
         VideoCodec::Mpeg2 => "mpeg2video",
         VideoCodec::ProRes => "prores",
+        VideoCodec::Mjpeg => "mjpeg",
     }
 }
 

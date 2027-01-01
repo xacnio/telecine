@@ -33,6 +33,7 @@ const CODEC_DELAY: u32 = 0x56AA;
 const VIDEO: u32 = 0xE0;
 const PIXEL_WIDTH: u32 = 0xB0;
 const PIXEL_HEIGHT: u32 = 0xBA;
+const FIELD_ORDER: u32 = 0x9D;
 const AUDIO: u32 = 0xE1;
 const SAMPLING_FREQUENCY: u32 = 0xB5;
 const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5;
@@ -264,7 +265,7 @@ impl Mkv {
             let (mut number, mut codec, mut config, mut language) = (0u32, "", Vec::new(), None);
             let (mut width, mut height, mut rate, mut channels, mut default_duration) = (0u32, 0u32, 0f64, 1u16, 0u64);
             let mut output_rate = 0f64;
-            let (mut codec_delay, mut bits) = (0u64, 0u32);
+            let (mut codec_delay, mut bits, mut field_order) = (0u64, 0u32, 2u64);
             children(entry, |id, b| match id {
                 TRACK_NUMBER => number = uint(b) as u32,
                 CODEC_ID => codec = std::str::from_utf8(b).unwrap_or("").trim_end_matches('\0'),
@@ -275,6 +276,7 @@ impl Mkv {
                 VIDEO => children(b, |id, b| match id {
                     PIXEL_WIDTH => width = uint(b) as u32,
                     PIXEL_HEIGHT => height = uint(b) as u32,
+                    FIELD_ORDER => field_order = uint(b),
                     _ => {}
                 }),
                 AUDIO => children(b, |id, b| match id {
@@ -295,8 +297,17 @@ impl Mkv {
                 "V_MPEG2" | "V_MPEG1" => Some(VideoCodec::Mpeg2),
                 // CodecPrivate holds the profile's four-character code.
                 "V_PRORES" => Some(VideoCodec::ProRes),
+                // The decoder takes the field order as its configuration;
+                // VFW's private data is a `BITMAPINFOHEADER`.
+                "V_MJPEG" => Some(VideoCodec::Mjpeg),
+                "V_MS/VFW/FOURCC" if config.get(16..20).is_some_and(crate::mjpeg::is_avi_code) => {
+                    Some(VideoCodec::Mjpeg)
+                }
                 _ => None,
             };
+            if video == Some(VideoCodec::Mjpeg) {
+                config = crate::mjpeg::field_order(field_order);
+            }
             let audio = match codec {
                 "A_AAC" => Some(AudioCodec::Aac),
                 "A_OPUS" => Some(AudioCodec::Opus),

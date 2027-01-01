@@ -1,6 +1,6 @@
 //! Video decoding on Linux and macOS with the shape Windows has: the
 //! system's GPU decoder first, then the CPU: this crate's own H.264, HEVC,
-//! VP8, VP9, AV1, MPEG-2 and ProRes decoders. Pictures come back in memory,
+//! VP8, VP9, AV1, MPEG-2, ProRes and Motion JPEG decoders. Pictures come back in memory,
 //! NV12 or P010. Windows uses the CPU side only, behind its own
 //! `VideoDecoder`.
 
@@ -36,7 +36,7 @@ pub enum Decoder {
     #[cfg(target_os = "linux")]
     VaApi,
     /// The CPU only: this crate's own decoders for H.264, HEVC, VP8, VP9,
-    /// AV1, MPEG-2 and ProRes.
+    /// AV1, MPEG-2, ProRes and Motion JPEG.
     Cpu,
     /// VideoToolbox only.
     #[cfg(target_os = "macos")]
@@ -89,7 +89,7 @@ pub(crate) trait Backend: Send {
     fn reset(&mut self);
     fn receive(&mut self) -> Option<DecodedFrame>;
     /// Whether interlaced pictures come out deinterlaced; the CPU's H.264,
-    /// MPEG-2 and ProRes decoders do it, and VA-API's MPEG-2.
+    /// MPEG-2, ProRes and Motion JPEG decoders do it, and VA-API's MPEG-2.
     fn set_deinterlace(&mut self, _on: bool) {}
 }
 
@@ -185,6 +185,7 @@ pub(crate) fn cpu(codec: VideoCodec) -> Result<Box<dyn Backend>> {
         VideoCodec::Vp8 => Box::new(crate::vp8dec::Vp8Decoder::new()?),
         VideoCodec::Mpeg2 => Box::new(crate::mpeg2dec::Mpeg2Decoder::new()?),
         VideoCodec::ProRes => Box::new(crate::prores::ProResDecoder::new()),
+        VideoCodec::Mjpeg => Box::new(crate::mjpeg::MjpegDecoder::new()),
     })
 }
 
@@ -285,8 +286,9 @@ struct Trial {
 /// Video decoding with the system's GPU decoder, NVDEC or VA-API on Linux
 /// and VideoToolbox on macOS, or on the CPU: H.264, HEVC (Main and Main 10),
 /// VP9 and AV1, 4:2:0, VA-API's VP8 and MPEG-2 and VideoToolbox's
-/// progressive MPEG-2 too, and every codec, MPEG-1 and ProRes included, on
-/// the CPU. Interlaced H.264, MPEG-2 and ProRes come out deinterlaced unless
+/// progressive MPEG-2 too, and every codec, MPEG-1, ProRes and
+/// Motion JPEG included, on the CPU. Interlaced H.264, MPEG-2 and ProRes and
+/// Motion JPEG's two-field frames come out deinterlaced unless
 /// [`set_deinterlace`](Self::set_deinterlace) says otherwise.
 ///
 /// Feed it access units, or VP8, VP9 and AV1 frames as their containers hold
@@ -439,9 +441,9 @@ impl VideoDecoder {
         self.active
     }
 
-    /// Whether interlaced H.264, MPEG-2 and ProRes pictures come out
-    /// deinterlaced, one picture a frame (the default), or as their two
-    /// fields woven together, marked [`interlaced`](DecodedFrame::interlaced).
+    /// Whether interlaced H.264, MPEG-2, ProRes and Motion JPEG pictures
+    /// come out deinterlaced, one picture a frame (the default), or as their
+    /// two fields woven together, marked [`interlaced`](DecodedFrame::interlaced).
     pub fn set_deinterlace(&mut self, on: bool) {
         self.deinterlace = on;
         self.backend.set_deinterlace(on);
@@ -451,7 +453,8 @@ impl VideoDecoder {
     /// `hvcC` or `av1C`): its parameter sets, and for H.264 and HEVC from
     /// then on access units come with length prefixes instead of start
     /// codes. For MPEG-2 the record is the sequence header the container
-    /// keeps apart. VP8, VP9 and ProRes need none; their records are ignored.
+    /// keeps apart and for Motion JPEG the field order the demuxer's track
+    /// gives. VP8, VP9 and ProRes need none; their records are ignored.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
         self.record = record.to_vec();
         match self.backend.configure(record) {

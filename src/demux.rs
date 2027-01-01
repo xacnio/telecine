@@ -525,20 +525,30 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
         let config = if matches!(&fourcc, b"mp4v" | b"m1v " | b"m2v1") {
             // MPEG-1 and MPEG-2 video: the `esds` object types 0x60 to 0x65
             // and 0x6a, its decoder information the sequence header. It
-            // shows as `mp2v` from here on.
+            // shows as `mp2v` from here on, and JPEG pictures, 0x6c, as `jpeg`.
             let esds = children(entry.get(86..)?).find(|(kind, ..)| kind == b"esds");
             let (object, config) = match esds {
                 Some((_, _, b)) => audio_config(b.get(12..)?)?,
                 None => (0x61, Vec::new()),
             };
-            if !matches!(object, 0x60..=0x65 | 0x6a) {
-                return None;
+            if object == 0x6c {
+                fourcc = *b"jpeg";
+                Vec::new()
+            } else {
+                if !matches!(object, 0x60..=0x65 | 0x6a) {
+                    return None;
+                }
+                fourcc = *b"mp2v";
+                config
             }
-            fourcc = *b"mp2v";
-            config
         } else if crate::prores::is_prores(&fourcc) {
             // ProRes has no decoder record: the code tells the profile.
             fourcc.to_vec()
+        } else if crate::mjpeg::is_mov_code(&fourcc) {
+            // Motion JPEG neither: the field order, if `fiel` says two fields.
+            let fiel = children(entry.get(86..)?).find(|(kind, ..)| kind == b"fiel");
+            let fields = fiel.and_then(|(_, _, b)| b.get(8..10)).filter(|f| f[0] == 2);
+            fields.map_or(Vec::new(), |f| crate::mjpeg::field_order(f[1] as u64))
         } else {
             children(entry.get(86..)?)
                 .find(|(kind, ..)| matches!(kind, b"avcC" | b"hvcC" | b"av1C" | b"vpcC"))

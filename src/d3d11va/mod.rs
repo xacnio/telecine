@@ -85,6 +85,7 @@ impl Layout {
             VideoCodec::Vp8 => (D3D11_DECODER_PROFILE_VP8_VLD, 1, 16),
             VideoCodec::Mpeg2 => (D3D11_DECODER_PROFILE_MPEG2and1_VLD, 1, 16),
             VideoCodec::ProRes => return Err(Error::Unsupported("D3D11 decoding has no ProRes".into())),
+            VideoCodec::Mjpeg => return Err(Error::Unsupported("D3D11 decoding has no Motion JPEG here".into())),
         };
         let format = if ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
         Ok(Self { profile, raw, width: layout.width, height: layout.height, align, count: layout.count, format })
@@ -352,8 +353,8 @@ impl Accel for Dxva {
 /// (Main, 8 and 10-bit 4:2:0) and MPEG-1/MPEG-2 (4:2:0, interlaced too) on
 /// any GPU whose driver decodes them. What the GPU doesn't decode, or turns
 /// down on its first pictures, goes to the CPU, as [`cpu`](Self::cpu) says:
-/// this crate's own decoders for H.264, HEVC, VP8, VP9, AV1, MPEG-2 and
-/// ProRes. [`with_decoder`](Self::with_decoder) picks one of the two
+/// this crate's own decoders for H.264, HEVC, VP8, VP9, AV1, MPEG-2, ProRes
+/// and Motion JPEG. [`with_decoder`](Self::with_decoder) picks one of the two
 /// instead, and [`decoder`](Self::decoder) says which one decodes.
 ///
 /// Feed it access units, VP8 and VP9 frames as WebM holds them or AV1
@@ -580,7 +581,7 @@ impl DecodedFrame {
 impl VideoDecoder {
     /// A decoder for `codec` on `device`, which needs
     /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`: the GPU's, or the CPU's where the
-    /// GPU has none, and for ProRes the CPU's. Share the device between
+    /// GPU has none, and for ProRes and Motion JPEG the CPU's. Share the device between
     /// threads only with its multithread protection on. Interlaced H.264,
     /// MPEG-2 and ProRes come out deinterlaced unless
     /// [`set_deinterlace`](Self::set_deinterlace) says otherwise. The same as
@@ -628,6 +629,7 @@ impl VideoDecoder {
             VideoCodec::Vp8 => Engine::new(device, &D3D11_DECODER_PROFILE_VP8_VLD, "VP8")?,
             VideoCodec::Mpeg2 => Engine::new(device, &D3D11_DECODER_PROFILE_MPEG2and1_VLD, "MPEG-1 and MPEG-2")?,
             VideoCodec::ProRes => return Err(Error::Unsupported("D3D11 decoding has no ProRes".into())),
+            VideoCodec::Mjpeg => return Err(Error::Unsupported("D3D11 decoding has no Motion JPEG here".into())),
         };
         let accel = Dxva { engine, output: Output::default(), fields: Default::default() };
         let inner = Inner::Gpu { accel, codec: hwdec::Decoder::new(codec)? };
@@ -639,7 +641,8 @@ impl VideoDecoder {
     /// (profiles 0 to 3, 4:4:4 and 4:2:2 brought to 4:2:0), AV1 (profiles 0
     /// to 2, 8 to 12-bit, monochrome, 4:4:4 and 4:2:2 brought to 4:2:0, film
     /// grain applied), MPEG-1/MPEG-2 (4:2:0 and 4:2:2, shown as 4:2:0),
-    /// ProRes (every profile, as 10-bit 4:2:0) and HEVC (Main, Main 10 and
+    /// ProRes (every profile, as 10-bit 4:2:0), Motion JPEG (4:2:0, 4:2:2
+    /// and 4:4:4, two-field frames woven, shown as 4:2:0) and HEVC (Main, Main 10 and
     /// the range extensions' profiles: 4:0:0 to 4:4:4 and up to 16 bits,
     /// brought to 4:2:0). Its pictures are in memory and copied to NV12 or
     /// P010 textures on `device`.
@@ -683,8 +686,9 @@ impl VideoDecoder {
     /// or `hvcC`): its parameter sets, and from then on access units come
     /// with length prefixes instead of start codes. From an `av1C` the
     /// sequence header is taken, and for MPEG-2 the record is the sequence
-    /// header the container keeps apart. VP8, VP9 and ProRes need none;
-    /// their records are ignored.
+    /// header the container keeps apart; for Motion JPEG it is the field
+    /// order the demuxer's track gives. VP8, VP9 and ProRes need none; their
+    /// records are ignored.
     pub fn configure(&mut self, record: &[u8]) -> Result<()> {
         self.record = record.to_vec();
         let result = match &mut self.inner {

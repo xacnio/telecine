@@ -89,22 +89,31 @@ fn tracks_element(tracks: &[TrackInfo]) -> Result<Vec<u8>> {
                     b"mp2v" => "V_MPEG2",
                     // The profile's code as the private data.
                     code if crate::prores::is_prores(code) => "V_PRORES",
+                    // The field order as the configuration, kept in the video element.
+                    b"jpeg" => "V_MJPEG",
                     _ => return Err(Error::Unsupported("a video codec Matroska output can't carry".into())),
                 };
                 text(&mut entry, 0x86, codec);
                 // VP8 and VP9 need no private data; their `vpcC` isn't Matroska's.
-                if !matches!(fourcc, b"vp08" | b"vp09") {
+                if !matches!(fourcc, b"vp08" | b"vp09" | b"jpeg") {
                     element(&mut entry, 0x63A2, &track.config);
                 }
                 let mut video = Vec::new();
                 uint(&mut video, 0xB0, *width as u64);
                 uint(&mut video, 0xBA, *height as u64);
-                // BT.709, limited range.
+                let jpeg = fourcc == b"jpeg";
+                match track.config.as_slice() {
+                    crate::mjpeg::TOP_FIRST if jpeg => uint(&mut video, 0x9D, 1),
+                    crate::mjpeg::BOTTOM_FIRST if jpeg => uint(&mut video, 0x9D, 6),
+                    _ => {}
+                }
+                // BT.709, limited range; JPEG's full-range BT.601 YCbCr.
                 let mut colour = Vec::new();
-                uint(&mut colour, 0x55B1, 1);
-                uint(&mut colour, 0x55B9, 1);
-                uint(&mut colour, 0x55BA, 1);
-                uint(&mut colour, 0x55BB, 1);
+                let (matrix, range, unsaid) = if jpeg { (6, 2, 2) } else { (1, 1, 1) };
+                uint(&mut colour, 0x55B1, matrix);
+                uint(&mut colour, 0x55B9, range);
+                uint(&mut colour, 0x55BA, unsaid);
+                uint(&mut colour, 0x55BB, unsaid);
                 element(&mut video, 0x55B0, &colour);
                 element(&mut entry, 0xE0, &video);
             }

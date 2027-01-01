@@ -75,7 +75,12 @@ fn kind(codec: VideoCodec, nal: &[u8]) -> Kind {
             35 => Kind::Delimiter,
             _ => Kind::Other,
         },
-        VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes => Kind::Other,
+        VideoCodec::Av1
+        | VideoCodec::Vp9
+        | VideoCodec::Vp8
+        | VideoCodec::Mpeg2
+        | VideoCodec::ProRes
+        | VideoCodec::Mjpeg => Kind::Other,
     }
 }
 
@@ -87,8 +92,8 @@ pub(crate) fn to_sample(codec: VideoCodec, data: &[u8], sets: &mut ParameterSets
     if codec == VideoCodec::Av1 {
         return av1_sample(data, sets, out);
     }
-    // VP8, VP9, MPEG-2 and ProRes frames are their own samples.
-    if matches!(codec, VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes) {
+    // VP8, VP9, MPEG-2, ProRes and Motion JPEG frames are their own samples.
+    if matches!(codec, VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes | VideoCodec::Mjpeg) {
         return out.extend_from_slice(data);
     }
     for nal in nal_units(data) {

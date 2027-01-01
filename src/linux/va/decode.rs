@@ -80,6 +80,7 @@ fn name(codec: VideoCodec) -> &'static str {
         VideoCodec::Vp8 => "VP8",
         VideoCodec::Mpeg2 => "MPEG-2",
         VideoCodec::ProRes => "ProRes",
+        VideoCodec::Mjpeg => "Motion JPEG",
     }
 }
 

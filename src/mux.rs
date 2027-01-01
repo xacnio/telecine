@@ -304,6 +304,8 @@ impl Writer<'_> {
             VideoCodec::Mpeg2 => crate::mpeg2::sequence_headers(key).or(given),
             // The profile's code, which names the sample entry.
             VideoCodec::ProRes => given.filter(|c| crate::prores::is_prores(c)),
+            // The field order, if the source gave it.
+            VideoCodec::Mjpeg => Some(given.unwrap_or_default()),
         }
         .ok_or(Error::Unsupported("the first keyframe had no parameter sets".into()))?;
 
@@ -358,6 +360,7 @@ impl Writer<'_> {
             VideoCodec::Vp8 => b"vp08",
             VideoCodec::Mpeg2 => b"mp4v",
             VideoCodec::ProRes => config.as_chunks().0.first().unwrap_or(b"apcn"),
+            VideoCodec::Mjpeg => b"jpeg",
         });
         b.zeros(6);
         b.u16(1);
@@ -375,6 +378,18 @@ impl Writer<'_> {
             // MPEG-1 or MPEG-2 Main video, as a visual stream.
             let object = if crate::mpeg2::is_mpeg1(&config) { 0x6a } else { 0x61 };
             esds(&mut b, object, 0x11, 0, Some(&config));
+        } else if cfg.codec == VideoCodec::Mjpeg {
+            // Two fields a frame, in the order given.
+            let detail = match config.as_slice() {
+                crate::mjpeg::TOP_FIRST => Some(1),
+                crate::mjpeg::BOTTOM_FIRST => Some(6),
+                _ => None,
+            };
+            if let Some(detail) = detail {
+                let fiel = b.open(b"fiel");
+                b.raw(&[2, detail]);
+                b.close(fiel);
+            }
         } else if cfg.codec != VideoCodec::ProRes {
             let decoder = b.open(match cfg.codec {
                 VideoCodec::H264 => b"avcC",
@@ -385,13 +400,20 @@ impl Writer<'_> {
             b.raw(&config);
             b.close(decoder);
         }
-        // BT.709, limited range.
+        // BT.709, limited range; JPEG's full-range BT.601 YCbCr.
         let colr = b.open(b"colr");
         b.raw(b"nclx");
-        b.u16(1);
-        b.u16(1);
-        b.u16(1);
-        b.u8(0);
+        if cfg.codec == VideoCodec::Mjpeg {
+            b.u16(2);
+            b.u16(2);
+            b.u16(6);
+            b.u8(0x80);
+        } else {
+            b.u16(1);
+            b.u16(1);
+            b.u16(1);
+            b.u8(0);
+        }
         b.close(colr);
         b.close(entry);
         b.close(stsd);

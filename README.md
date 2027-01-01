@@ -20,7 +20,7 @@ lists every gap.
 - **Editing and export**: cut, crop, scale, watermark, join, repair, thumbnails, GIFs.
 - **Video decoding**: H.264, HEVC, VP9 and AV1 on the GPU (D3D11, NVDEC, VA-API, VideoToolbox),
   MPEG-2 and VP8 too on D3D11 and VA-API (and MPEG-1 on D3D11, MPEG-2 on VideoToolbox), and on the CPU: H.264 (Extended to High 4:4:4, 10-bit and interlaced included), HEVC (range extensions included),
-  VP8, VP9, AV1, MPEG-1, MPEG-2 and ProRes with decoders of its own.
+  VP8, VP9, AV1, MPEG-1, MPEG-2, ProRes and Motion JPEG with decoders of its own.
 - **Pictures**: open and save JPEG, PNG, WebP, JPEG XL, HEIC, AVIF, TIFF and more, with codecs of its own
   for most; animated GIF, WebP, APNG and JPEG XL, and converting between them.
 - **Playback**: read, decode and play files and live streams (HLS, DASH).
@@ -71,7 +71,7 @@ codec. Without one, or without VA-API, they need the `x264`, `x265` or
   12 megapixels on 16 threads, several times SVT-AV1's time.
 - ASF files (WMV, WMA) aren't read: the format's specification may not be
   used for open-source code. Neither are video codecs the crate doesn't
-  decode (MJPEG, MPEG-4 Part 2, VC-1, WMV, H.263 and VP6 in FLV) nor Speex and
+  decode (MPEG-4 Part 2, VC-1, WMV, H.263 and VP6 in FLV) nor Speex and
   Nellymoser sound in FLV. Windows' export and media tools hand these to
   Media Foundation.
 - Under Wayland, where the compositor draws no title bar (xdg-decoration;
@@ -130,11 +130,11 @@ codec. Without one, or without VA-API, they need the `x264`, `x265` or
   and monochrome, 8 to 12 bits), shown as 4:2:0; large scale tile streams
   aren't read. Tiles decode on threads of their own and the filters run by
   rows beside them, so a stream of one tile uses few threads.
-- Video codecs other than H.264, HEVC, VP8, VP9, AV1, MPEG-1, MPEG-2 and
-  ProRes (MPEG-4 Part 2, VC-1 and others) are not decoded; VP8 is decoded
-  on the GPU by D3D11 and VA-API only, not by NVDEC or VideoToolbox. MPEG-1
-  and MPEG-2 are decoded 8-bit 4:2:0 and 4:2:2 (no scalable streams, no
-  4:4:4), on the GPU 4:2:0 only: MPEG-1 by D3D11, MPEG-2 by D3D11, VA-API
+- Video codecs other than H.264, HEVC, VP8, VP9, AV1, MPEG-1, MPEG-2, ProRes
+  and Motion JPEG (MPEG-4 Part 2, VC-1 and others) are not decoded; VP8 is
+  decoded on the GPU by D3D11 and VA-API only, not by NVDEC or VideoToolbox.
+  MPEG-1 and MPEG-2 are decoded 8-bit 4:2:0 and 4:2:2 (no scalable streams,
+  no 4:4:4), on the GPU 4:2:0 only: MPEG-1 by D3D11, MPEG-2 by D3D11, VA-API
   and VideoToolbox (progressive sequences only there), not by NVDEC. A
   stream that turns 4:2:2 after its first pictures stops on the GPU. They
   are not encoded; `PacketRecorder` copies them.
@@ -144,6 +144,14 @@ codec. Without one, or without VA-API, they need the `x264`, `x265` or
   included, into MOV and Matroska only (not MP4, MPEG-TS, WebM or RTMP).
   Samples can be one level apart from other decoders', as
   RDD 36 leaves the exact IDCT open.
+- Motion JPEG is decoded on the CPU only (no GPU's JPEG decoder is used):
+  baseline and progressive Huffman-coded 8-bit frames, grey or YCbCr (not
+  RGB or CMYK; no lossless, arithmetic-coded or 12-bit JPEG), shown as
+  full-range 8-bit 4:2:0. Frames of two fields are woven in the field order
+  MOV's `fiel` or Matroska's `FieldOrder` gives, bottom field first when
+  the file doesn't say (AVI's `vprp` isn't read), then deinterlaced. It is
+  not encoded; `PacketRecorder` copies it into MOV and Matroska only, format
+  B frames made into plain JPEG.
 - The VP9 encoder writes profile 0 only (8-bit 4:2:0): no 10-bit or 4:4:4
   (no recording or export pipeline hands it 10-bit pictures). Blocks go from
   64x64 down to 8x8 (no 4x4 or other sub-8x8 blocks), without compound
@@ -308,7 +316,7 @@ display order with their colour information (BT.601, BT.709, BT.2020, PQ, HLG):
 
 | System | Tried in turn | Pictures come as |
 |---|---|---|
-| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP8, VP9, MPEG-1, MPEG-2; then the CPU (H.264, HEVC, VP8, VP9, AV1, MPEG-1, MPEG-2, ProRes) | The GPU's as NV12 or P010 textures, nothing copied from the GPU; the CPU's as NV12 or P010 in memory, and as textures unless turned off |
+| Windows | D3D11 video decoding on your own device: H.264, HEVC and AV1 (10-bit included), VP8, VP9, MPEG-1, MPEG-2; then the CPU (H.264, HEVC, VP8, VP9, AV1, MPEG-1, MPEG-2, ProRes, Motion JPEG) | The GPU's as NV12 or P010 textures, nothing copied from the GPU; the CPU's as NV12 or P010 in memory, and as textures unless turned off |
 | Linux | NVDEC (H.264, HEVC, VP9, AV1), VA-API (H.264, HEVC, VP8, VP9, MPEG-2), the CPU | NV12 or P010 in memory |
 | macOS | VideoToolbox (H.264, HEVC, VP9 on macOS 11, AV1 where the Mac has it, progressive MPEG-2), the CPU | NV12 or P010 in memory |
 
@@ -338,8 +346,12 @@ superres, scaled references and film grain; bit-exact on libaom's test
 vectors; 45 to 65 frames a second for 1080p on one core, about 80 on 16),
 and ProRes (422 Proxy, LT, standard and HQ, 4444 and 4444 XQ, progressive
 and interlaced; within one level of a reference decoder, about 50 frames a
-second of 1080p 422 HQ on one core and 300 on eight). Interlaced H.264,
-MPEG-2 and ProRes frames come deinterlaced, MPEG-2 the GPU decoded too (on
+second of 1080p 422 HQ on one core and 300 on eight), and Motion JPEG (in
+AVI, MOV as `jpeg`, `mjpa` or `mjpb`, MP4 and Matroska; 4:2:0, 4:2:2 and
+4:4:4 brought to 4:2:0, two-field frames, the annex K Huffman tables for
+frames without their own; within one level of a reference decoder, about
+150 frames a second of 1080p 4:2:2 on 16 threads). Interlaced H.264,
+MPEG-2 and ProRes frames and Motion JPEG's field pairs come deinterlaced, MPEG-2 the GPU decoded too (on
 the CPU, after a copy), unless
 `set_deinterlace(false)` asks for the woven fields, which `DecodedFrame` then
 marks. None of these needs a decoder library of the system. On
@@ -365,7 +377,7 @@ into scaled BGRA, HDR tone mapped to SDR, the CPU's straight from memory.
 | Type | What it does |
 |---|---|
 | `Demuxer` | Reads packets as they arrive (HLS, DASH, live), from any `Read`, or from a file or ranged reader with seeking |
-| `VideoDecoder` | Decodes H.264, HEVC (10-bit and HDR10/HLG included), VP8, VP9, AV1, MPEG-1, MPEG-2 and ProRes; see [Video decoding](#video-decoding) |
+| `VideoDecoder` | Decodes H.264, HEVC (10-bit and HDR10/HLG included), VP8, VP9, AV1, MPEG-1, MPEG-2, ProRes and Motion JPEG; see [Video decoding](#video-decoding) |
 | `FrameReader` | Turns decoded frames into scaled BGRA for previews, tone mapping HDR to SDR |
 | `AudioDecoder` | Turns AAC (LC, HE-AAC and HE-AAC v2 with parametric stereo), MP3 and MP2, Opus, Vorbis, FLAC, ALAC (Apple Lossless, from MP4, MOV and Matroska), AC-3 and E-AC-3 (up to 7.1, with spectral extension and the adaptive hybrid transform), the DTS core (up to 6.1, and only streams without prediction or vector coding; see [What's missing](#whats-missing)) and PCM into f32 PCM at the rate and channel count you ask for, with decoders of its own on every system. HE-AAC and parametric stereo match the ISO conformance references to the limit of their 24-bit samples |
 | `save_audio` | Saves a track as WAV, FLAC, AAC or MP3; a track already in the target codec is copied. FLAC encoded from a lossy, float or deeper than 16-bit track is 24-bit, from 16-bit samples 16-bit |
@@ -393,7 +405,7 @@ into scaled BGRA, HDR tone mapped to SDR, the CPU's straight from memory.
 | AC-3, E-AC-3 | Yes | No |
 | DTS (16 or 14-bit words, DTS-HD files, in WAV) | Yes | No |
 | Ogg | Yes: Opus, Vorbis, FLAC | No |
-| AVI (OpenDML included) | Yes: H.264, HEVC, MPEG-1, MPEG-2, VP8, VP9, AV1, ProRes; PCM, MP3, MP2, AAC, AC-3, E-AC-3, DTS | No |
+| AVI (OpenDML included) | Yes: H.264, HEVC, MPEG-1, MPEG-2, VP8, VP9, AV1, ProRes, Motion JPEG; PCM, MP3, MP2, AAC, AC-3, E-AC-3, DTS | No |
 | FLV | Yes: H.264, AAC, MP3, PCM, and Enhanced RTMP's HEVC, AV1, VP9, VP8, Opus, FLAC, AC-3, E-AC-3 and multitrack | Over RTMP only, not as a file |
 
 Text subtitle tracks are read from Matroska (SubRip, ASS, WebVTT) and from MP4
@@ -460,7 +472,7 @@ count.
   PipeWire's PulseAudio server for sound, for recording on Linux.
 - For video decoding on Linux, any of: the NVIDIA driver (libcuda,
   libnvcuvid) or a VA-API driver (libva with iHD, i965 or Mesa). The CPU
-  decodes H.264, HEVC, VP8, VP9, AV1, MPEG-2 and ProRes without any of them.
+  decodes H.264, HEVC, VP8, VP9, AV1, MPEG-2, ProRes and Motion JPEG without any of them.
   HEIC and AVIF pictures use the same decoders.
 - For camera raw pictures on Linux: LibRaw (the libraw23 or libraw20 package).
 - For `telecine play` on Linux: a Wayland compositor with xdg-shell (used

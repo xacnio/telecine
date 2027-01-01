@@ -118,6 +118,7 @@ impl Nvdec {
             VideoCodec::Vp8 => return Err(Error::Unsupported("NVDEC isn't used for VP8 here".into())),
             VideoCodec::Mpeg2 => return Err(Error::Unsupported("NVDEC isn't used for MPEG-2 here".into())),
             VideoCodec::ProRes => return Err(Error::Unsupported("NVDEC has no ProRes".into())),
+            VideoCodec::Mjpeg => return Err(Error::Unsupported("NVDEC isn't used for Motion JPEG here".into())),
         };
         let device = device.map_or(std::ptr::null_mut(), |d| d.as_raw());
         let (mut session, mut err) = (std::ptr::null_mut(), [0 as c_char; 256]);

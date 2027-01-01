@@ -222,6 +222,7 @@ fn describe(codec: VideoCodec, key: &FormatKey, hdr: &Hdr) -> Result<Cf> {
             }
             VideoCodec::Vp8 => return Err(Error::Unsupported("VideoToolbox isn't used for VP8 here".into())),
             VideoCodec::ProRes => return Err(Error::Unsupported("VideoToolbox isn't used for ProRes here".into())),
+            VideoCodec::Mjpeg => return Err(Error::Unsupported("VideoToolbox isn't used for Motion JPEG here".into())),
             // The sequence headers come with the samples.
             VideoCodec::Mpeg2 => ffi::CMVideoFormatDescriptionCreate(
                 std::ptr::null(),
@@ -420,6 +421,7 @@ impl VtDecoder {
             }
             VideoCodec::Vp8 => return Err(Error::Unsupported("VideoToolbox isn't used for VP8 here".into())),
             VideoCodec::ProRes => return Err(Error::Unsupported("VideoToolbox isn't used for ProRes here".into())),
+            VideoCodec::Mjpeg => return Err(Error::Unsupported("VideoToolbox isn't used for Motion JPEG here".into())),
         };
         Ok(Self {
             codec,

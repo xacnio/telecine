@@ -71,6 +71,7 @@ fn video_codec(fourcc: [u8; 4]) -> Option<VideoCodec> {
         b"VP90" => VideoCodec::Vp9,
         b"AV01" => VideoCodec::Av1,
         b"APCN" | b"APCH" | b"APCS" | b"APCO" | b"AP4H" | b"AP4X" => VideoCodec::ProRes,
+        _ if crate::mjpeg::is_avi_code(&fourcc) => VideoCodec::Mjpeg,
         // MPEG-1 and MPEG-2 by number.
         _ if matches!(u32::from_le_bytes(fourcc), 0x1000_0001 | 0x1000_0002) => VideoCodec::Mpeg2,
         _ => return None,
@@ -161,7 +162,7 @@ fn is_key(codec: VideoCodec, data: &[u8], length_size: usize, indexed: Option<bo
         VideoCodec::Vp9 => crate::vp9::keyframe_size(data).is_some(),
         VideoCodec::Av1 => indexed == Some(true) || av1_sequence_header(data),
         VideoCodec::Mpeg2 => crate::mpeg2::starts_intra(data),
-        VideoCodec::ProRes => true,
+        VideoCodec::ProRes | VideoCodec::Mjpeg => true,
     }
 }
 

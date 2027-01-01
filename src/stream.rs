@@ -93,8 +93,8 @@ impl Stream {
     /// Connects to `url`; a refusal fails here. A connection lost later is tried
     /// again up to `attempts` times.
     pub fn connect(url: &str, codec: VideoCodec, fps: u32, tracks: Vec<usize>, attempts: u32) -> Result<Self> {
-        if codec == VideoCodec::ProRes {
-            return Err(Error::Unsupported("RTMP doesn't carry ProRes".into()));
+        if matches!(codec, VideoCodec::ProRes | VideoCodec::Mjpeg) {
+            return Err(Error::Unsupported(format!("RTMP doesn't carry {codec:?}")));
         }
         let multitrack = tracks.len() > 1;
         let conn = Conn::publish(url, codec, multitrack)?;
@@ -267,13 +267,20 @@ fn video_tag(codec: VideoCodec, key: bool, kind: PacketKind, data: &[u8]) -> Vec
                 }
             }
         }
-        VideoCodec::Hevc | VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes => {
+        VideoCodec::Hevc
+        | VideoCodec::Av1
+        | VideoCodec::Vp9
+        | VideoCodec::Vp8
+        | VideoCodec::Mpeg2
+        | VideoCodec::ProRes
+        | VideoCodec::Mjpeg => {
             let fourcc = match codec {
                 VideoCodec::Hevc => b"hvc1",
                 VideoCodec::Vp9 => b"vp09",
                 VideoCodec::Vp8 => b"vp08",
                 VideoCodec::Mpeg2 => b"mp2v",
                 VideoCodec::ProRes => b"apcn",
+                VideoCodec::Mjpeg => b"jpeg",
                 _ => b"av01",
             };
             let packet: u8 = match kind {
@@ -311,6 +318,7 @@ fn metadata(info: &StreamInfo, audio: &[&AudioTrack]) -> Vec<u8> {
         VideoCodec::Vp8 => u32::from_be_bytes(*b"vp08") as f64,
         VideoCodec::Mpeg2 => u32::from_be_bytes(*b"mp2v") as f64,
         VideoCodec::ProRes => u32::from_be_bytes(*b"apcn") as f64,
+        VideoCodec::Mjpeg => u32::from_be_bytes(*b"jpeg") as f64,
     };
     let mut props = vec![
         ("duration".to_string(), Amf::Number(0.)),

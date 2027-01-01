@@ -23,6 +23,10 @@ pub enum VideoCodec {
     /// ProRes 422 (Proxy, LT, standard, HQ) and 4444 (and XQ): for decoding
     /// only, on the CPU, without the alpha channel. Nothing here encodes it.
     ProRes,
+    /// Motion JPEG: a JPEG picture a frame, or one a field, as AVI, MOV and
+    /// Matroska hold it. For decoding only, on the CPU. Nothing here encodes
+    /// it.
+    Mjpeg,
 }
 
 /// Audio codecs: of recorded tracks, and of tracks read.

@@ -2052,6 +2052,7 @@ impl Mp4 {
                         b"vp09" => VideoCodec::Vp9,
                         b"mp2v" => VideoCodec::Mpeg2,
                         code if crate::prores::is_prores(code) => VideoCodec::ProRes,
+                        code if crate::mjpeg::is_mov_code(code) => VideoCodec::Mjpeg,
                         _ => continue,
                     };
                     let (mut width, mut height) = (width as u32, height as u32);
@@ -2396,7 +2397,12 @@ pub(crate) fn config_units(codec: VideoCodec, record: &[u8]) -> Vec<Vec<u8>> {
                 }
             }
         }
-        VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Mpeg2 | VideoCodec::ProRes => {}
+        VideoCodec::Av1
+        | VideoCodec::Vp9
+        | VideoCodec::Vp8
+        | VideoCodec::Mpeg2
+        | VideoCodec::ProRes
+        | VideoCodec::Mjpeg => {}
     }
     out
 }

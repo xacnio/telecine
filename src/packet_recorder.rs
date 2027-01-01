@@ -179,8 +179,8 @@ impl PacketRecorderBuilder {
 /// Opus, FLAC, Vorbis, ALAC, AC-3, E-AC-3, DTS or PCM, where the container
 /// carries it: [`PacketRecorderBuilder::start`] fails on a track it can't.
 /// MP4 and MOV take AC-3, E-AC-3 and DTS only from an MP4 or MOV source,
-/// whose track holds the configuration they need. ProRes goes into MOV and
-/// Matroska only.
+/// whose track holds the configuration they need. ProRes and Motion JPEG go
+/// into MOV and Matroska only.
 ///
 /// Recording starts at the first video keyframe; times start at 0 there.
 /// Jumps in the source's clock ([`Packet::discontinuity`]) are closed up, so
@@ -374,8 +374,13 @@ impl PacketRecorder {
     /// The packet's video as the writer takes it: H.264 and HEVC as Annex B
     /// with the track's parameter sets in front of keyframes, MPEG video
     /// with its sequence header in front of them, ProRes frames with their
-    /// size and `icpf` in front, which Matroska leaves out.
+    /// size and `icpf` in front, which Matroska leaves out, and Motion JPEG
+    /// of QuickTime's format B as plain JPEG.
     fn annex_b(&self, packet: &Packet, out: &mut Vec<u8>) {
+        if self.codec == VideoCodec::Mjpeg {
+            out.extend_from_slice(&crate::mjpeg::plain(&packet.data));
+            return;
+        }
         if self.codec == VideoCodec::ProRes && packet.data.get(4..8) != Some(b"icpf") {
             out.extend_from_slice(&(packet.data.len() as u32 + 8).to_be_bytes());
             out.extend_from_slice(b"icpf");
