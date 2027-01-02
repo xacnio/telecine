@@ -136,9 +136,11 @@ none.
   VP8 or VP9 with Opus or Vorbis. Other pairs fail before anything is
   written. Big-endian PCM from MOV comes out little endian, 20-bit SMPTE 302M
   as 24-bit.
-- Chapters aren't kept, and MPEG-TS gets no file tags. A copied join fills a
-  file's missing sound with silence only for AAC and Opus; with other codecs
-  the sound after it plays early by that much.
+- A copied join fills a file's missing sound with silence only for AAC and
+  Opus; with other codecs the sound after it plays early by that much. Join
+  and split drop subtitles and chapters. MPEG-TS and HLS carry no subtitles,
+  HLS no chapters; MP4 chapters are written only as a `chpl` list, and
+  WebVTT cue settings are dropped.
 
 ## Features in detail
 
@@ -232,6 +234,15 @@ every system.
 - File tags (title and the rest) are kept, changed or stripped in MP4, MOV,
   Matroska and WebM; MP4 and MOV files put their index first, ready for the
   web.
+- Subtitle tracks: kept when copying or converting, added from SRT, WebVTT
+  or ASS files with a language and default or forced flags, and saved back
+  out as files. Matroska takes every kind, picture subtitles included; MP4
+  and MOV take text as timed text; WebM takes WebVTT.
+- Chapters are kept, cut to the range and moved with speed, reverse and
+  loops, or set from a text file, in MP4, MOV, Matroska and WebM. MPEG-TS
+  gets the title as its service name.
+- HLS output: a playlist with MPEG-TS or fragmented MP4 segments cut at
+  keyframes, by copy or encoding.
 - Repair and probe.
 - Thumbnails, contact sheets, animated GIFs or WebPs and audio waveforms.
 - Frames saved as numbered pictures, all of them or one every N seconds.
@@ -469,6 +480,9 @@ telecine split long.mp4 --every 10:00       # long-001.mp4, ...; or --at 5:00,12
 telecine detect clip.mp4 --json             # silences, black stretches and scene changes
 telecine convert talk.mp4 clean.mp4 --trim-silence --normalize   # peak at -1 dBFS; --loudness -14 for EBU R128
 telecine convert clip.mp4 tagged.mp4 --copy --title "Trip" --metadata artist=Me
+telecine convert film.mp4 film.mkv --copy --add-sub film.tr.srt:tur:default --chapters chapters.txt
+telecine convert film.mkv film.srt --sub-track 2   # or .vtt, .ass
+telecine convert clip.mp4 hls/stream.m3u8 --copy --hls-time 4   # --hls-fmp4 for MP4 segments
 telecine thumbnail clip.mp4 cover.jpg -t 1:05     # or --sheet 4x4 for a contact sheet
 telecine frames clip.mp4 out/frame-%04d.png --every 1   # or --fps 2, --format jpg
 telecine slideshow cover.jpg --sound song.mp3 -o song.mp4   # or pictures with --duration 3
