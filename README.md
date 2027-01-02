@@ -454,7 +454,7 @@ telecine convert film.mkv sound.flac --audio-track 2   # or .wav, .aac or .mp3; 
 telecine convert game.mp4 edit.mp4 --speed 2 --fps 60 --fade-in 1 --fade-out 2 --flip horizontal
 telecine convert game.mp4 short.mp4 --fit 1080x1920 --fit-mode crop   # vertical; pad adds bars instead
 telecine convert film.mkv clean.mp4 --crop auto --saturation 1.2 --contrast 1.1   # or --grayscale
-telecine convert clip.mp4 boomerang.mp4 --reverse --loop 3
+telecine convert clip.mp4 backwards.mp4 --reverse --loop 3   # played backwards three times
 telecine convert game.mp4 voice.mp4 --mix-audio --volume -3dB --channels 1   # game and mic in one track
 telecine convert clip.mp4 music.mp4 --replace-audio song.mp3 --audio-offset 5   # or --add-audio
 telecine convert clip.mp4 silent.mp4 --copy --no-audio   # --no-video keeps the sound alone
