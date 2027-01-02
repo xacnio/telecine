@@ -234,6 +234,10 @@ every system.
   web.
 - Repair and probe.
 - Thumbnails, contact sheets, animated GIFs or WebPs and audio waveforms.
+- Frames saved as numbered pictures, all of them or one every N seconds.
+- Videos from pictures: a cover over a song, lasting as long as the sound,
+  or a slideshow of pictures of any size, fitted with black bars.
+- Cover art read, written and kept in MP4, MOV, Matroska, MP3 and FLAC.
 
 Files are read with the crate's own demuxers and decoders, pictures with
 non-square pixels come out at their display aspect, and sound keeps its place
@@ -435,7 +439,8 @@ cargo run --release --example record -- 10 hevc 60 20000 out.mp4 --window game -
 ## Command line
 
 [`telecine-cli`](crates/telecine-cli) builds a `telecine` program on the
-library, to probe, convert, join, split, detect, repair, record and play files.
+library, to probe, convert, join, split, detect, repair, record and play files
+and to turn videos into pictures and back.
 [Releases](https://github.com/xacnio/telecine/releases) have it built for
 Windows, Linux and macOS (x86_64 and Arm), also with x264 and x265 (`-gpl`,
 x86_64 only, under the GPL); `cargo binstall telecine-cli` fetches those, and
@@ -465,6 +470,9 @@ telecine detect clip.mp4 --json             # silences, black stretches and scen
 telecine convert talk.mp4 clean.mp4 --trim-silence --normalize   # peak at -1 dBFS; --loudness -14 for EBU R128
 telecine convert clip.mp4 tagged.mp4 --copy --title "Trip" --metadata artist=Me
 telecine thumbnail clip.mp4 cover.jpg -t 1:05     # or --sheet 4x4 for a contact sheet
+telecine frames clip.mp4 out/frame-%04d.png --every 1   # or --fps 2, --format jpg
+telecine slideshow cover.jpg --sound song.mp3 -o song.mp4   # or pictures with --duration 3
+telecine cover song.mp3 art.jpg             # convert --cover art.jpg puts one in
 telecine convert photo.heic photo.jpg --quality 85 --height 1080
 telecine gif clip.mp4 moment.gif -s 12 -e 16 --width 480 --fps 15   # or moment.webp
 telecine convert moment.gif moment.webp     # animated; --quality 100 is lossless
