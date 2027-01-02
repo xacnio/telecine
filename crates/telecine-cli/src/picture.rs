@@ -181,7 +181,7 @@ pub fn thumbnail(args: ThumbnailArgs) -> Result<()> {
 
 pub fn gif(args: GifArgs) -> Result<()> {
     let range = (args.start.is_some() || args.end.is_some())
-        .then(|| args.start.unwrap_or_default()..args.end.unwrap_or(Duration::from_secs(1 << 40)));
+        .then(|| args.start.unwrap_or_default()..args.end.unwrap_or(Duration::from_secs(1 << 30)));
     telecine::media::animation(&args.input, range, args.width, args.fps, &args.output)?;
     let bytes = std::fs::metadata(&args.output).map(|m| m.len()).unwrap_or(0);
     eprintln!("wrote {}, {:.1} MB", args.output.display(), bytes as f64 / 1e6);
