@@ -136,9 +136,9 @@ none.
   VP8 or VP9 with Opus or Vorbis. Other pairs fail before anything is
   written. Big-endian PCM from MOV comes out little endian, 20-bit SMPTE 302M
   as 24-bit.
-- A copied join fills a file's missing sound with silence only for AAC and
-  Opus; with other codecs the sound after it plays early by that much. Join
-  and split drop subtitles and chapters. MPEG-TS and HLS carry no subtitles,
+- A copied join fills a file's missing sound with silence only for AAC,
+  MP3 and Opus; with other codecs the sound after it plays early by that
+  much. Join and split drop subtitles and chapters. MPEG-TS and HLS carry no subtitles,
   HLS no chapters; MP4 chapters are written only as a `chpl` list, and
   WebVTT cue settings are dropped.
 
@@ -227,7 +227,7 @@ every system.
   millisecond of common tools; `split` can cut at them.
 - Cuts copied without encoding that still start on the exact frame.
 - Join files: copied when their tracks match, with times running on from one
-  file to the next; otherwise encoded again into one size, with black bars
+  file to the next and sound in sync at every seam; otherwise encoded again into one size, with black bars
   and silence where a file has no sound.
 - Split at keyframes without encoding, every N seconds, at given times, by
   size, or at scene changes or silences.
