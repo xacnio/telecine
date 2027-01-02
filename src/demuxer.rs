@@ -2125,8 +2125,11 @@ impl Mp4 {
                 _ => 0,
             };
             self.table.extend(sample_table(&trak[8..], info.id, frame));
+            // Empty edits first start the track that late.
+            let scale = movie_timescale(body).unwrap_or(info.timescale);
+            let lead = (info.lead as u128 * info.timescale as u128 / scale.max(1) as u128) as i64;
             // Audio the edit list leaves out is the encoder's priming and padding.
-            let audio_start = (audio && info.delay > 0).then_some(0);
+            let audio_start = (audio && info.delay > 0).then(|| to_hns(info.lead as i64, scale));
             // The edit counts Layer III's 529 decoder samples, which the
             // decoder leaves out itself.
             let delay = match kind {
@@ -2135,14 +2138,10 @@ impl Mp4 {
                 }
                 _ => info.delay,
             };
-            let audio_end = info
-                .edit
-                .zip(movie_timescale(body))
-                .filter(|_| audio)
-                .map(|(edit, scale)| to_hns(edit as i64, scale));
+            let audio_end = info.edit.filter(|_| audio).map(|edit| to_hns((info.lead + edit) as i64, scale));
             self.tracks.insert(info.id, Mp4Track {
                 timescale: info.timescale,
-                delay: delay as i64,
+                delay: delay as i64 - lead,
                 defaults: defaults.get(&info.id).copied().unwrap_or_default(),
                 next: 0,
                 video,

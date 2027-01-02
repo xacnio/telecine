@@ -38,6 +38,10 @@ pub(crate) struct Fragment {
     pub end: i64,
     /// Starts with a keyframe: a file or a replay may begin here.
     pub key: bool,
+    /// `(track, sample, samples)`: audio samples at the end of a track's
+    /// `sample`th sample here that are encoder padding, for Matroska's
+    /// discard padding.
+    pub padding: Vec<(u32, u32, u32)>,
 }
 
 /// The file format of recordings, replay saves and files started mid-session.
@@ -211,6 +215,16 @@ impl FileSink {
         }
     }
 
+    /// Hides `samples` of encoder padding at the end of audio track `track`
+    /// where the container says so at the end: a regular MP4's edit list.
+    pub fn pad_end(&mut self, track: u32, samples: u64) {
+        if let Self::Mp4(file) = self
+            && samples > 0
+        {
+            file.padding.push((track, samples));
+        }
+    }
+
     pub fn finish(self) -> Result<u64> {
         match self {
             Self::Mp4(file) => file.finish(),
@@ -238,6 +252,8 @@ pub(crate) struct Mp4File {
     end: i64,
     /// Where the `mehd` length goes in the file, and the movie timescale.
     mehd: Option<(u64, u32)>,
+    /// `(track, samples)` of padding the edit lists leave out.
+    padding: Vec<(u32, u64)>,
 }
 
 impl Mp4File {
@@ -254,6 +270,7 @@ impl Mp4File {
             index_track: None,
             end: 0,
             mehd: None,
+            padding: Vec::new(),
         };
         // A fragmented file says its length in an `mehd`, filled in by `finish`;
         // players read it as the length. A regular file gets a new index instead.
@@ -343,10 +360,12 @@ impl Mp4File {
         if !self.container.progressive() {
             return Ok(self.offset);
         }
-        let Self { path, container, out, .. } = self;
+        let Self { path, container, out, padding, .. } = self;
         drop(out);
         let temp = remux_temp(&path);
-        let result = File::open(&path).map_err(Error::from).and_then(|mut src| remux::progressive(&mut src, &temp, container));
+        let result = File::open(&path)
+            .map_err(Error::from)
+            .and_then(|mut src| remux::progressive(&mut src, &temp, container, &padding));
         match result {
             Ok(size) => {
                 std::fs::rename(&temp, &path)?;
@@ -688,6 +707,7 @@ mod tests {
             start: at(start_secs),
             end: at(start_secs + 0.5),
             key,
+            padding: Vec::new(),
         })
     }
 

@@ -231,6 +231,8 @@ impl PacketRecorderBuilder {
             lead: vec![0; self.audio.len()],
             reorder: None,
             audio_starts: self.audio.iter().map(|t| t.audio_start).collect(),
+            audio_ends: self.audio.iter().map(|t| t.audio_end).collect(),
+            decoder_delays: self.audio.iter().map(decoder_delay).collect(),
             trim: self.trim,
             parameter_sets,
             origin: None,
@@ -301,6 +303,12 @@ pub struct PacketRecorder {
     reorder: Option<Reorder>,
     /// Per audio track, where its sound starts, if the source says.
     audio_starts: Vec<Option<i64>>,
+    /// Per audio track, where its sound ends, if the source says: what
+    /// decodes after it is padding the file hides.
+    audio_ends: Vec<Option<i64>>,
+    /// Per audio track, 100 ns its decoder's output starts before the
+    /// sound its packets' times say: samples the decoder drops itself.
+    decoder_delays: Vec<i64>,
     trim: i64,
     /// From the track's `avcC`/`hvcC`, put in front of keyframes.
     parameter_sets: Vec<Vec<u8>>,
@@ -359,7 +367,7 @@ impl PacketRecorder {
             // Audio alone starts at once.
             self.origin = Some(packet.pts);
             for i in 0..self.audio_ids.len() {
-                let samples = self.mp3_priming(i, packet.pts);
+                let samples = self.priming(i, packet.pts);
                 if samples > 0 {
                     self.send(MuxMsg::AudioDelay(i, samples))?;
                 }
@@ -406,10 +414,14 @@ impl PacketRecorder {
         let frames = split(self.sizes[audio].codec, &packet.data);
         let duration = if frames.len() == 1 { packet.duration } else { 0 };
         let mut at = pts;
+        let rate = self.sizes[audio].rate as i64;
+        // Where the sound ends, on the file's timeline as the packets' raw sound.
+        let delay = self.decoder_delays[audio] + self.lead[audio];
+        let stop = self.audio_ends[audio].map(|end| place(end, self.offset) + delay);
         for frame in frames {
             let samples = self.sizes[audio].samples(frame, duration);
             let time = at;
-            at += samples as i64 * HNS_PER_SEC / self.sizes[audio].rate as i64;
+            at += samples as i64 * HNS_PER_SEC / rate;
             let from = self.audio_from[audio];
             // Too early, unless it adds no sound, like Vorbis' first packet.
             if time < from && samples > 0 {
@@ -418,8 +430,9 @@ impl PacketRecorder {
             }
             let time = time.max(from) + self.lead[audio];
             self.last = self.last.max(time);
+            let padding = padding(time, samples, rate as u32, stop);
             let sample = mux::Packet { pts: time, dts: time, key: true, data: frame.to_vec() };
-            self.send(MuxMsg::AudioSized(audio, sample, samples))?;
+            self.send(MuxMsg::AudioSized(audio, sample, samples, padding))?;
         }
         Ok(())
     }
@@ -463,17 +476,29 @@ impl PacketRecorder {
         Ok(())
     }
 
-    /// Samples of MP3 from `origin` on that the file hides, when the source
-    /// tells where the sound starts: the encoder's delay, if the sound
-    /// starts after `origin`, and the decoder's 529 samples, which the
-    /// decoder leaves out and the file's edit or codec delay counts.
+    /// Where track `id`'s sound ends, on the packets' clock: the rest of the
+    /// packet it ends in, and the packets after, are padding the file hides,
+    /// with an MP4 or MOV file's edit list or Matroska's discard padding.
+    /// Taken from the track's [`Track::audio_end`] at the start; set it
+    /// again when the demuxer learns it while reading, and to `None` when
+    /// more of the sound follows, as when files are joined.
+    pub fn set_audio_end(&mut self, id: u32, end: Option<i64>) {
+        if let Some(i) = self.audio_ids.iter().position(|&a| a == id) {
+            self.audio_ends[i] = end;
+        }
+    }
+
+    /// Samples from `origin`, the first packet of audio alone, that the
+    /// file hides; see [`priming`].
+    fn priming(&self, i: usize, origin: i64) -> u32 {
+        priming(self.sizes[i].codec, self.sizes[i].rate, self.audio_starts[i], origin)
+    }
+
+    /// [`priming`] of MP3 alone: the priming of other codecs before the
+    /// first keyframe is hidden as the sound before it.
     fn mp3_priming(&self, i: usize, origin: i64) -> u32 {
-        let rate = self.sizes[i].rate as i128;
-        match self.audio_starts[i] {
-            Some(start) if self.sizes[i].codec == AudioCodec::Mp3 => {
-                let delay = (start - origin).max(0) as i128;
-                ((delay * rate + HNS_PER_SEC as i128 / 2) / HNS_PER_SEC as i128) as u32 + 529
-            }
+        match self.sizes[i].codec {
+            AudioCodec::Mp3 => self.priming(i, origin),
             _ => 0,
         }
     }
@@ -646,12 +671,51 @@ pub(crate) fn copied(track: &Track, name: String) -> Result<AudioTrack> {
         channels: channels.max(1) as u32,
         bitrate: 0,
         config,
-        // The packets' times are where the sound starts, after Opus' pre-skip.
+        // Opus' pre-skip, where the packets' times leave it out. A source
+        // that moves them back by it says where the sound starts instead,
+        // and the sound before that is hidden.
         delay: match (codec, track.config.get(10..12)) {
-            (AudioCodec::Opus, Some(&[low, high])) => u16::from_le_bytes([low, high]) as u32,
+            (AudioCodec::Opus, Some(&[low, high])) if track.audio_start.is_none() => {
+                u16::from_le_bytes([low, high]) as u32
+            }
             _ => 0,
         },
     })
+}
+
+/// Samples from `origin`, where a copy starts, that the file hides when the
+/// source says its sound starts at `start`: the encoder's delay, if the
+/// sound starts after `origin`, and for MP3 the decoder's 529 samples, which
+/// this crate's decoder leaves out and the file's edit or codec delay counts.
+pub(crate) fn priming(codec: AudioCodec, rate: u32, start: Option<i64>, origin: i64) -> u32 {
+    let Some(start) = start else { return 0 };
+    let delay = (start - origin).max(0) as i128 * rate as i128;
+    let samples = ((delay + HNS_PER_SEC as i128 / 2) / HNS_PER_SEC as i128) as u32;
+    samples + if codec == AudioCodec::Mp3 { 529 } else { 0 }
+}
+
+/// Samples at the end of an audio packet of `samples` at `time` (100 ns) that
+/// are padding: past `stop`, where the sound ends.
+pub(crate) fn padding(time: i64, samples: u32, rate: u32, stop: Option<i64>) -> u32 {
+    let Some(stop) = stop else { return 0 };
+    let audible = ((stop - time) as i128 * rate as i128 + HNS_PER_SEC as i128 / 2).div_euclid(HNS_PER_SEC as i128);
+    samples - audible.clamp(0, samples as i128) as u32
+}
+
+/// 100 ns a track's decoder drops at the start of its output that the
+/// packets' times leave out: Layer III's 529 samples, and Opus's pre-skip
+/// where the source doesn't move the packets back by it.
+pub(crate) fn decoder_delay(track: &Track) -> i64 {
+    let TrackKind::Audio { codec, sample_rate, .. } = track.kind else { return 0 };
+    match (codec, track.config.get(10..12)) {
+        (AudioCodec::Mp3, _) if track.mpeg_audio_layer().is_none_or(|l| l == 3) => {
+            529 * HNS_PER_SEC / sample_rate.max(1) as i64
+        }
+        (AudioCodec::Opus, Some(&[low, high])) if track.audio_start.is_none() => {
+            u16::from_le_bytes([low, high]) as i64 * HNS_PER_SEC / 48_000
+        }
+        _ => 0,
+    }
 }
 
 /// The frames of an MPEG audio, AC-3, E-AC-3 or DTS packet; other packets
@@ -879,9 +943,10 @@ mod tests {
     }
 
     /// MP3 copied alone into MP4 and Matroska keeps the LAME tag's gaps: the
-    /// file hides the encoder's delay and the sound starts at 0.
+    /// file hides the encoder's delay and its padding, and the sound starts
+    /// at 0 and ends after 0.3 s.
     #[test]
-    fn mp3_alone_keeps_its_start() {
+    fn mp3_alone_keeps_its_gaps() {
         let dir = crate::join::tests::scratch("mp3-alone");
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/demuxer/testdata/sine_lame.mp3");
         for (name, container) in [("copy.m4a", Container::Mp4), ("copy.mka", Container::Mkv)] {
@@ -894,9 +959,80 @@ mod tests {
             }
             recorder.finish().unwrap();
             let (decoded, first) = crate::test_signals::decode_file(&target);
-            assert_eq!(first, 0, "{name}");
+            assert_eq!((first, decoded.len()), (0, 14_400), "{name}");
             assert_eq!(crate::test_signals::sine_shift(&decoded, 48_000, (440.0, 0.125, 14_400), 150), 0, "{name}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// AAC and MP3 copied from MP4 into MP4 and Matroska, with their video
+    /// and alone, keep where the sound starts and ends: the encoder's
+    /// priming and padding are hidden, 0.92 s of sound stays.
+    #[test]
+    fn copies_hide_priming_and_padding() {
+        let dir = crate::join::tests::scratch("copy-gaps");
+        for source in ["flash_aac.mp4", "flash_mp3.mp4"] {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/demuxer/testdata").join(source);
+            for (name, container, alone) in [
+                ("copy.mp4", Container::Mp4, false),
+                ("copy.mkv", Container::Mkv, false),
+                ("copy.m4a", Container::Mp4, true),
+                ("copy.mka", Container::Mkv, true),
+            ] {
+                let target = dir.join(name);
+                let mut demuxer = open(&source);
+                let tracks = demuxer.tracks().to_vec();
+                let audio = tracks.iter().filter(|t| matches!(t.kind, TrackKind::Audio { .. })).cloned();
+                let builder = match alone {
+                    true => PacketRecorder::audio_builder(audio),
+                    false => PacketRecorder::builder(&tracks[0], audio).fps(25),
+                };
+                let mut recorder = builder.file(&target).container(container).start().unwrap();
+                while let Some(packet) = demuxer.read().unwrap() {
+                    recorder.write(&packet).unwrap();
+                }
+                recorder.finish().unwrap();
+                let (decoded, first) = crate::test_signals::decode_file(&target);
+                // At 0 but for rounding.
+                assert_eq!((first.abs() <= 1, decoded.len()), (true, 44_160), "{} {name}", source.display());
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Sound that starts after the first keyframe starts late in MP4 too,
+    /// whose edit list starts it with an empty edit, as in Matroska.
+    #[test]
+    fn late_sound_keeps_its_start() {
+        let dir = crate::join::tests::scratch("late-sound");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/demuxer/testdata/flash_aac.mp4");
+        let late = HNS_PER_SEC / 10;
+        let mut starts = Vec::new();
+        for (name, container) in [("late.mp4", Container::Mp4), ("late.mkv", Container::Mkv)] {
+            let target = dir.join(name);
+            let mut demuxer = open(&source);
+            let tracks = demuxer.tracks().to_vec();
+            let builder = PacketRecorder::builder(&tracks[0], [tracks[1].clone()]).fps(25);
+            let mut recorder = builder.file(&target).container(container).start().unwrap();
+            let mut kept = None;
+            while let Some(packet) = demuxer.read().unwrap() {
+                if packet.track == tracks[1].id && packet.pts < late {
+                    continue;
+                }
+                if packet.track == tracks[1].id {
+                    kept.get_or_insert(packet.pts);
+                }
+                recorder.write(&packet).unwrap();
+            }
+            recorder.finish().unwrap();
+            let mut written = open(&target);
+            let audio = written.tracks().iter().find(|t| matches!(t.kind, TrackKind::Audio { .. })).unwrap().id;
+            let first = std::iter::from_fn(|| written.read().unwrap()).find(|p| p.track == audio).unwrap().pts;
+            // Matroska keeps milliseconds.
+            assert!((first - kept.unwrap()).abs() <= 5_000, "{name}: {first} against {}", kept.unwrap());
+            starts.push(first);
+        }
+        assert!((starts[0] - starts[1]).abs() <= 5_000, "{starts:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

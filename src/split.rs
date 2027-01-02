@@ -158,6 +158,7 @@ impl Split {
             origin: None,
             next_time: 0,
             times: self.at.iter().map(|t| (t.as_nanos() / 100) as i64).collect(),
+            audio_ends: Vec::new(),
         };
         writer.next_time = writer.next_cut(-1);
         // Stretches from one keyframe to the next, and sound not yet placed.
@@ -170,6 +171,7 @@ impl Split {
                     if gops.len() >= 2 {
                         let mut gop = gops.pop_front().unwrap();
                         gop.take(&mut sound, Some(gops[0].key));
+                        writer.audio_ends = audio_ends(&demuxer, &audio_ids);
                         writer.gop(gop)?;
                         let first = writer.origin.unwrap_or(0);
                         if !progress(((gops[0].key - first) as f64 / length as f64).clamp(0.0, 1.0)) {
@@ -189,6 +191,8 @@ impl Split {
             }
         }
         if !stopped {
+            // Some files say where the sound ends only near it.
+            writer.audio_ends = audio_ends(&demuxer, &audio_ids);
             while let Some(mut gop) = gops.pop_front() {
                 let end = gops.front().map(|g| g.key);
                 gop.take(&mut sound, end);
@@ -252,6 +256,8 @@ struct Writer<'a> {
     next_time: i64,
     /// `at` in 100 ns.
     times: Vec<i64>,
+    /// Where each audio track's sound ends, as far as the source said yet.
+    audio_ends: Vec<(u32, Option<i64>)>,
 }
 
 impl Writer<'_> {
@@ -299,6 +305,9 @@ impl Writer<'_> {
         }
         let frame = HNS_PER_SEC / self.fps as i64;
         let recorder = self.recorder.as_mut().unwrap();
+        for &(track, end) in &self.audio_ends {
+            recorder.set_audio_end(track, end);
+        }
         let part = self.written.last_mut().unwrap();
         for packet in &gop.packets {
             recorder.write(packet)?;
@@ -321,6 +330,11 @@ impl Writer<'_> {
         }
         Ok(())
     }
+}
+
+/// Where the tracks `ids` of `demuxer` end their sound, as far as it knows.
+fn audio_ends<R: std::io::Read>(demuxer: &crate::Demuxer<R>, ids: &[u32]) -> Vec<(u32, Option<i64>)> {
+    ids.iter().map(|&id| (id, demuxer.tracks().iter().find(|t| t.id == id).and_then(|t| t.audio_end))).collect()
 }
 
 fn hns(value: i64) -> Duration {

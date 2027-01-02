@@ -451,6 +451,12 @@ impl Sound {
             && container.carries(&described).is_ok()
         {
             described.name = name;
+            // Priming before where the sound starts, hidden.
+            let mut demuxer = open_demuxer(&self.path)?;
+            let first = std::iter::from_fn(|| demuxer.read().ok().flatten()).find(|p| p.track == self.track.id);
+            let first = first.map_or(0, |p| p.pts);
+            let rate = described.sample_rate;
+            described.delay += crate::packet_recorder::priming(codec, rate, self.track.audio_start, first);
             return Ok(SoundPlan::Copy { sound: self, described, length, thread: None });
         }
         let usual = if container == Container::WebM { AudioCodec::Opus } else { AudioCodec::Aac };
@@ -505,28 +511,41 @@ impl SoundPlan {
 }
 
 /// Copies the packets of `track` of `path` as audio track 0, timed from
-/// the first, up to `length` (100 ns).
+/// the first, up to `length` (100 ns) after the priming the file hides. The
+/// rest of the packet that reaches past it, or past where the sound ends,
+/// is padding the file hides too.
 fn copy_sound(path: &Path, track: &Track, described: &AudioTrack, length: i64, mux: &SyncSender<MuxMsg>) -> Result<()> {
-    use crate::packet_recorder::{split, Sizes};
+    use crate::packet_recorder::{decoder_delay, split, Sizes};
     let mut demuxer = open_demuxer(path)?;
     let mut sizes = Sizes::new(described);
     let rate = described.sample_rate.max(1) as i64;
+    let hns = HNS_PER_SEC as i128;
+    let to_samples = |t: i64| (t as i128 * rate as i128 + hns / 2).div_euclid(hns) as i64;
     let mut at = 0i64;
+    let mut first = None;
     while let Some(packet) = demuxer.read()? {
         if packet.track != track.id {
             continue;
         }
+        // In samples from the first packet, as the file has them.
+        let first = *first.get_or_insert(packet.pts);
+        let mut stop = to_samples(length) + described.delay as i64;
+        if let Some(end) = demuxer.tracks().iter().find(|t| t.id == track.id).and_then(|t| t.audio_end) {
+            stop = stop.min(to_samples(end + decoder_delay(track) - first));
+        }
         let pieces = split(described.codec, &packet.data);
         let count = pieces.len().max(1) as i64;
         for piece in pieces {
-            let pts = at * HNS_PER_SEC / rate;
-            if pts >= length {
+            if at >= stop {
                 return Ok(());
             }
+            let pts = at * HNS_PER_SEC / rate;
             let samples = sizes.samples(piece, packet.duration / count);
+            let padding = (at + samples as i64 - stop).clamp(0, samples as i64) as u32;
             at += samples as i64;
             let packet = Packet { pts, dts: pts, key: true, data: piece.to_vec() };
-            mux.send(MuxMsg::AudioSized(0, packet, samples)).map_err(|_| Error::Stopped("the file writer"))?;
+            let message = MuxMsg::AudioSized(0, packet, samples, padding);
+            mux.send(message).map_err(|_| Error::Stopped("the file writer"))?;
         }
     }
     Ok(())

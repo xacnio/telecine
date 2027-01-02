@@ -219,10 +219,12 @@ impl SoundEncoder {
                 pcm.drain(..used);
             }
             #[cfg(feature = "opus")]
-            Backend::Opus { encoder, pending, .. } => {
+            Backend::Opus { encoder, pending, lookahead } => {
+                // At the end, the encoder's lookahead it still holds too.
                 let size = OPUS_FRAME * channels;
-                if end && !pending.is_empty() {
-                    pending.resize(pending.len().div_ceil(size) * size, 0.0);
+                if end && self.start.is_some() {
+                    let more = *lookahead as usize * channels;
+                    pending.resize((pending.len() + more).div_ceil(size) * size, 0.0);
                 }
                 let mut used = 0;
                 while pending.len() - used >= size {

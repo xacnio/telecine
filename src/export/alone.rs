@@ -71,7 +71,7 @@ impl Export {
         loop {
             match relay_rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(msg) => {
-                    if let MuxMsg::Audio(_, packet) | MuxMsg::AudioSized(_, packet, _) = &msg {
+                    if let MuxMsg::Audio(_, packet) | MuxMsg::AudioSized(_, packet, ..) = &msg {
                         reached = reached.max(packet.pts);
                     }
                     if mux_tx.send(msg).is_err() {

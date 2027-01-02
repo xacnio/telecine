@@ -984,6 +984,13 @@ fn copy(args: Args, stream: bool) -> Result<()> {
                 None => None,
             };
         }
+        // Where the sound ends hides its padding in the last round only.
+        let last_round = round + 1 == rounds;
+        if !last_round {
+            for track in &kept {
+                recorder.set_audio_end(*track, None);
+            }
+        }
         // Times count from the first packet, as players show them.
         let mut origin = sought.map(|_| 0);
         let mut started = start.is_none() || sought.is_some();
@@ -1022,6 +1029,11 @@ fn copy(args: Args, stream: bool) -> Result<()> {
                 if let Some(wait) = due.checked_sub(began.elapsed()) {
                     std::thread::sleep(wait);
                 }
+            }
+            if last_round {
+                // Some files say where the sound ends only near the end.
+                let end = demuxer.tracks().iter().find(|t| t.id == packet.track).and_then(|t| t.audio_end);
+                recorder.set_audio_end(packet.track, end.map(|e| e + shift));
             }
             recorder.write(&packet)?;
             written += kept.contains(&packet.track) as u64;

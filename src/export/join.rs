@@ -400,7 +400,7 @@ fn sound(pieces: &[Piece], track: usize, mut encoder: SoundOut, mux: &SyncSender
         }
     }
     encoder.finish(&mut packets)?;
-    send(&mut packets)
+    encoder.send_last(track, &mut packets, mux)
 }
 
 /// The id of the first video track of `path`.

@@ -30,8 +30,9 @@ pub(crate) struct Packet {
 pub(crate) enum MuxMsg {
     Video(Packet),
     Audio(usize, Packet),
-    /// A packet and its samples per channel, where packets differ in length.
-    AudioSized(usize, Packet, u32),
+    /// A packet and its samples per channel, where packets differ in length,
+    /// and how many of them at its end are padding the file hides.
+    AudioSized(usize, Packet, u32, u32),
     /// More samples the file hides at the start of an audio track; only
     /// before the first video packet.
     AudioDelay(usize, u32),
@@ -92,14 +93,17 @@ struct VideoSample {
 /// Packets of one audio track waiting for their fragment.
 struct AudioQueue {
     rate: u32,
-    /// Packets and their samples per channel.
-    packets: VecDeque<(Packet, u32)>,
+    /// Packets, their samples per channel and the padding at their end.
+    packets: VecDeque<(Packet, u32, u32)>,
     /// Samples queued.
     queued: u64,
     /// Start of the first packet, 100 ns.
     base: Option<i64>,
     /// Samples already written.
     written: u64,
+    /// Padding at the end of the packets so far: that of the last ones,
+    /// which are all padding but the first.
+    padding: u64,
     done: bool,
 }
 
@@ -116,10 +120,12 @@ impl AudioQueue {
         }
     }
 
-    fn push(&mut self, packet: Packet, samples: u32) {
+    fn push(&mut self, packet: Packet, samples: u32, padding: u32) {
         self.base.get_or_insert(packet.pts);
         self.queued += samples as u64;
-        self.packets.push_back((packet, samples));
+        let padding = padding.min(samples);
+        self.padding = if padding == samples { self.padding + padding as u64 } else { padding as u64 };
+        self.packets.push_back((packet, samples, padding));
     }
 
     /// Packets that start before `end`, all of them without one.
@@ -127,7 +133,7 @@ impl AudioQueue {
         let base = self.base?;
         let mut packets = Vec::new();
         let mut taken = 0u64;
-        while let Some(&(_, samples)) = self.packets.front() {
+        while let Some(&(_, samples, _)) = self.packets.front() {
             if let Some(end) = end
                 && self.sample_time(base, self.written + taken) >= end
             {
@@ -151,7 +157,7 @@ struct AudioPart {
     rate: u32,
     /// Decode time of the first packet, in the track's timescale.
     time: u64,
-    packets: Vec<(Packet, u32)>,
+    packets: Vec<(Packet, u32, u32)>,
 }
 
 pub(crate) fn run(mut cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outputs>, stats: &MuxStats) -> Result<()> {
@@ -167,7 +173,7 @@ pub(crate) fn run(mut cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outp
         .iter()
         .map(|t| {
             let rate = t.sample_rate;
-            AudioQueue { rate, packets: VecDeque::new(), queued: 0, base: None, written: 0, done: false }
+            AudioQueue { rate, packets: VecDeque::new(), queued: 0, base: None, written: 0, padding: 0, done: false }
         })
         .collect();
     let mut video_done = false;
@@ -214,9 +220,9 @@ pub(crate) fn run(mut cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outp
                 if boundary.is_some() { next.push(sample) } else { gop.push(sample) }
             }
             MuxMsg::Audio(..) | MuxMsg::AudioSized(..) => {
-                let (track, packet, samples) = match msg {
-                    MuxMsg::AudioSized(track, packet, samples) => (track, packet, samples),
-                    MuxMsg::Audio(track, packet) => (track, packet, cfg.audio.get(track).map_or(0, |t| t.frame)),
+                let (track, packet, samples, padding) = match msg {
+                    MuxMsg::AudioSized(track, packet, samples, padding) => (track, packet, samples, padding),
+                    MuxMsg::Audio(track, packet) => (track, packet, cfg.audio.get(track).map_or(0, |t| t.frame), 0),
                     _ => unreachable!(),
                 };
                 // On the video's shifted timeline, like the file, and early by the
@@ -226,7 +232,7 @@ pub(crate) fn run(mut cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outp
                     writer.outputs.lock().unwrap().stream_audio(track, packet.pts + delay - priming, &packet.data);
                 }
                 if let Some(queue) = audio.get_mut(track) {
-                    queue.push(packet, samples);
+                    queue.push(packet, samples, padding);
                 }
             }
             MuxMsg::AudioDelay(track, samples) => {
@@ -271,7 +277,7 @@ pub(crate) fn run(mut cfg: MuxConfig, rx: Receiver<MuxMsg>, outputs: &Mutex<Outp
         let parts = take_all(&mut audio, None);
         writer.fragment(&gop, end, &parts)?;
     }
-    writer.finish()
+    writer.finish(&audio)
 }
 
 /// Like [`run`] for audio tracks alone, with no video: a fragment about
@@ -283,7 +289,15 @@ pub(crate) fn run_audio(
     stats: &MuxStats,
 ) -> Result<()> {
     let mut writer = Writer { sequence: 0, video_scale: 1000, outputs, stats, audio_only: true };
-    let queue = |rate| AudioQueue { rate, packets: VecDeque::new(), queued: 0, base: None, written: 0, done: false };
+    let queue = |rate| AudioQueue {
+        rate,
+        packets: VecDeque::new(),
+        queued: 0,
+        base: None,
+        written: 0,
+        padding: 0,
+        done: false,
+    };
     let mut audio: Vec<AudioQueue> = cfg.audio.iter().map(|t| queue(t.sample_rate)).collect();
     let mut started = false;
     let mut boundary = HNS_PER_SEC;
@@ -295,12 +309,12 @@ pub(crate) fn run_audio(
             MuxMsg::Audio(track, packet) => {
                 let samples = cfg.audio.get(track).map_or(0, |t| t.frame);
                 if let Some(queue) = audio.get_mut(track) {
-                    queue.push(packet, samples);
+                    queue.push(packet, samples, 0);
                 }
             }
-            MuxMsg::AudioSized(track, packet, samples) => {
+            MuxMsg::AudioSized(track, packet, samples, padding) => {
                 if let Some(queue) = audio.get_mut(track) {
-                    queue.push(packet, samples);
+                    queue.push(packet, samples, padding);
                 }
             }
             MuxMsg::AudioDelay(track, samples) => {
@@ -337,7 +351,7 @@ pub(crate) fn run_audio(
     let end = audio.iter().map(AudioQueue::end).max().unwrap_or(boundary);
     let parts = take_all(&mut audio, None);
     writer.fragment(&[], end, &parts)?;
-    writer.finish()
+    writer.finish(&audio)
 }
 
 struct Writer<'a> {
@@ -644,6 +658,7 @@ impl Writer<'_> {
         b.u32(self.sequence);
         b.close(mfhd);
         let mut times = Vec::new();
+        let mut padding = Vec::new();
 
         // Where each trun's data offset goes, and the bytes before its data in the mdat.
         let mut offsets: Vec<(usize, usize)> = Vec::new();
@@ -687,13 +702,16 @@ impl Writer<'_> {
             b.u32(part.packets.len() as u32);
             offsets.push((b.data.len(), data_bytes));
             b.u32(0);
-            for (packet, samples) in &part.packets {
+            for (i, (packet, samples, pad)) in part.packets.iter().enumerate() {
                 b.u32(*samples);
                 b.u32(packet.data.len() as u32);
+                if *pad > 0 {
+                    padding.push((part.track, i as u32, *pad));
+                }
             }
             b.close(trun);
             b.close(traf);
-            data_bytes += part.packets.iter().map(|(p, _)| p.data.len()).sum::<usize>();
+            data_bytes += part.packets.iter().map(|(p, ..)| p.data.len()).sum::<usize>();
         }
         b.close(moof);
 
@@ -714,14 +732,14 @@ impl Writer<'_> {
         // Audio alone keeps its timeline from 0, where the recording starts.
         let mut start = if self.audio_only { 0 } else { video.first().map_or(i64::MAX, |s| s.dts) };
         for part in audio {
-            for (packet, _) in &part.packets {
+            for (packet, ..) in &part.packets {
                 data.extend_from_slice(&packet.data);
             }
             audio_samples += part.packets.len() as u64;
             start = start.min((part.time as i128 * HNS_PER_SEC as i128 / part.rate as i128) as i64);
         }
         let key = self.audio_only || video.first().is_some_and(|s| s.key);
-        let fragment = Fragment { data, moof_len, sequence_at, times, start, end, key };
+        let fragment = Fragment { data, moof_len, sequence_at, times, start, end, key, padding };
         let mut outputs = self.outputs.lock().unwrap();
         outputs.fragment(fragment)?;
         self.stats.bytes.store(outputs.file_bytes(), Ordering::Relaxed);
@@ -731,15 +749,19 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Finishes the open file and the stream, if any.
-    fn finish(self) -> Result<()> {
+    /// Finishes the open file and the stream, if any. `audio`'s padding at
+    /// the end of each track is hidden where the file can say so.
+    fn finish(self, audio: &[AudioQueue]) -> Result<()> {
         let stream = self.outputs.lock().unwrap().take_stream();
         if let Some(stream) = stream {
             let stats = stream.finish();
             self.outputs.lock().unwrap().ended_stream = Some(stats);
         }
         let file = self.outputs.lock().unwrap().take_file();
-        if let Some(file) = file {
+        if let Some(mut file) = file {
+            for (i, queue) in audio.iter().enumerate() {
+                file.pad_end(audio_track_id(i), queue.padding);
+            }
             self.stats.bytes.store(file.finish()?, Ordering::Relaxed);
         }
         Ok(())

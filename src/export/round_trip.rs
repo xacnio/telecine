@@ -110,6 +110,9 @@ fn sound(path: &Path) -> Vec<(u32, u16, Vec<f32>)> {
     };
     while let Some(packet) = demuxer.read().unwrap() {
         if let Some(i) = tracks.iter().position(|t| t.id == packet.track) {
+            // Matroska tells where the sound ends only in its last block.
+            let end = demuxer.tracks().iter().find(|t| t.id == packet.track).and_then(|t| t.audio_end);
+            decoders[i].set_audio_end(end);
             decoders[i].decode(&packet.data, packet.pts).unwrap();
         }
         take(&mut decoders);
@@ -217,6 +220,26 @@ fn adds_and_replaces_sound() {
     // Half a second of the added file, then nothing.
     let seconds = replaced.len() as f64 / *channels as f64 / *rate as f64;
     assert!((seconds - 0.5).abs() < 0.03, "{seconds} s");
+}
+
+/// Encoded sound hides the encoder's padding at its end as it does its
+/// priming: AAC, MP3 and Opus last as long as FLAC, in MP4 and Matroska.
+#[test]
+fn encoded_sound_keeps_its_length() {
+    let Some((out, _)) = export("length.mkv", |e| e.no_video()) else { return };
+    let (_, channels, samples) = &sound(&out.0)[0];
+    let (lossless, channels) = (samples.len(), *channels as usize);
+    let mut codecs = vec![AudioCodec::Aac, AudioCodec::Mp3];
+    #[cfg(feature = "opus")]
+    codecs.push(AudioCodec::Opus);
+    for codec in codecs {
+        for name in [format!("length-{codec:?}.mp4"), format!("length-{codec:?}.mkv")] {
+            let Some((out, _)) = export(&name, |e| e.no_video().audio_codec(codec)) else { return };
+            // A copied track keeps the one sample the decoded ones lose at the start.
+            let length = sound(&out.0)[0].2.len();
+            assert!(length.abs_diff(lossless) <= channels, "{name}: {length} against {lossless}");
+        }
+    }
 }
 
 #[test]

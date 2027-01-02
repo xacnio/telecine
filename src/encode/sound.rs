@@ -282,14 +282,15 @@ impl SoundEncoder {
                 let _ = transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
             },
             #[cfg(feature = "opus")]
-            Backend::Opus { pending, .. } => {
-                // The rest, padded with silence to a whole frame.
+            Backend::Opus { pending, lookahead, .. } => {
+                // The rest and the encoder's lookahead, which it still holds,
+                // padded with silence to whole frames.
                 let size = (OPUS_FRAME * self.channels) as usize;
-                if pending.is_empty() {
+                if self.start.is_none() {
                     return Ok(());
                 }
                 let mut tail = std::mem::take(pending);
-                tail.resize(size, 0.0);
+                tail.resize((tail.len() + (*lookahead * self.channels) as usize).div_ceil(size) * size, 0.0);
                 let pts = self.start.unwrap_or(0) + self.emitted as i64 * OPUS_FRAME as i64 * HNS_PER_SEC / self.sample_rate as i64;
                 return self.encode(&tail, pts, out);
             }
@@ -331,13 +332,18 @@ impl SoundEncoder {
                 }
                 let Some(sample) = sample else { continue };
                 let data = copy_out(&sample)?;
-                if data.is_empty() {
-                    continue;
+                // The MP3 encoder's last output holds several frames: a packet each.
+                let frames = match self.codec {
+                    AudioCodec::Mp3 => crate::packet_recorder::split(self.codec, &data),
+                    _ => vec![&data[..]],
+                };
+                for frame in frames.into_iter().filter(|f| !f.is_empty()) {
+                    let start = self.start.unwrap_or(0);
+                    let at = self.emitted as i128 * self.frame as i128 * HNS_PER_SEC as i128 / self.sample_rate as i128;
+                    let pts = start + at as i64;
+                    self.emitted += 1;
+                    out.push(Packet { pts, dts: pts, key: true, data: frame.to_vec() });
                 }
-                let start = self.start.unwrap_or(0);
-                let pts = start + (self.emitted as i128 * self.frame as i128 * HNS_PER_SEC as i128 / self.sample_rate as i128) as i64;
-                self.emitted += 1;
-                out.push(Packet { pts, dts: pts, key: true, data });
             }
         }
     }

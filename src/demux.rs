@@ -220,7 +220,8 @@ fn read_moof(moof: Vec<u8>, timescales: &HashMap<u32, u32>) -> Option<Fragment> 
         }
     }
     let moof_len = moof.len();
-    Some(Fragment { data: moof, moof_len, sequence_at: sequence_at?, times, start, end: end.max(start), key })
+    let (sequence_at, end) = (sequence_at?, end.max(start));
+    Some(Fragment { data: moof, moof_len, sequence_at, times, start, end, key, padding: Vec::new() })
 }
 
 /// One sample of a track run.
@@ -350,6 +351,9 @@ pub(crate) struct TrackInfo {
     pub delay: u64,
     /// How long the one edit presents, in the movie's timescale.
     pub edit: Option<u64>,
+    /// How long empty edits before it present nothing, in the movie's
+    /// timescale: the track starts that late.
+    pub lead: u64,
     /// How PCM samples are stored, where packets need them changed.
     pub pcm: PcmStorage,
 }
@@ -569,22 +573,30 @@ pub(crate) fn track(body: &[u8]) -> Option<TrackInfo> {
     let name = find(body, b"udta")
         .and_then(|udta| find(&udta[8..], b"name"))
         .map(|n| String::from_utf8_lossy(&n[8..]).into_owned());
-    let elst = find(body, b"edts").and_then(|edts| find(&edts[8..], b"elst"));
-    let delay = elst
-        .and_then(|elst| match elst.get(8)? {
-            0 => Some(u32_at(elst, 20)? as i32 as i64),
-            _ => Some(u64::from_be_bytes(elst.get(24..32)?.try_into().ok()?) as i64),
-        })
-        .unwrap_or(0)
-        .max(0) as u64;
-    let edit = elst
-        .filter(|elst| u32_at(elst, 12) == Some(1))
-        .and_then(|elst| match elst.get(8)? {
-            0 => Some(u32_at(elst, 16)? as u64),
-            _ => Some(u64::from_be_bytes(elst.get(16..24)?.try_into().ok()?)),
-        })
-        .filter(|&d| d > 0);
-    Some(TrackInfo { id, timescale, media, config, name, delay, edit, pcm })
+    // Empty edits (media time -1) first, then the edit that presents.
+    let entries = find(body, b"edts").and_then(|edts| find(&edts[8..], b"elst")).map_or_else(Vec::new, |elst| {
+        let long = elst.get(8) == Some(&1);
+        let size = if long { 20 } else { 12 };
+        let count = u32_at(elst, 12).unwrap_or(0) as usize;
+        (0..count.min(elst.len() / size))
+            .map_while(|i| {
+                let entry = elst.get(16 + i * size..16 + (i + 1) * size)?;
+                Some(match long {
+                    false => (u32_at(entry, 0)? as u64, u32_at(entry, 4)? as i32 as i64),
+                    true => {
+                        let duration = u64::from_be_bytes(entry[..8].try_into().ok()?);
+                        (duration, u64::from_be_bytes(entry[8..16].try_into().ok()?) as i64)
+                    }
+                })
+            })
+            .collect()
+    });
+    let empty = entries.iter().take_while(|(_, time)| *time < 0).count();
+    let lead = entries[..empty].iter().map(|(duration, _)| duration).sum();
+    let delay = entries.get(empty).map_or(0, |(_, time)| *time).max(0) as u64;
+    let last = entries.get(empty).filter(|_| entries.len() == empty + 1);
+    let edit = last.map(|(duration, _)| *duration).filter(|&d| d > 0);
+    Some(TrackInfo { id, timescale, media, config, name, delay, edit, lead, pcm })
 }
 
 /// An `OpusHead` from a `dOps` body.

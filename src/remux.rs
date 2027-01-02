@@ -23,6 +23,8 @@ struct Table {
     keys: Vec<u32>,
     chunk_samples: Vec<u32>,
     chunk_offsets: Vec<u64>,
+    /// Samples at the end the edit list leaves out: encoder padding.
+    padding: u64,
 }
 
 impl Table {
@@ -131,9 +133,10 @@ fn lpcm_frame(stsd: &[u8]) -> Option<u32> {
     (entry.get(4..8)? == b"lpcm" && u32_at(entry, 68)? == 1).then(|| u32_at(entry, 64)).flatten().filter(|&b| b > 0)
 }
 
-/// Writes `src`, a fragmented MP4 from this crate, to `dst` as a regular file.
-/// Returns its size.
-pub(crate) fn progressive(src: &mut File, dst: &Path, container: Container) -> Result<u64> {
+/// Writes `src`, a fragmented MP4 from this crate, to `dst` as a regular file,
+/// its edit lists leaving out `padding`, `(track, samples)` at the end of
+/// tracks. Returns its size.
+pub(crate) fn progressive(src: &mut File, dst: &Path, container: Container, padding: &[(u32, u64)]) -> Result<u64> {
     let scanned = demux::scan(src)?;
     let mut ftyp = None;
     let mut moov = None;
@@ -171,6 +174,11 @@ pub(crate) fn progressive(src: &mut File, dst: &Path, container: Container) -> R
             }
             table.chunk_samples.push(run.samples.len() as u32);
             chunks.push(Chunk { track: run.track, src: found.moof_at + run.data_offset, len });
+        }
+    }
+    for &(track, samples) in padding {
+        if let Some(table) = tables.get_mut(&track) {
+            table.padding = samples.min(table.duration());
         }
     }
     let data_len: u64 = chunks.iter().map(|c| c.len).sum();
@@ -229,8 +237,17 @@ fn bad() -> Error {
 fn rebuild(body: &[u8], tables: &HashMap<u32, Table>, co64: bool) -> Result<Vec<u8>> {
     let mvhd = children(body).find(|(kind, ..)| kind == b"mvhd").ok_or_else(bad)?.2;
     let long = mvhd.get(8) == Some(&1);
-    let movie_scale = u32_at(mvhd, if long { 28 } else { 20 }).ok_or_else(bad)?.max(1);
+    let mut movie_scale = u32_at(mvhd, if long { 28 } else { 20 }).ok_or_else(bad)?.max(1);
     let empty = Table::default();
+    // Edits that end a track's sound count in its samples, not milliseconds.
+    for (kind, _, trak) in children(body) {
+        if &kind == b"trak"
+            && let Some(scale) = padded_scale(&trak[8..], tables)
+        {
+            movie_scale = scale;
+            break;
+        }
+    }
 
     let mut traks = Vec::new();
     let mut movie_duration = 0u64;
@@ -248,7 +265,12 @@ fn rebuild(body: &[u8], tables: &HashMap<u32, Table>, co64: bool) -> Result<Vec<
     let mut traks = traks.into_iter();
     for (kind, _, item) in children(body) {
         match &kind {
-            b"mvhd" => b.raw(&patch_duration(item, if long { 32 } else { 24 }, long, movie_duration)),
+            b"mvhd" => {
+                let mut mvhd = patch_duration(item, if long { 32 } else { 24 }, long, movie_duration);
+                let at = if long { 28 } else { 20 };
+                mvhd[at..at + 4].copy_from_slice(&movie_scale.to_be_bytes());
+                b.raw(&mvhd)
+            }
             b"trak" => b.raw(&traks.next().unwrap()),
             b"mvex" => {}
             _ => b.raw(item),
@@ -271,6 +293,16 @@ fn patch_duration(item: &[u8], at: usize, long: bool, duration: u64) -> Vec<u8> 
 
 fn rescale(value: u64, from: u32, to: u32) -> u64 {
     (value as u128 * to as u128 / from.max(1) as u128) as u64
+}
+
+/// The media timescale of a track whose padding an edit hides.
+fn padded_scale(trak: &[u8], tables: &HashMap<u32, Table>) -> Option<u32> {
+    let tkhd = children(trak).find(|(kind, ..)| kind == b"tkhd")?.2;
+    let id = u32_at(tkhd, if tkhd.get(8) == Some(&1) { 28 } else { 20 })?;
+    tables.get(&id).filter(|t| t.padding > 0)?;
+    let mdia = children(trak).find(|(kind, ..)| kind == b"mdia")?.2;
+    let mdhd = children(&mdia[8..]).find(|(kind, ..)| kind == b"mdhd")?.2;
+    u32_at(mdhd, if mdhd.get(8) == Some(&1) { 28 } else { 20 }).filter(|&s| s > 0)
 }
 
 /// A track with its tables, and its duration in the movie timescale.
@@ -308,7 +340,7 @@ fn rebuild_trak(
     let skip = media_time.unwrap_or(0).max(0) as u64;
     let lead = rescale(first.saturating_sub(skip), scale, movie_scale);
     let start = skip.saturating_sub(first);
-    let shown = table.end().saturating_sub(start);
+    let shown = table.end().saturating_sub(start).saturating_sub(table.padding);
     let duration = lead + rescale(shown, scale, movie_scale);
 
     let mut b = Boxes::default();
@@ -317,7 +349,7 @@ fn rebuild_trak(
         match &kind {
             b"tkhd" => {
                 b.raw(&patch_duration(item, if long_tkhd { 36 } else { 28 }, long_tkhd, duration));
-                if media_time.is_some() || lead > 0 {
+                if media_time.is_some() || lead > 0 || table.padding > 0 {
                     edts(&mut b, lead, rescale(shown, scale, movie_scale), start as i64);
                 }
             }

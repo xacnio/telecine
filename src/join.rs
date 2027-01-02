@@ -276,6 +276,11 @@ pub(crate) fn copy_join(
         builder = builder.metadata(key, value);
     }
     let mut recorder = builder.start()?;
+    if sources.len() > 1 {
+        for track in &audio {
+            recorder.set_audio_end(track.id, None);
+        }
+    }
     let frame = HNS_PER_SEC / fps as i64;
     // On the first file's clock: where the video and each audio track end,
     // and the last decoding time written.
@@ -292,6 +297,14 @@ pub(crate) fn copy_join(
         let mut demuxer = open_demuxer(source)?;
         let parts = parts(&demuxer).ok_or_else(|| Error::Unsupported(format!("{} has no video", source.display())))?;
         let decode_times = decode_times(source, parts.video.id)?;
+        // Sound from the first packet that plays past the keyframe, but in
+        // the first file, where the recorder hides what comes before it.
+        let from = match index {
+            0 => vec![None; audio.len()],
+            _ => first_sound(source, &parts)?,
+        };
+        // Only the last file's padding at the end is hidden.
+        let last = index + 1 == sources.len();
         let mut pictures = 0;
         let mut held: Vec<Packet> = Vec::new();
         let mut shift = None;
@@ -304,6 +317,9 @@ pub(crate) fn copy_join(
                 pictures += 1;
                 None
             } else if let Some(k) = parts.audio.iter().position(|t| t.id == packet.track) {
+                if from[k].is_some_and(|from| packet.pts < from) {
+                    continue;
+                }
                 Some(k)
             } else {
                 continue;
@@ -320,8 +336,22 @@ pub(crate) fn copy_join(
                 let s = if index == 0 {
                     0
                 } else {
-                    let end = audio_end.iter().copied().chain([video_end]).max().unwrap_or(video_end);
-                    (end - packet.pts).max(last_dts + 1 - packet.dts)
+                    // After the pictures before; the sound goes on from where the
+                    // first track's ended, each packet after the last, so the
+                    // file goes where its first sound packet lands, or whole
+                    // frames of silence later.
+                    let after = (video_end - packet.pts).max(last_dts + 1 - packet.dts);
+                    match (from.first().copied().flatten(), audio.first()) {
+                        (Some(first), Some(track)) if audio_end[0] > i64::MIN => {
+                            let frame = frame_length(track).max(1);
+                            let at = audio_end[0] - first;
+                            at + ((after - at).max(0) + frame - 1) / frame * frame
+                        }
+                        _ => {
+                            let end = audio_end.iter().copied().chain([video_end]).max().unwrap_or(video_end);
+                            (end - packet.pts).max(after)
+                        }
+                    }
                 };
                 shift = Some(s);
                 start.get_or_insert(packet.pts + s);
@@ -330,14 +360,15 @@ pub(crate) fn copy_join(
                 let before = std::mem::take(&mut held);
                 let mut earlier = Vec::new();
                 for sound in before {
-                    if index == 0 || sound.pts + sound.duration.max(1) > packet.pts {
+                    let k = parts.audio.iter().position(|t| t.id == sound.track).unwrap();
+                    if index == 0 || from[k].is_some_and(|from| sound.pts >= from) {
                         earlier.push(sound);
                     }
                 }
                 for mut sound in earlier {
                     let k = parts.audio.iter().position(|t| t.id == sound.track).unwrap();
                     place(&mut sound, s, audio[k].id);
-                    fill(&mut recorder, &audio[k], &mut audio_end[k], sound.pts, &mut silence[k])?;
+                    fill(&mut recorder, &audio[k], &mut audio_end[k], &sound, &mut silence[k])?;
                     audio_end[k] = audio_end[k].max(sound.pts + length(&sound, &audio[k]));
                     recorder.write(&sound)?;
                 }
@@ -351,8 +382,15 @@ pub(crate) fn copy_join(
                     last_dts = last_dts.max(packet.dts);
                 }
                 Some(k) => {
+                    // Where the sound ends, which some files say only near it.
+                    let end = demuxer.tracks().iter().find(|t| t.id == parts.audio[k].id).and_then(|t| t.audio_end);
+                    // Padding alone, before another file: the next goes on sooner.
+                    if !last && end.is_some_and(|end| packet.pts >= end - HNS_PER_SEC / 1000) {
+                        continue;
+                    }
+                    recorder.set_audio_end(audio[k].id, end.filter(|_| last).map(|end| end + s));
                     place(&mut packet, s, audio[k].id);
-                    fill(&mut recorder, &audio[k], &mut audio_end[k], packet.pts, &mut silence[k])?;
+                    fill(&mut recorder, &audio[k], &mut audio_end[k], &packet, &mut silence[k])?;
                     audio_end[k] = audio_end[k].max(packet.pts + length(&packet, &audio[k]));
                 }
             }
@@ -372,22 +410,23 @@ pub(crate) fn copy_join(
     Ok(Duration::from_nanos((end - start.unwrap_or(end)).max(0) as u64 * 100))
 }
 
-/// Fills a gap in audio track `track` from `end` to `until` with silent
-/// packets: the file's sound goes on from where the last packet ended, so
-/// a gap would put what follows early. `silence` holds the track's silent
-/// packet once made; without one (a codec this crate can't encode) the gap
-/// stays.
+/// Fills a gap in audio track `track` from `end` to where `next` starts
+/// with silent packets: the file's sound goes on from where the last packet
+/// ended, so a gap would put what follows early. `silence` holds the track's
+/// silent packet once made; without one (a codec this crate can't encode)
+/// the gap stays.
 fn fill(
     recorder: &mut PacketRecorder,
     track: &Track,
     end: &mut i64,
-    until: i64,
+    next: &Packet,
     silence: &mut Option<Option<Vec<u8>>>,
 ) -> Result<()> {
     let TrackKind::Audio { codec, sample_rate, channels } = track.kind else { return Ok(()) };
+    let until = next.pts;
     let mut packet =
         Packet { track: track.id, data: Vec::new(), pts: 0, dts: 0, duration: 0, keyframe: true, discontinuity: false };
-    let frame = length(&packet, track);
+    let frame = frame_length(track);
     if *end == i64::MIN || until - *end < frame / 2 || frame <= 0 {
         return Ok(());
     }
@@ -396,6 +435,7 @@ fn fill(
         AudioCodec::Aac if !sbr => crate::export::silent_packet(codec, sample_rate, channels as u32).ok(),
         #[cfg(feature = "opus")]
         AudioCodec::Opus => crate::export::silent_packet(codec, 48_000, channels as u32).ok(),
+        AudioCodec::Mp3 => silent_mpeg_frame(&next.data),
         _ => None,
     });
     let Some(data) = silent else { return Ok(()) };
@@ -406,6 +446,46 @@ fn fill(
         *end += frame;
     }
     Ok(())
+}
+
+/// A frame of MPEG audio with the settings of `frame` that decodes to
+/// silence: the header without a checksum, then zeros, which allocate no
+/// bits (Layers I and II) or give every granule no data (Layer III).
+fn silent_mpeg_frame(frame: &[u8]) -> Option<Vec<u8>> {
+    let mut header: [u8; 4] = frame.get(..4)?.try_into().ok()?;
+    header[1] |= 0x01;
+    header[2] &= !0x02;
+    let size = crate::mpeg_audio::Header::parse(&header).ok()?.frame_len();
+    let mut silent = vec![0; size.max(4)];
+    silent[..4].copy_from_slice(&header);
+    Some(silent)
+}
+
+/// Per audio track of `path` but the first file, the time of the first
+/// packet that plays past the first keyframe: those before it are left out,
+/// as a join can't hide them. Rounding of the times aside, a packet that
+/// ends at the keyframe plays nothing past it.
+fn first_sound(path: &Path, parts: &Parts) -> Result<Vec<Option<i64>>> {
+    let mut demuxer = open_demuxer(path)?;
+    let mut key = None;
+    let mut sound: Vec<Vec<(i64, i64)>> = vec![Vec::new(); parts.audio.len()];
+    let mut read = 0;
+    while let Some(packet) = demuxer.read()? {
+        read += 1;
+        if packet.track == parts.video.id && packet.keyframe {
+            key.get_or_insert(packet.pts);
+        } else if let Some(k) = parts.audio.iter().position(|t| t.id == packet.track) {
+            sound[k].push((packet.pts, packet.pts + length(&packet, &parts.audio[k])));
+        }
+        // Enough read when every track has sound a second past the keyframe.
+        let past = |s: &Vec<(i64, i64)>| key.is_some_and(|key| s.iter().any(|&(pts, _)| pts > key + HNS_PER_SEC));
+        if read > 4096 || (key.is_some() && sound.iter().all(past)) {
+            break;
+        }
+    }
+    let Some(key) = key else { return Ok(vec![None; parts.audio.len()]) };
+    let slack = HNS_PER_SEC / 1000;
+    Ok(sound.iter().map(|s| s.iter().filter(|&&(_, end)| end > key + slack).map(|&(pts, _)| pts).min()).collect())
 }
 
 /// Decoding times for video whose file keeps none, such as Matroska, where
@@ -438,16 +518,33 @@ fn place(packet: &mut Packet, shift: i64, id: u32) {
     packet.discontinuity = false;
 }
 
-/// How long an audio packet plays: as it says, else a frame of its codec.
+/// How long an audio packet plays: as it says, else as many frames of its
+/// codec as it holds, as in MPEG-TS.
 fn length(packet: &Packet, track: &Track) -> i64 {
     if packet.duration > 0 {
         return packet.duration;
     }
+    let frames = match track.kind {
+        TrackKind::Audio { codec, .. }
+            if matches!(codec, AudioCodec::Mp3 | AudioCodec::Ac3 | AudioCodec::Eac3 | AudioCodec::Dts) =>
+        {
+            crate::packet_recorder::split(codec, &packet.data).len().max(1) as i64
+        }
+        _ => 1,
+    };
+    frames * frame_length(track)
+}
+
+/// How long a usual frame of an audio track plays.
+fn frame_length(track: &Track) -> i64 {
     let TrackKind::Audio { codec, sample_rate, .. } = track.kind else { return 0 };
     let samples = match codec {
+        AudioCodec::Mp3 if track.mpeg_audio_layer() == Some(1) => 384,
+        AudioCodec::Mp3 if sample_rate < 32_000 => 576,
         AudioCodec::Mp3 => 1152,
         AudioCodec::Ac3 | AudioCodec::Eac3 => 1536,
-        AudioCodec::Opus => 960,
+        AudioCodec::Dts => 512,
+        AudioCodec::Opus => return 200_000,
         _ => 1024,
     };
     samples * HNS_PER_SEC / sample_rate.max(1) as i64
@@ -507,7 +604,8 @@ pub(crate) mod tests {
         remux("h264_aac.flv", &sources[2], Container::Ts, "third");
         let (pictures, keys, _, sound, _) = contents(&sources[0]);
         assert_eq!(copy_mismatch(&sources).unwrap(), None);
-        for (name, container) in [("all.mp4", Container::Mp4), ("all.mkv", Container::Mkv), ("all.ts", Container::Ts)] {
+        let targets = [("all.mp4", Container::Mp4), ("all.mkv", Container::Mkv), ("all.ts", Container::Ts)];
+            for (name, container) in targets {
             let target = dir.join(name);
             let tags = [("title".to_string(), "joined".to_string())];
             let length = copy_join(&sources, &target, container, &tags, |_| true).unwrap();
@@ -528,6 +626,57 @@ pub(crate) mod tests {
         let other = dir.join("d.mp4");
         remux("hevc_flac_opus.flv", &other, Container::Mkv, "");
         assert!(copy_mismatch(&[sources[0].clone(), other]).unwrap().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where each flash and each beep of `path` starts: every 23 pictures
+    /// the 14th flashes, and a beep starts with it after 0.1 s of silence.
+    fn flashes_and_beeps(path: &Path) -> (Vec<i64>, Vec<i64>) {
+        let mut demuxer = open_demuxer(path).unwrap();
+        let video = parts(&demuxer).unwrap().video.id;
+        let mut shown = Vec::new();
+        while let Some(packet) = demuxer.read().unwrap() {
+            if packet.track == video {
+                shown.push(packet.pts);
+            }
+        }
+        shown.sort_unstable();
+        let flashes = shown.iter().skip(13).step_by(23).copied().collect();
+        let (sound, first) = crate::test_signals::decode_file(path);
+        let (mut beeps, mut loud) = (Vec::new(), None);
+        for (i, _) in sound.iter().enumerate().filter(|(_, s)| s.abs() > 0.2) {
+            if loud.is_none_or(|l| i - l >= 4_800) {
+                beeps.push(first + i as i64 * HNS_PER_SEC / 48_000);
+            }
+            loud = Some(i);
+        }
+        (flashes, beeps)
+    }
+
+    /// The sound of each file stays with its picture where files meet: clips
+    /// with a beep on a flash, MP3 in MP4 (an edit hides its priming and
+    /// padding) and AAC in MPEG-TS (its priming read after the keyframe),
+    /// three times over into each container.
+    #[test]
+    fn joins_keep_sound_with_picture() {
+        let dir = scratch("join-sync");
+        let ts = dir.join("flash_aac.ts");
+        remux("flash_aac.mp4", &ts, Container::Ts, "");
+        let mp3 = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/demuxer/testdata/flash_mp3.mp4");
+        for source in [mp3, ts] {
+            let sources = vec![source.clone(); 3];
+            let targets = [("all.mp4", Container::Mp4), ("all.mkv", Container::Mkv), ("all.ts", Container::Ts)];
+            for (name, container) in targets {
+                let target = dir.join(name);
+                copy_join(&sources, &target, container, &[], |_| true).unwrap();
+                let (flashes, beeps) = flashes_and_beeps(&target);
+                assert_eq!((flashes.len(), beeps.len()), (3, 3), "{} {name}", source.display());
+                // Against the first file's; Matroska keeps milliseconds.
+                let lag: Vec<i64> = beeps.iter().zip(&flashes).map(|(b, f)| b - f).collect();
+                let late = lag.iter().map(|l| (l - lag[0]).abs()).max().unwrap();
+                assert!(late <= 10_000, "{} {name}: {lag:?}", source.display());
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

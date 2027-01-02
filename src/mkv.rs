@@ -60,6 +60,14 @@ pub(crate) fn uint(out: &mut Vec<u8>, kind: u32, value: u64) {
     element(out, kind, &bytes[skip..]);
 }
 
+/// A signed integer in as few bytes as keep its sign.
+fn sint(out: &mut Vec<u8>, kind: u32, value: i64) {
+    let bytes = value.to_be_bytes();
+    let sign = if value < 0 { 0xff } else { 0 };
+    let skip = (0..7).find(|&i| bytes[i] != sign || (bytes[i + 1] ^ sign) & 0x80 != 0).unwrap_or(7);
+    element(out, kind, &bytes[skip..]);
+}
+
 fn float(out: &mut Vec<u8>, kind: u32, value: f64) {
     element(out, kind, &value.to_be_bytes());
 }
@@ -377,7 +385,7 @@ impl MkvSink {
             .ok_or(Error::Unsupported("a fragment this crate can't read".into()))?;
 
         // (decode time, presentation ms, track number, key, bytes, duration ms,
-        // WebVTT) per sample. Blocks carry presentation times but must stay in
+        // WebVTT, discard padding ns) per sample. Blocks carry presentation times but must stay in
         // decode order.
         let mut blocks = Vec::new();
         let vtt: Vec<usize> = (0..self.tracks.len())
@@ -400,11 +408,15 @@ impl MkvSink {
             // Subtitles: each sample its length in milliseconds and the packet;
             // the gaps between them are empty.
             let subtitle = matches!(track.media, Media::Subtitle { .. });
-            for sample in &run.samples {
+            for (i, sample) in run.samples.iter().enumerate() {
+                let padding = fragment.padding.iter().find(|p| p.0 == run.track && p.1 == i as u32).map_or(0, |p| p.2);
+                let discard = padding as i64 * 1_000_000_000 / scale as i64;
                 let pts = time + sample.offset as i128 - shift;
-                let ms = ((pts * HNS_PER_SEC as i128 / scale) as i64 - base).div_euclid(10_000);
+                // To the nearest millisecond.
+                let ms = ((pts * HNS_PER_SEC as i128 / scale) as i64 - base + 5_000).div_euclid(10_000);
                 let decode = (time * HNS_PER_SEC as i128 / scale) as i64;
-                let end = ((time + sample.duration as i128 - track.delay as i128) * HNS_PER_SEC as i128 / scale) as i64;
+                let heard = time + sample.duration as i128 - padding as i128 - track.delay as i128;
+                let end = (heard * HNS_PER_SEC as i128 / scale) as i64;
                 if !subtitle {
                     self.end_ms = self.end_ms.max((end - base) / 10_000);
                 }
@@ -418,11 +430,11 @@ impl MkvSink {
                     if bytes.len() > 4 {
                         let length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as u64;
                         let is_vtt = vtt.contains(&index);
-                        blocks.push((decode, ms, index as u8 + 1, true, &bytes[4..], Some(length), is_vtt));
+                        blocks.push((decode, ms, index as u8 + 1, true, &bytes[4..], Some(length), is_vtt, 0));
                     }
                     continue;
                 }
-                blocks.push((decode, ms, index as u8 + 1, sample.key, bytes, None, false));
+                blocks.push((decode, ms, index as u8 + 1, sample.key, bytes, None, false, discard));
             }
         }
         if blocks.is_empty() {
@@ -434,7 +446,7 @@ impl MkvSink {
         let mut body = std::mem::take(&mut self.block);
         body.clear();
         uint(&mut body, 0xE7, cluster_time as u64);
-        for (_, ms, track, key, bytes, length, vtt) in blocks {
+        for (_, ms, track, key, bytes, length, vtt, discard) in blocks {
             let relative = (ms - cluster_time).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
             if let Some(length) = length.filter(|&l| l > 0) {
                 // A block group, for its duration. WebVTT's cue identifier
@@ -449,6 +461,19 @@ impl MkvSink {
                 group.extend_from_slice(lines);
                 group.extend_from_slice(bytes);
                 uint(&mut group, 0x9B, length);
+                element(&mut body, 0xA0, &group);
+                continue;
+            }
+            if discard > 0 {
+                // A block group, for the padding its decoded end has.
+                let mut group = Vec::with_capacity(bytes.len() + 24);
+                id(&mut group, 0xA1);
+                size(&mut group, bytes.len() as u64 + 4, 8);
+                group.push(0x80 | track);
+                group.extend_from_slice(&relative.to_be_bytes());
+                group.push(0);
+                group.extend_from_slice(bytes);
+                sint(&mut group, 0x75A2, discard);
                 element(&mut body, 0xA0, &group);
                 continue;
             }

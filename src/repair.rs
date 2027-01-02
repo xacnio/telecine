@@ -56,7 +56,7 @@ fn progressive(path: &Path, container: Container) -> Result<bool> {
         return Err(Error::Unsupported("nothing was recorded".into()));
     }
     let temp = remux_temp(path);
-    if let Err(err) = remux::progressive(&mut src, &temp, container) {
+    if let Err(err) = remux::progressive(&mut src, &temp, container, &[]) {
         let _ = fs::remove_file(&temp);
         return Err(err);
     }

@@ -298,7 +298,7 @@ fn encode(
     post.finish(&mut processed);
     encoder.encode(&processed, &mut packets)?;
     encoder.finish(&mut packets)?;
-    send(&mut packets)
+    encoder.send_last(index, &mut packets, mux)
 }
 
 /// The sound of `inputs` on the output's clock, added up, at most `total`
@@ -721,18 +721,28 @@ impl Input {
     }
 
     /// Copies the track's packets from the one at `base` to the end of the
-    /// cut, timed from it, plus `lead`.
+    /// cut, timed from it, plus `lead`. What the last reaches past the cut,
+    /// or past where the sound ends, is padding the file hides.
     fn copy(&self, base: i64, lead: i64, index: usize, mux: &SyncSender<MuxMsg>) -> Result<()> {
+        let TrackKind::Audio { sample_rate, .. } = self.track.kind else { return Ok(()) };
         let mut demuxer = self.open()?;
         // Back to where `copy_start` stopped.
         while let Some(packet) = demuxer.read()? {
             if packet.track == self.track.id && packet.pts >= base {
-                if packet.pts - self.origin >= self.range.1 {
+                let time = packet.pts - self.origin;
+                if time >= self.range.1 {
                     break;
                 }
+                let end = demuxer.tracks().iter().find(|t| t.id == self.track.id).and_then(|t| t.audio_end);
+                let stop = end.map_or(self.range.1, |end| self.range.1.min(end - self.origin));
+                let padding = crate::packet_recorder::padding(time, 1024, sample_rate, Some(stop));
                 let pts = packet.pts - base + lead;
                 let packet = Packet { pts, dts: pts, key: true, data: packet.data };
-                mux.send(MuxMsg::Audio(index, packet)).map_err(|_| Error::Stopped("the file writer"))?;
+                let message = match padding {
+                    0 => MuxMsg::Audio(index, packet),
+                    _ => MuxMsg::AudioSized(index, packet, 1024, padding),
+                };
+                mux.send(message).map_err(|_| Error::Stopped("the file writer"))?;
             }
         }
         Ok(())
