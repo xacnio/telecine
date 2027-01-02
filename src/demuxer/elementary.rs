@@ -234,6 +234,8 @@ pub(super) struct Elementary {
     pub cover: Option<Vec<u8>>,
     /// The ID3v2 tag is still to read.
     tag: bool,
+    /// The LAME tag's encoder delay in samples, which packet times leave out.
+    delay: i64,
 }
 
 impl Elementary {
@@ -243,7 +245,7 @@ impl Elementary {
         let tag = tag_length(head) > 0;
         let buffer = Vec::new();
         let (kind, vbr, cover) = (None, None, None);
-        Self { changed: false, duration: None, skip, buffer, kind, samples: 0, first: true, vbr, cover, tag }
+        Self { changed: false, duration: None, skip, buffer, kind, samples: 0, first: true, vbr, cover, tag, delay: 0 }
     }
 
     /// Reads until `buffer` holds `n` bytes; false if the stream ends first.
@@ -356,13 +358,21 @@ impl Elementary {
             }
             let first = std::mem::take(&mut self.first);
             if first && kind == Kind::Mpeg && let Some(info) = vbr_info(&data) {
-                self.duration = info.frames.map(|n| to_hns(n as i64 * frame.samples, frame.rate));
+                // Packets are timed so the sound starts at 0. The tag's delay
+                // leaves out Layer III's 529 decoder samples, which the
+                // decoder drops itself.
+                let (delay, padding) = info.gaps.unwrap_or_default();
+                self.delay = delay as i64;
+                self.duration =
+                    info.frames.map(|n| to_hns(n as i64 * frame.samples - delay as i64 - padding as i64, frame.rate));
                 self.vbr = Some(info);
                 continue;
             }
             let mut kind = TrackKind::Audio { codec: frame.codec, sample_rate: frame.rate, channels: frame.channels };
             let same = tracks.first().is_some_and(|t| match frame.codec {
                 AudioCodec::Aac => crate::aac::core_config(&t.config).is_some_and(|c| c[..] == frame.config[..]),
+                // The config is the first frame's header, learned later.
+                AudioCodec::Mp3 => t.kind == kind,
                 _ => t.kind == kind && t.config == frame.config,
             });
             if !same {
@@ -380,14 +390,14 @@ impl Elementary {
                     kind,
                     config,
                     language: None,
-                    audio_start: gaps.map(|(_, (delay, _))| to_hns(delay as i64, frame.rate)),
-                    audio_end: gaps.and_then(|(frames, (_, padding))| {
-                        Some(to_hns(frames? as i64 * frame.samples - padding as i64, frame.rate))
+                    audio_start: gaps.map(|_| 0),
+                    audio_end: gaps.and_then(|(frames, (delay, padding))| {
+                        Some(to_hns(frames? as i64 * frame.samples - delay as i64 - padding as i64, frame.rate))
                     }),
                 }];
                 self.changed = true;
             }
-            let pts = to_hns(self.samples, frame.rate);
+            let pts = to_hns(self.samples - self.delay, frame.rate);
             self.samples += frame.samples;
             queue.push_back(Packet {
                 track: TRACK,
@@ -399,6 +409,34 @@ impl Elementary {
                 discontinuity: false,
             });
             return Ok(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::clock::HNS_PER_SEC;
+    use crate::test_signals::{decode_file, sine_shift};
+    use crate::Demuxer;
+
+    /// MP3 with a LAME tag plays from the end of the encoder's delay at 0,
+    /// to where its padding starts, as other players have it: 0.3 s of a
+    /// 440 Hz sine at 1/8 from LAME, MPEG-1 at 48 kHz and MPEG-2 at 24 kHz.
+    #[test]
+    fn lame_tag_starts_the_sound_at_0() {
+        for (name, rate) in [("sine_lame.mp3", 48_000), ("sine_lame_24k.mp3", 24_000)] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/demuxer/testdata").join(name);
+            let mut demuxer = Demuxer::open(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).unwrap();
+            let track = demuxer.tracks()[0].clone();
+            assert_eq!((track.audio_start, track.audio_end), (Some(0), Some(HNS_PER_SEC * 3 / 10)), "{name}");
+            assert_eq!(demuxer.duration(), Some(HNS_PER_SEC * 3 / 10), "{name}");
+            // LAME's delay is 576 samples.
+            assert_eq!(demuxer.read().unwrap().unwrap().pts, -576 * HNS_PER_SEC / rate as i64, "{name}");
+            let (decoded, first) = decode_file(&path);
+            assert_eq!((first, decoded.len()), (0, rate as usize * 3 / 10), "{name}");
+            assert_eq!(sine_shift(&decoded, rate, (440.0, 0.125, rate as i64 * 3 / 10), 150), 0, "{name}");
         }
     }
 }

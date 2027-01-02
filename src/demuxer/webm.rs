@@ -75,9 +75,9 @@ struct MkvTrack {
     /// delay, Layer III's 529 samples. Vorbis's codec delay is the first
     /// block's, which gives no sound: its packets are moved back by it.
     decoder_delay: i64,
-    /// 100 ns every packet is moved back by: Vorbis's codec delay, and that
-    /// of codecs whose decoders know of no priming (AAC, AC-3), whose sound
-    /// then starts at 0.
+    /// 100 ns every packet is moved back by: Vorbis's codec delay, that of
+    /// MP3 less the decoder's 529 samples, and that of codecs whose decoders
+    /// know of no priming (AAC, AC-3). Their sound then starts at 0.
     shift: i64,
     /// Where the next audio frame starts, counted from the frames before,
     /// which block times round.
@@ -438,13 +438,17 @@ impl Mkv {
                 return;
             }
             let size_later = video.filter(|v| matches!(v, VideoCodec::Vp8 | VideoCodec::Vp9) && width == 0);
+            // MP3's codec delay counts Layer III's 529 decoder samples, which
+            // the decoder leaves out itself.
+            let layer3 = if rate > 0.0 { (529.0 * 1e7 / rate).round() as i64 } else { 0 };
             let decoder_delay = match audio {
                 Some(AudioCodec::Opus | AudioCodec::Vorbis) => codec_delay as i64 / 100,
-                Some(AudioCodec::Mp3) if rate > 0.0 => (529.0 * 1e7 / rate).round() as i64,
+                Some(AudioCodec::Mp3) => layer3.max(codec_delay as i64 / 100),
                 _ => 0,
             };
             let shift = match audio {
                 Some(AudioCodec::Vorbis) => decoder_delay,
+                Some(AudioCodec::Mp3) if codec_delay > 0 => decoder_delay - layer3,
                 Some(AudioCodec::Opus | AudioCodec::Mp3) | None => 0,
                 Some(_) => codec_delay as i64 / 100,
             };
@@ -473,12 +477,8 @@ impl Mkv {
             };
             self.tracks.insert(number, track);
             let language = language.filter(|l| l != "und");
-            // The codec delay of MP3 counts Layer III's 529 decoder samples,
-            // which the decoder leaves out itself.
             let audio_start = match audio {
-                Some(AudioCodec::Mp3) if codec_delay > 0 && rate > 0.0 => {
-                    Some((codec_delay / 100) as i64 - (529.0 * 1e7 / rate).round() as i64).filter(|&start| start >= 0)
-                }
+                Some(AudioCodec::Mp3) if codec_delay > 0 => Some(0),
                 Some(AudioCodec::Vorbis) => None,
                 _ if shift > 0 => Some(0),
                 _ => None,

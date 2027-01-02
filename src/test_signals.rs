@@ -102,3 +102,43 @@ pub(crate) fn lag(reference: &[f32], decoded: &[f32], channels: usize, max: usiz
         })
         .unwrap()
 }
+
+/// The first audio track of `path` as its decoder gives it, gaps left out,
+/// with the time of the first sample.
+pub(crate) fn decode_file(path: &std::path::Path) -> (Vec<f32>, i64) {
+    let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+    let mut demuxer = crate::Demuxer::open(file).unwrap();
+    let audio = |t: &&crate::Track| matches!(t.kind, crate::TrackKind::Audio { .. });
+    let track = demuxer.tracks().iter().find(audio).unwrap().clone();
+    let mut decoder = crate::AudioDecoder::for_track(&track, None).unwrap();
+    let (mut samples, mut first) = (Vec::new(), None);
+    let mut take = |decoder: &mut crate::AudioDecoder| {
+        while let Some(frame) = decoder.receive() {
+            first.get_or_insert(frame.time);
+            samples.extend_from_slice(&frame.samples);
+        }
+    };
+    while let Some(packet) = demuxer.read().unwrap() {
+        if packet.track == track.id {
+            decoder.set_audio_end(demuxer.tracks().iter().find(|t| t.id == track.id).and_then(|t| t.audio_end));
+            decoder.decode(&packet.data, packet.pts).unwrap();
+            take(&mut decoder);
+        }
+    }
+    decoder.flush().unwrap();
+    take(&mut decoder);
+    (samples, first.unwrap())
+}
+
+/// How many samples late mono `decoded` is, within `max` either way, against
+/// a sine of `hz` at `amplitude` that plays for `length` samples from 0.
+pub(crate) fn sine_shift(decoded: &[f32], rate: u32, (hz, amplitude, length): (f64, f64, i64), max: i64) -> i64 {
+    let sine = |i: i64| match (0..length).contains(&i) {
+        true => (i as f64 * hz / rate as f64 * TAU).sin() * amplitude,
+        false => 0.0,
+    };
+    let error = |shift: i64| {
+        decoded.iter().enumerate().map(|(i, &d)| (d as f64 - sine(i as i64 - shift)).powi(2)).sum::<f64>()
+    };
+    (-max..=max).min_by(|&a, &b| error(a).total_cmp(&error(b))).unwrap()
+}

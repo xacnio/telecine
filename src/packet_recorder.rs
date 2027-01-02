@@ -358,6 +358,12 @@ impl PacketRecorder {
         if self.origin.is_none() && self.video_id.is_none() {
             // Audio alone starts at once.
             self.origin = Some(packet.pts);
+            for i in 0..self.audio_ids.len() {
+                let samples = self.mp3_priming(i, packet.pts);
+                if samples > 0 {
+                    self.send(MuxMsg::AudioDelay(i, samples))?;
+                }
+            }
         }
         let Some(origin) = self.origin else {
             // Held from the first keyframe until the sound reaches it: sound
@@ -449,18 +455,27 @@ impl PacketRecorder {
                 self.lead[i] = samples as i64 * HNS_PER_SEC / rate;
                 self.audio_from[i] = start - origin;
             }
-            // MP3 whose container tells where the sound starts: the encoder's
-            // delay is hidden too, with the decoder's 529 samples.
-            if codec == AudioCodec::Mp3
-                && let Some(start) = self.audio_starts[i].filter(|&s| s > origin)
-            {
-                samples += to_samples(start - origin) + 529;
-            }
+            samples += self.mp3_priming(i, origin);
             if samples > 0 {
                 self.send(MuxMsg::AudioDelay(i, samples))?;
             }
         }
         Ok(())
+    }
+
+    /// Samples of MP3 from `origin` on that the file hides, when the source
+    /// tells where the sound starts: the encoder's delay, if the sound
+    /// starts after `origin`, and the decoder's 529 samples, which the
+    /// decoder leaves out and the file's edit or codec delay counts.
+    fn mp3_priming(&self, i: usize, origin: i64) -> u32 {
+        let rate = self.sizes[i].rate as i128;
+        match self.audio_starts[i] {
+            Some(start) if self.sizes[i].codec == AudioCodec::Mp3 => {
+                let delay = (start - origin).max(0) as i128;
+                ((delay * rate + HNS_PER_SEC as i128 / 2) / HNS_PER_SEC as i128) as u32 + 529
+            }
+            _ => 0,
+        }
     }
 
     /// The packet's video as the writer takes it: H.264 and HEVC as Annex B
@@ -861,6 +876,28 @@ mod tests {
             recorder.save_replay(replay, None).unwrap();
         }
         recorder.finish().unwrap();
+    }
+
+    /// MP3 copied alone into MP4 and Matroska keeps the LAME tag's gaps: the
+    /// file hides the encoder's delay and the sound starts at 0.
+    #[test]
+    fn mp3_alone_keeps_its_start() {
+        let dir = crate::join::tests::scratch("mp3-alone");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/demuxer/testdata/sine_lame.mp3");
+        for (name, container) in [("copy.m4a", Container::Mp4), ("copy.mka", Container::Mkv)] {
+            let target = dir.join(name);
+            let mut demuxer = Demuxer::open(std::io::BufReader::new(std::fs::File::open(&source).unwrap())).unwrap();
+            let track = demuxer.tracks()[0].clone();
+            let mut recorder = PacketRecorder::audio_builder([track]).file(&target).container(container).start().unwrap();
+            while let Some(packet) = demuxer.read().unwrap() {
+                recorder.write(&packet).unwrap();
+            }
+            recorder.finish().unwrap();
+            let (decoded, first) = crate::test_signals::decode_file(&target);
+            assert_eq!(first, 0, "{name}");
+            assert_eq!(crate::test_signals::sine_shift(&decoded, 48_000, (440.0, 0.125, 14_400), 150), 0, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Records TC_PACKETS_SRC (MPEG-TS or fragmented MP4) into TC_PACKETS_OUT

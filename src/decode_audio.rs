@@ -620,7 +620,10 @@ impl AudioDecoder {
         if let Some(start) = self.audible.0 {
             let cut = count(start);
             frame.samples.drain(..cut * channels as usize);
-            frame.time += cut as i64 * HNS_PER_SEC / rate;
+            // Timed from the run's start, which rounds less.
+            if cut > 0 {
+                frame.time = self.run.0 + (self.run.1 - length + cut as i64) * HNS_PER_SEC / rate;
+            }
         }
         if !frame.is_empty() {
             self.ready.push_back(frame);
